@@ -223,7 +223,7 @@ export function HourlyCapacityTab({
                             {hasCustomDayPauses && (
                               <span
                                 title="Pausas personalizadas para este dia"
-                                className="shrink-0 rounded bg-amber-100 px-1 py-0.2 text-[9px] font-bold text-amber-800"
+                                className="shrink-0 rounded bg-amber-100 px-1 py-0.5 text-[9px] font-bold text-amber-800"
                               >
                                 dia
                               </span>
@@ -244,7 +244,10 @@ export function HourlyCapacityTab({
                             </p>
                           )}
                         </div>
-                        <Pencil className="h-3 w-3 shrink-0 text-slate-300 opacity-0 transition group-hover:opacity-100" />
+                        <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-navy-50 px-1.5 py-0.5 text-[10px] font-semibold text-navy-800 opacity-0 transition group-hover:opacity-100">
+                          <Pencil className="h-2.5 w-2.5" />
+                          Editar
+                        </span>
                       </div>
 
                       {/* Trilha do Gantt */}

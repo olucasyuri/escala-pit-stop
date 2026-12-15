@@ -22,6 +22,7 @@ import {
   ControlDeskMemberModal,
   DayShiftModal,
   SupabaseSetupModal,
+  type ShiftApplyScope,
 } from "@/components/Modals";
 import {
   deleteCallCenterAgent,
@@ -42,6 +43,7 @@ import {
   getDefaultCompOffMonday,
   getWeekday,
   resolveAgentShiftForDate,
+  timeToMinutes,
 } from "@/lib/scheduleEngine";
 import { INITIAL_WEEK_MONDAY, createSeedWorkspaceState } from "@/lib/seedData";
 import type {
@@ -50,6 +52,7 @@ import type {
   CallCenterShift,
   ControlDeskMember,
   ControlDeskSaturdayShift,
+  PauseBlock,
   StorageMode,
   WorkspaceState,
 } from "@/types/schedule";
@@ -74,9 +77,10 @@ export function EscalaApp() {
   const [editingAgent, setEditingAgent] = useState<CallCenterAgent | null>(null);
   const [showNewAgentModal, setShowNewAgentModal] = useState(false);
   const [editingDayShift, setEditingDayShift] = useState<{
-    agent: CallCenterAgent;
-    shift: CallCenterShift;
+    agentId: string;
+    shiftDate: string;
     dayLabel: string;
+    fromTimeline: boolean;
   } | null>(null);
   const [editingCdMember, setEditingCdMember] = useState<ControlDeskMember | null>(null);
   const [showNewCdModal, setShowNewCdModal] = useState(false);
@@ -173,32 +177,123 @@ export function EscalaApp() {
   );
 
   const handleSaveDayShift = useCallback(
-    async (updatedShift: CallCenterShift) => {
-      setWorkspace((prev) => {
-        const filtered = prev.shifts.filter(
-          (s) =>
-            !(
-              s.agentId === updatedShift.agentId &&
-              s.shiftDate === updatedShift.shiftDate
-            )
+    async ({
+      updatedShift,
+      scope,
+      pauses,
+    }: {
+      updatedShift: CallCenterShift;
+      scope: ShiftApplyScope;
+      pauses: PauseBlock[];
+    }): Promise<{ error: string | null }> => {
+      const targetAgent = workspace.agents.find((a) => a.id === updatedShift.agentId);
+      if (!targetAgent) return { error: "Operador não encontrado." };
+
+      if (scope === "day" || updatedShift.isOff) {
+        const res = await upsertCallCenterShift(updatedShift, mode);
+        if (res.error) return res;
+
+        setWorkspace((prev) => {
+          const filtered = prev.shifts.filter(
+            (s) =>
+              !(
+                s.agentId === updatedShift.agentId &&
+                s.shiftDate === updatedShift.shiftDate
+              )
+          );
+          const next: WorkspaceState = { ...prev, shifts: [...filtered, updatedShift] };
+          persistLocalIfNeeded(next, mode);
+          return next;
+        });
+
+        showToast(
+          updatedShift.isOff
+            ? `${targetAgent.name}: folga salva`
+            : `${targetAgent.name}: turno e pausas salvos neste dia`
         );
-        const next: WorkspaceState = { ...prev, shifts: [...filtered, updatedShift] };
+        return { error: null };
+      }
+
+      const newStart = updatedShift.startTime || targetAgent.defaultStart;
+      const newEnd = updatedShift.endTime || targetAgent.defaultEnd;
+      const computedDaily = Math.max(60, timeToMinutes(newEnd) - timeToMinutes(newStart));
+
+      const updatedAgent: CallCenterAgent =
+        scope === "saturday"
+          ? {
+              ...targetAgent,
+              saturdayStart: newStart,
+              saturdayEnd: newEnd,
+              pauses,
+            }
+          : {
+              ...targetAgent,
+              dailyMinutes: computedDaily,
+              defaultStart: newStart,
+              defaultEnd: newEnd,
+              pauses,
+            };
+
+      const isMatchingScopeDate = (iso: string) =>
+        scope === "saturday" ? getWeekday(iso) === 6 : getWeekday(iso) !== 6;
+
+      const syncedShiftsMap = new Map<string, CallCenterShift>();
+      for (const s of workspace.shifts) {
+        if (s.agentId !== targetAgent.id || s.isOff) continue;
+        if (!isMatchingScopeDate(s.shiftDate)) continue;
+        syncedShiftsMap.set(s.id, {
+          ...s,
+          startTime: newStart,
+          endTime: newEnd,
+          customPauses: null,
+        });
+      }
+
+      syncedShiftsMap.set(updatedShift.id, {
+        ...updatedShift,
+        isOff: false,
+        startTime: newStart,
+        endTime: newEnd,
+        customPauses: null,
+      });
+
+      const syncedShifts = Array.from(syncedShiftsMap.values());
+
+      const agentRes = await upsertCallCenterAgent(updatedAgent, mode);
+      if (agentRes.error) return agentRes;
+
+      const shiftsRes = await upsertCallCenterShiftsBulk(syncedShifts, mode);
+      if (shiftsRes.error) return shiftsRes;
+
+      setWorkspace((prev) => {
+        const nextAgents = prev.agents.map((a) =>
+          a.id === updatedAgent.id ? updatedAgent : a
+        );
+        const remaining = prev.shifts.filter((s) => !syncedShiftsMap.has(s.id));
+        const next: WorkspaceState = {
+          ...prev,
+          agents: nextAgents,
+          shifts: [...remaining, ...syncedShifts],
+        };
         persistLocalIfNeeded(next, mode);
         return next;
       });
-      setEditingDayShift(null);
-      const res = await upsertCallCenterShift(updatedShift, mode);
-      if (res.error) {
-        showToast(`Erro ao salvar no Supabase: ${res.error}`);
-      } else {
-        showToast("Horário e pausas do turno atualizados");
-      }
+
+      showToast(
+        scope === "saturday"
+          ? `${updatedAgent.name}: padrão de sábado e pausas salvos`
+          : `${updatedAgent.name}: Seg–Sex (${newStart}–${newEnd}) e pausas salvos`
+      );
+      return { error: null };
     },
-    [mode, persistLocalIfNeeded, showToast]
+    [workspace.agents, workspace.shifts, mode, persistLocalIfNeeded, showToast]
   );
 
   const handleSaveAgent = useCallback(
-    async (agent: CallCenterAgent, applyToExistingShifts = true) => {
+    async (
+      agent: CallCenterAgent,
+      applyToExistingShifts = true
+    ): Promise<{ error: string | null }> => {
       const updatedAgentShifts: CallCenterShift[] = applyToExistingShifts
         ? workspace.shifts
             .filter((s) => s.agentId === agent.id && !s.isOff)
@@ -212,6 +307,14 @@ export function EscalaApp() {
               };
             })
         : [];
+
+      const agentRes = await upsertCallCenterAgent(agent, mode);
+      if (agentRes.error) return agentRes;
+
+      if (updatedAgentShifts.length > 0) {
+        const shiftsRes = await upsertCallCenterShiftsBulk(updatedAgentShifts, mode);
+        if (shiftsRes.error) return shiftsRes;
+      }
 
       const updatedById = new Map(updatedAgentShifts.map((s) => [s.id, s]));
 
@@ -235,26 +338,12 @@ export function EscalaApp() {
         return next;
       });
 
-      setEditingAgent(null);
-      setShowNewAgentModal(false);
-
-      const agentRes = await upsertCallCenterAgent(agent, mode);
-      const shiftsRes =
+      showToast(
         updatedAgentShifts.length > 0
-          ? await upsertCallCenterShiftsBulk(updatedAgentShifts, mode)
-          : { error: null };
-
-      if (agentRes.error || shiftsRes.error) {
-        showToast(
-          `Erro ao salvar no Supabase: ${agentRes.error || shiftsRes.error}`
-        );
-      } else {
-        showToast(
-          updatedAgentShifts.length > 0
-            ? `${agent.name} salvo e ${updatedAgentShifts.length} turno(s) sincronizados`
-            : `Colaborador ${agent.name} salvo`
-        );
-      }
+          ? `${agent.name} salvo e ${updatedAgentShifts.length} turno(s) sincronizados`
+          : `Colaborador ${agent.name} salvo`
+      );
+      return { error: null };
     },
     [workspace.shifts, mode, persistLocalIfNeeded, showToast]
   );
@@ -636,7 +725,12 @@ export function EscalaApp() {
             onEditAgent={(agent) => setEditingAgent(agent)}
             onAddAgent={() => setShowNewAgentModal(true)}
             onEditDayShift={(agent, shift, dayLabel) =>
-              setEditingDayShift({ agent, shift, dayLabel })
+              setEditingDayShift({
+                agentId: agent.id,
+                shiftDate: shift.shiftDate,
+                dayLabel,
+                fromTimeline: false,
+              })
             }
           />
         )}
@@ -649,7 +743,12 @@ export function EscalaApp() {
             onSelectDayIdx={setHourlyDayIdx}
             onChangeDemandHour={handleChangeDemandHour}
             onEditDayShift={(agent, shift, dayLabel) =>
-              setEditingDayShift({ agent, shift, dayLabel })
+              setEditingDayShift({
+                agentId: agent.id,
+                shiftDate: shift.shiftDate,
+                dayLabel,
+                fromTimeline: true,
+              })
             }
           />
         )}
@@ -666,11 +765,12 @@ export function EscalaApp() {
         )}
       </main>
 
-      {/* Modais */}
+      {/* Modais e Drawer lateral */}
       {(editingAgent || showNewAgentModal) && (
         <AgentModal
           agent={editingAgent}
           nextSortOrder={workspace.agents.length + 1}
+          tmaMinutes={workspace.settings.tmaMinutes}
           onSave={handleSaveAgent}
           onDelete={editingAgent ? handleDeleteAgent : undefined}
           onClose={() => {
@@ -680,15 +780,58 @@ export function EscalaApp() {
         />
       )}
 
-      {editingDayShift && (
-        <DayShiftModal
-          agent={editingDayShift.agent}
-          shift={editingDayShift.shift}
-          dayLabel={editingDayShift.dayLabel}
-          onSave={handleSaveDayShift}
-          onClose={() => setEditingDayShift(null)}
-        />
-      )}
+      {editingDayShift &&
+        (() => {
+          const activeAgent = workspace.agents.find(
+            (a) => a.id === editingDayShift.agentId
+          );
+          if (!activeAgent) return null;
+          const wd = getWeekday(editingDayShift.shiftDate);
+          const shiftMap = buildShiftMap(workspace.shifts);
+          const resolvedShift = resolveAgentShiftForDate(
+            activeAgent,
+            editingDayShift.shiftDate,
+            wd,
+            shiftMap
+          );
+          const timelineRows = editingDayShift.fromTimeline
+            ? weekSummary.days[hourlyDayIdx]?.timeline ?? []
+            : [];
+          const currentTimelineIdx = editingDayShift.fromTimeline
+            ? timelineRows.findIndex((r) => r.agent.id === activeAgent.id)
+            : -1;
+
+          return (
+            <DayShiftModal
+              agent={activeAgent}
+              shift={resolvedShift}
+              dayLabel={editingDayShift.dayLabel}
+              isSaturday={wd === 6}
+              tmaMinutes={workspace.settings.tmaMinutes}
+              hasPrev={currentTimelineIdx > 0}
+              hasNext={
+                currentTimelineIdx >= 0 &&
+                currentTimelineIdx < timelineRows.length - 1
+              }
+              onNavigateSibling={
+                editingDayShift.fromTimeline && currentTimelineIdx >= 0
+                  ? (dir) => {
+                      const nextRow = timelineRows[currentTimelineIdx + dir];
+                      if (!nextRow) return;
+                      setEditingDayShift({
+                        agentId: nextRow.agent.id,
+                        shiftDate: editingDayShift.shiftDate,
+                        dayLabel: editingDayShift.dayLabel,
+                        fromTimeline: true,
+                      });
+                    }
+                  : undefined
+              }
+              onSave={handleSaveDayShift}
+              onClose={() => setEditingDayShift(null)}
+            />
+          );
+        })()}
 
       {(editingCdMember || showNewCdModal) && (
         <ControlDeskMemberModal
