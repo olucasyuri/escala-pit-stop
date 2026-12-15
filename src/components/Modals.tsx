@@ -1,13 +1,14 @@
 "use client";
 
 import React, { useState } from "react";
-import { Check, Copy, Database, RotateCcw, Trash2, X } from "lucide-react";
-import { computeEndTime } from "@/lib/scheduleEngine";
+import { Check, Coffee, Copy, Database, Plus, RotateCcw, Trash2, X } from "lucide-react";
+import { computeEndTime, minutesToTime, timeToMinutes } from "@/lib/scheduleEngine";
 import { buildInternPauses, buildNr17Pauses } from "@/lib/seedData";
 import type {
   CallCenterAgent,
   CallCenterShift,
   ControlDeskMember,
+  PauseBlock,
   ShiftPeriod,
   StorageMode,
 } from "@/types/schedule";
@@ -20,6 +21,149 @@ const WEEKDAY_OPTIONS = [
   { value: 5, label: "Sexta-feira" },
   { value: 6, label: "Sábado" },
 ];
+
+// ============================================================================
+// Componente reutilizável: Editor de Pausas (10-20-10 / Personalizadas)
+// ============================================================================
+interface PauseListEditorProps {
+  shiftStart: string;
+  pauses: PauseBlock[];
+  onChange: (next: PauseBlock[]) => void;
+}
+
+function PauseListEditor({ shiftStart, pauses, onChange }: PauseListEditorProps) {
+  const shiftStartMin = timeToMinutes(shiftStart || "08:00");
+  const totalPauseMin = pauses.reduce((acc, p) => acc + (Number(p.durationMinutes) || 0), 0);
+
+  const handleUpdatePause = (idx: number, patch: Partial<PauseBlock>) => {
+    onChange(pauses.map((p, i) => (i === idx ? { ...p, ...patch } : p)));
+  };
+
+  const handleTimeChange = (idx: number, hhmm: string) => {
+    const targetMin = timeToMinutes(hhmm);
+    const offset = Math.max(0, targetMin - shiftStartMin);
+    handleUpdatePause(idx, { startMinuteOffset: offset });
+  };
+
+  const handleAddPause = () => {
+    const last = pauses[pauses.length - 1];
+    const nextOffset = last
+      ? last.startMinuteOffset + last.durationMinutes + 90
+      : 120;
+    onChange([
+      ...pauses,
+      {
+        label: `Pausa ${pauses.length + 1} (10m)`,
+        startMinuteOffset: Math.min(390, nextOffset),
+        durationMinutes: 10,
+      },
+    ]);
+  };
+
+  const handleRemovePause = (idx: number) => {
+    onChange(pauses.filter((_, i) => i !== idx));
+  };
+
+  return (
+    <div className="space-y-2.5 rounded-xl border border-slate-200 bg-slate-50/80 p-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5">
+          <Coffee className="h-3.5 w-3.5 text-sky-700" />
+          <span className="font-bold text-slate-800">Pausas (NR-17 / 10-20-10)</span>
+          <span className="rounded-full bg-sky-100 px-2 py-0.5 font-mono text-[10px] font-semibold text-sky-800">
+            {totalPauseMin} min total
+          </span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => onChange(buildNr17Pauses(0))}
+            className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-semibold text-slate-600 hover:bg-slate-100"
+          >
+            10-20-10
+          </button>
+          <button
+            type="button"
+            onClick={() => onChange(buildInternPauses())}
+            className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-semibold text-slate-600 hover:bg-slate-100"
+          >
+            15m Estágio
+          </button>
+          <button
+            type="button"
+            onClick={handleAddPause}
+            className="inline-flex items-center gap-1 rounded-lg bg-navy-900 px-2 py-1 text-[11px] font-semibold text-white hover:bg-navy-800"
+          >
+            <Plus className="h-3 w-3" />
+            Adicionar
+          </button>
+        </div>
+      </div>
+
+      {pauses.length === 0 ? (
+        <p className="py-2 text-center text-[11px] text-slate-400">
+          Nenhuma pausa cadastrada. Clique em &ldquo;10-20-10&rdquo; ou &ldquo;Adicionar&rdquo;.
+        </p>
+      ) : (
+        <div className="space-y-2">
+          {pauses.map((p, idx) => {
+            const absStart = shiftStartMin + p.startMinuteOffset;
+            const absEnd = absStart + p.durationMinutes;
+            return (
+              <div
+                key={idx}
+                className="grid grid-cols-12 items-center gap-1.5 rounded-lg border border-slate-200 bg-white p-2"
+              >
+                <input
+                  type="text"
+                  value={p.label}
+                  onChange={(e) => handleUpdatePause(idx, { label: e.target.value })}
+                  placeholder="Nome da pausa"
+                  className="col-span-4 rounded-md border border-slate-200 px-2 py-1 text-[11px] font-medium text-slate-800 focus:border-navy-700 focus:outline-none"
+                />
+                <input
+                  type="time"
+                  value={minutesToTime(absStart)}
+                  onChange={(e) => handleTimeChange(idx, e.target.value)}
+                  title="Horário de início da pausa"
+                  className="col-span-3 rounded-md border border-slate-200 px-1.5 py-1 font-mono text-[11px] text-slate-800 focus:border-navy-700 focus:outline-none"
+                />
+                <div className="col-span-2 flex items-center gap-1">
+                  <input
+                    type="number"
+                    min={1}
+                    max={120}
+                    value={p.durationMinutes}
+                    onChange={(e) =>
+                      handleUpdatePause(idx, {
+                        durationMinutes: Math.max(1, Number(e.target.value) || 10),
+                      })
+                    }
+                    title="Duração em minutos"
+                    className="w-full rounded-md border border-slate-200 px-1.5 py-1 text-center font-mono text-[11px] font-semibold text-navy-900 focus:border-navy-700 focus:outline-none"
+                  />
+                  <span className="text-[10px] text-slate-400">m</span>
+                </div>
+                <span className="col-span-2 text-right font-mono text-[10px] text-slate-400">
+                  → {minutesToTime(absEnd)}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handleRemovePause(idx)}
+                  title="Remover pausa"
+                  className="col-span-1 flex justify-center rounded-md p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
 
 // ============================================================================
 // Modal: Criar / Editar Operador do Call Center
@@ -49,6 +193,11 @@ export function AgentModal({
   const [defaultOffWeekday, setDefaultOffWeekday] = useState<number>(
     agent?.defaultOffWeekday ?? 6
   );
+  const [pauses, setPauses] = useState<PauseBlock[]>(() =>
+    agent && agent.pauses.length > 0
+      ? agent.pauses.map((p) => ({ ...p }))
+      : buildNr17Pauses((nextSortOrder % 4) * 10)
+  );
 
   const handlePeriodChange = (nextPeriod: ShiftPeriod) => {
     setPeriod(nextPeriod);
@@ -56,10 +205,12 @@ export function AgentModal({
       setDailyMinutes(360);
       setDefaultEnd(computeEndTime(defaultStart, 360));
       setSaturdayEnd(computeEndTime(saturdayStart, 360));
+      setPauses(buildInternPauses());
     } else if (dailyMinutes === 360) {
       setDailyMinutes(432);
       setDefaultEnd(computeEndTime(defaultStart, 432));
       setSaturdayEnd(computeEndTime(saturdayStart, 432));
+      setPauses(buildNr17Pauses((nextSortOrder % 4) * 10));
     }
   };
 
@@ -84,12 +235,9 @@ export function AgentModal({
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, "-")}-${Date.now().toString(36)}`;
 
-    const pauses =
-      agent && agent.dailyMinutes === dailyMinutes && agent.pauses.length > 0
-        ? agent.pauses
-        : dailyMinutes <= 360
-          ? buildInternPauses()
-          : buildNr17Pauses((nextSortOrder % 4) * 10);
+    const sortedPauses = [...pauses].sort(
+      (a, b) => a.startMinuteOffset - b.startMinuteOffset
+    );
 
     onSave({
       id,
@@ -101,7 +249,7 @@ export function AgentModal({
       saturdayStart,
       saturdayEnd,
       defaultOffWeekday,
-      pauses,
+      pauses: sortedPauses,
       active: true,
       sortOrder: agent?.sortOrder ?? nextSortOrder,
     });
@@ -109,8 +257,8 @@ export function AgentModal({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-sm">
-      <div className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white shadow-xl">
-        <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4">
+      <div className="max-h-[90vh] w-full max-w-xl overflow-y-auto rounded-2xl border border-slate-200 bg-white shadow-xl">
+        <div className="sticky top-0 z-10 flex items-center justify-between border-b border-slate-200 bg-white px-5 py-4">
           <h3 className="text-base font-bold text-slate-900">
             {agent ? `Editar Operador — ${agent.name}` : "Novo Operador (Call Center)"}
           </h3>
@@ -218,6 +366,13 @@ export function AgentModal({
             </select>
           </div>
 
+          {/* Editor de Pausas 10-20-10 */}
+          <PauseListEditor
+            shiftStart={defaultStart}
+            pauses={pauses}
+            onChange={setPauses}
+          />
+
           <div className="flex items-center justify-between border-t border-slate-100 pt-4">
             {agent && onDelete ? (
               <button
@@ -255,7 +410,7 @@ export function AgentModal({
 }
 
 // ============================================================================
-// Modal: Ajustar Horário de Um Dia Específico
+// Modal: Ajustar Horário e Pausas de Um Dia Específico
 // ============================================================================
 interface DayShiftModalProps {
   agent: CallCenterAgent;
@@ -275,6 +430,16 @@ export function DayShiftModal({
   const [isOff, setIsOff] = useState(shift.isOff);
   const [startTime, setStartTime] = useState(shift.startTime || agent.defaultStart);
   const [endTime, setEndTime] = useState(shift.endTime || agent.defaultEnd);
+  const [useCustomPauses, setUseCustomPauses] = useState<boolean>(
+    Boolean(shift.customPauses && shift.customPauses.length > 0)
+  );
+  const [dayPauses, setDayPauses] = useState<PauseBlock[]>(() => {
+    const source =
+      shift.customPauses && shift.customPauses.length > 0
+        ? shift.customPauses
+        : agent.pauses;
+    return source.map((p) => ({ ...p }));
+  });
 
   const handleStartChange = (val: string) => {
     setStartTime(val);
@@ -283,21 +448,25 @@ export function DayShiftModal({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    const sortedDayPauses = [...dayPauses].sort(
+      (a, b) => a.startMinuteOffset - b.startMinuteOffset
+    );
     onSave({
       ...shift,
       isOff,
       startTime: isOff ? null : startTime,
       endTime: isOff ? null : endTime,
+      customPauses: !isOff && useCustomPauses ? sortedDayPauses : null,
     });
   };
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-sm">
-      <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white shadow-xl">
-        <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4">
+      <div className="max-h-[90vh] w-full max-w-xl overflow-y-auto rounded-2xl border border-slate-200 bg-white shadow-xl">
+        <div className="sticky top-0 z-10 flex items-center justify-between border-b border-slate-200 bg-white px-5 py-4">
           <div>
             <h3 className="text-sm font-bold text-slate-900">
-              Ajustar Turno — {agent.name}
+              Ajustar Turno &amp; Pausas — {agent.name}
             </h3>
             <p className="text-xs text-slate-500">{dayLabel}</p>
           </div>
@@ -337,28 +506,56 @@ export function DayShiftModal({
           </div>
 
           {!isOff && (
-            <div className="grid grid-cols-2 gap-3 rounded-xl bg-slate-50 p-3">
-              <div>
-                <label className="mb-1 block font-semibold text-slate-700">Entrada</label>
-                <input
-                  type="time"
-                  value={startTime}
-                  onChange={(e) => handleStartChange(e.target.value)}
-                  className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-sm"
-                />
+            <>
+              <div className="grid grid-cols-2 gap-3 rounded-xl bg-slate-50 p-3">
+                <div>
+                  <label className="mb-1 block font-semibold text-slate-700">Entrada</label>
+                  <input
+                    type="time"
+                    value={startTime}
+                    onChange={(e) => handleStartChange(e.target.value)}
+                    className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block font-semibold text-slate-700">
+                    Saída (auto +{agent.dailyMinutes === 360 ? "06:00" : "07:12"})
+                  </label>
+                  <input
+                    type="time"
+                    value={endTime}
+                    onChange={(e) => setEndTime(e.target.value)}
+                    className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-sm"
+                  />
+                </div>
               </div>
-              <div>
-                <label className="mb-1 block font-semibold text-slate-700">
-                  Saída (auto +{agent.dailyMinutes === 360 ? "06:00" : "07:12"})
-                </label>
+
+              <label className="flex cursor-pointer items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2.5">
                 <input
-                  type="time"
-                  value={endTime}
-                  onChange={(e) => setEndTime(e.target.value)}
-                  className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-sm"
+                  type="checkbox"
+                  checked={useCustomPauses}
+                  onChange={(e) => setUseCustomPauses(e.target.checked)}
+                  className="h-4 w-4 rounded border-slate-300 accent-navy-900"
                 />
-              </div>
-            </div>
+                <span className="font-semibold text-slate-700">
+                  Personalizar pausas 10-20-10 somente para este dia ({dayLabel})
+                </span>
+              </label>
+
+              {useCustomPauses ? (
+                <PauseListEditor
+                  shiftStart={startTime}
+                  pauses={dayPauses}
+                  onChange={setDayPauses}
+                />
+              ) : (
+                <p className="rounded-xl bg-slate-50 px-3 py-2 text-[11px] text-slate-500">
+                  Usando as pausas padrão de <strong>{agent.name}</strong>. Para mudar o
+                  padrão de todos os dias, clique no nome dele na aba{" "}
+                  <strong>Escala Call Center</strong>.
+                </p>
+              )}
+            </>
           )}
 
           <div className="flex justify-end gap-2 border-t border-slate-100 pt-3">
@@ -373,7 +570,7 @@ export function DayShiftModal({
               type="submit"
               className="rounded-xl bg-navy-900 px-4 py-2 font-semibold text-white hover:bg-navy-800"
             >
-              Salvar Horário
+              Salvar Turno
             </button>
           </div>
         </form>

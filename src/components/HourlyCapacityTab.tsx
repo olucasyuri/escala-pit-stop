@@ -132,7 +132,8 @@ export function HourlyCapacityTab({
             </h3>
             <p className="text-xs text-slate-500">
               Barra escura = em atendimento · Trechos claros = pausas regulamentares
-              10-20-10 (ou 15m estagiário). Clique na linha para ajustar o horário deste dia.
+              10-20-10 (ou 15m estagiário). Clique na linha para ajustar o horário ou as
+              pausas deste dia.
             </p>
           </div>
           <div className="flex items-center gap-3 text-[11px] text-slate-600">
