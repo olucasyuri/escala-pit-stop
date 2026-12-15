@@ -8,17 +8,25 @@ import {
   CheckCircle2,
   Clock,
   Headphones,
+  Megaphone,
+  Pin,
   RotateCcw,
   ShieldCheck,
   Sliders,
   TrendingUp,
+  UserMinus,
   Users,
 } from "lucide-react";
 import {
+  ABSENCE_REASON_META,
   OPERATING_HOURS,
+  addDays,
   computeControlDeskMonthSummary,
+  daysBetweenInclusive,
   formatBrDate,
   formatDayMonth,
+  getAbsencePhase,
+  getTodayIso,
   type DayCapacityReport,
   type WeekAnalyticsSummary,
 } from "@/lib/scheduleEngine";
@@ -26,16 +34,31 @@ import type {
   AnalyticsSettings,
   ControlDeskMember,
   ControlDeskSaturdayShift,
+  EmployeeNote,
+  TeamAbsence,
+  TeamAnnouncement,
 } from "@/types/schedule";
 import { SEED_SETTINGS } from "@/lib/seedData";
+
+export type AppSectionId =
+  | "overview"
+  | "callcenter"
+  | "hourly"
+  | "controldesk"
+  | "absences"
+  | "announcements"
+  | "people";
 
 interface OverviewAnalyticsTabProps {
   weekSummary: WeekAnalyticsSummary;
   settings: AnalyticsSettings;
   controlDeskMembers: ControlDeskMember[];
   controlDeskShifts: ControlDeskSaturdayShift[];
+  absences: TeamAbsence[];
+  announcements: TeamAnnouncement[];
+  notes: EmployeeNote[];
   onChangeSettings: (next: AnalyticsSettings) => void;
-  onNavigateTab: (tab: "overview" | "callcenter" | "hourly" | "controldesk") => void;
+  onNavigateTab: (tab: AppSectionId) => void;
   onSelectHourlyDay: (dayIndex: number) => void;
 }
 
@@ -44,11 +67,39 @@ export function OverviewAnalyticsTab({
   settings,
   controlDeskMembers,
   controlDeskShifts,
+  absences,
+  announcements,
+  notes,
   onChangeSettings,
   onNavigateTab,
   onSelectHourlyDay,
 }: OverviewAnalyticsTabProps) {
   const [selectedDayIdx, setSelectedDayIdx] = useState<number>(0);
+  const todayIso = useMemo(() => getTodayIso(), []);
+
+  const pinnedAnnouncements = useMemo(() => {
+    const pinned = announcements.filter((a) => a.pinned);
+    return (pinned.length > 0 ? pinned : announcements).slice(0, 2);
+  }, [announcements]);
+
+  const activeOrUpcomingAbsences = useMemo(() => {
+    return absences
+      .map((ab) => ({
+        ...ab,
+        phase: getAbsencePhase(ab, todayIso),
+        totalDays: daysBetweenInclusive(ab.startDate, ab.endDate),
+        returnDate: addDays(ab.endDate, 1),
+      }))
+      .filter((a) => a.phase === "ativo" || a.phase === "programado")
+      .sort((a, b) => {
+        if (a.phase !== b.phase) return a.phase === "ativo" ? -1 : 1;
+        return a.startDate.localeCompare(b.startDate);
+      });
+  }, [absences, todayIso]);
+
+  const activeOffTodayCount = activeOrUpcomingAbsences.filter(
+    (a) => a.phase === "ativo"
+  ).length;
 
   const selectedDay: DayCapacityReport =
     weekSummary.days[selectedDayIdx] ?? weekSummary.days[0];
@@ -136,6 +187,147 @@ export function OverviewAnalyticsTab({
 
   return (
     <div className="space-y-6">
+      {/* Faixa de Comando da Gestão: Avisos Fixados + Quem está OFF */}
+      <section className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+        {/* Mural de Avisos Fixados */}
+        <div className="flex flex-col justify-between rounded-2xl border border-slate-200 bg-white p-4 shadow-sm lg:col-span-7">
+          <div>
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-navy-900">
+                <Megaphone className="h-4 w-4 text-navy-800" />
+                Avisos &amp; Comunicados da Gestão
+              </h2>
+              <button
+                type="button"
+                onClick={() => onNavigateTab("announcements")}
+                className="text-xs font-semibold text-navy-800 hover:underline"
+              >
+                Abrir Mural ({announcements.length}) →
+              </button>
+            </div>
+
+            {pinnedAnnouncements.length === 0 ? (
+              <p className="mt-3 text-xs text-slate-400">
+                Nenhum aviso publicado ainda. Clique em &ldquo;Abrir Mural&rdquo; para
+                criar um comunicado para a equipe.
+              </p>
+            ) : (
+              <div className="mt-3 space-y-2">
+                {pinnedAnnouncements.map((ann) => (
+                  <div
+                    key={ann.id}
+                    className={`rounded-xl border border-slate-200 border-l-4 bg-slate-50/70 p-3 ${
+                      ann.priority === "alta"
+                        ? "border-l-rose-500"
+                        : ann.priority === "media"
+                          ? "border-l-amber-500"
+                          : "border-l-navy-800"
+                    }`}
+                  >
+                    <div className="flex items-center gap-1.5">
+                      {ann.pinned && <Pin className="h-3 w-3 text-navy-700" />}
+                      <p className="text-xs font-bold text-slate-900">{ann.title}</p>
+                    </div>
+                    <p className="mt-1 line-clamp-2 text-xs text-slate-600">
+                      {ann.content}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="mt-3 flex items-center justify-between border-t border-slate-100 pt-2.5 text-[11px] text-slate-500">
+            <span>
+              Notas da equipe registradas:{" "}
+              <strong className="font-mono text-slate-800">{notes.length}</strong>
+            </span>
+            <button
+              type="button"
+              onClick={() => onNavigateTab("people")}
+              className="font-semibold text-navy-800 hover:underline"
+            >
+              Ver Dossiê &amp; Notas →
+            </button>
+          </div>
+        </div>
+
+        {/* Quem está OFF Agora & Próximos */}
+        <div className="flex flex-col justify-between rounded-2xl border border-slate-200 bg-white p-4 shadow-sm lg:col-span-5">
+          <div>
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-slate-800">
+                <UserMinus className="h-4 w-4 text-rose-600" />
+                Quem está OFF
+                {activeOffTodayCount > 0 && (
+                  <span className="rounded-full bg-rose-100 px-2 py-0.5 font-mono text-[10px] font-bold text-rose-700">
+                    {activeOffTodayCount} hoje
+                  </span>
+                )}
+              </h2>
+              <button
+                type="button"
+                onClick={() => onNavigateTab("absences")}
+                className="text-xs font-semibold text-rose-700 hover:underline"
+              >
+                Gerenciar OFF →
+              </button>
+            </div>
+
+            {activeOrUpcomingAbsences.length === 0 ? (
+              <div className="mt-3 flex items-center gap-2.5 rounded-xl border border-emerald-200/80 bg-emerald-50/70 p-3 text-xs text-emerald-900">
+                <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
+                <div>
+                  <p className="font-bold">Equipe 100% ativa!</p>
+                  <p className="text-[11px] text-emerald-800">
+                    Ninguém OFF hoje ou programado. Use &ldquo;Gerenciar OFF&rdquo; para
+                    lançar férias, atestados ou folgas extras.
+                  </p>
+                </div>
+              </div>
+            ) : (
+              <div className="mt-3 space-y-2">
+                {activeOrUpcomingAbsences.slice(0, 3).map((ab) => {
+                  const meta = ABSENCE_REASON_META[ab.reasonType];
+                  return (
+                    <div
+                      key={ab.id}
+                      className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50/80 px-3 py-2 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span className="truncate font-bold text-slate-900">
+                            {ab.personName}
+                          </span>
+                          <span
+                            className={`rounded-full border px-1.5 py-0.5 text-[9px] font-bold ${meta.badgeClass}`}
+                          >
+                            {meta.shortLabel}
+                          </span>
+                        </div>
+                        <p className="text-[10px] text-slate-500">
+                          {ab.phase === "ativo"
+                            ? `OFF hoje · volta ${formatDayMonth(ab.returnDate)}`
+                            : `Inicia ${formatDayMonth(ab.startDate)}`}
+                          {ab.reasonDetail ? ` · ${ab.reasonDetail}` : ""}
+                        </p>
+                      </div>
+                      <span className="shrink-0 rounded-lg bg-white px-2 py-1 font-mono text-[11px] font-extrabold text-navy-900 ring-1 ring-slate-200">
+                        {ab.totalDays}d
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          <div className="mt-3 border-t border-slate-100 pt-2.5 text-[11px] text-slate-500">
+            Ausências ativas descontam automaticamente da capacidade TMA.
+          </div>
+        </div>
+      </section>
+
       {/* Barra de Simulação Operacional em Tempo Real */}
       <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5">
         <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">

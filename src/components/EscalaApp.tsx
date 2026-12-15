@@ -11,13 +11,24 @@ import {
   Database,
   FileSpreadsheet,
   Headphones,
+  Megaphone,
+  Menu,
   RefreshCw,
   ShieldCheck,
+  StickyNote,
+  UserMinus,
+  X,
 } from "lucide-react";
-import { OverviewAnalyticsTab } from "@/components/OverviewAnalyticsTab";
+import {
+  OverviewAnalyticsTab,
+  type AppSectionId,
+} from "@/components/OverviewAnalyticsTab";
 import { CallCenterGridTab } from "@/components/CallCenterGridTab";
 import { HourlyCapacityTab } from "@/components/HourlyCapacityTab";
 import { ControlDeskTab } from "@/components/ControlDeskTab";
+import { AbsencesTab } from "@/components/AbsencesTab";
+import { AnnouncementsTab } from "@/components/AnnouncementsTab";
+import { PeopleNotesTab } from "@/components/PeopleNotesTab";
 import {
   AgentModal,
   ControlDeskMemberModal,
@@ -28,6 +39,9 @@ import {
 import {
   deleteCallCenterAgent,
   deleteControlDeskMember,
+  deleteEmployeeNote,
+  deleteTeamAbsence,
+  deleteTeamAnnouncement,
   loadWorkspace,
   saveLocalState,
   seedWorkspaceToSupabase,
@@ -37,11 +51,16 @@ import {
   upsertCallCenterShiftsBulk,
   upsertControlDeskMember,
   upsertControlDeskShift,
+  upsertEmployeeNote,
+  upsertTeamAbsence,
+  upsertTeamAnnouncement,
 } from "@/lib/repository";
 import {
   buildShiftMap,
   computeWeekAnalytics,
+  getAbsencePhase,
   getDefaultCompOffMonday,
+  getTodayIso,
   getWeekday,
   resolveAgentShiftForDate,
   timeToMinutes,
@@ -53,12 +72,47 @@ import type {
   CallCenterShift,
   ControlDeskMember,
   ControlDeskSaturdayShift,
+  EmployeeNote,
   PauseBlock,
   StorageMode,
+  TeamAbsence,
+  TeamAnnouncement,
   WorkspaceState,
 } from "@/types/schedule";
 
-type ActiveTab = "overview" | "callcenter" | "hourly" | "controldesk";
+const SECTION_META: Record<
+  AppSectionId,
+  { title: string; subtitle: string }
+> = {
+  overview: {
+    title: "Painel Geral da Gestão",
+    subtitle: "Avisos, quem está OFF hoje, capacidade TMA e visão integrada do setor",
+  },
+  callcenter: {
+    title: "Escala Call Center (5×2)",
+    subtitle: "Grade semanal interativa, folgas 5×2, alertas OFF e edição de operadores",
+  },
+  hourly: {
+    title: "Por Horário, Pausas 10-20-10 & TMA",
+    subtitle: "Linha do tempo em cascata, ajuste rápido de horários/pausas e sobra/falta",
+  },
+  controldesk: {
+    title: "Control Desk — Sábados & Folgas",
+    subtitle: "Escala 08h às 18h, revezamento de sábados e folgas compensatórias",
+  },
+  absences: {
+    title: "Quem está OFF (Ausências)",
+    subtitle: "Férias, atestados, licenças, folgas extras, contagem de dias e impacto no TMA",
+  },
+  announcements: {
+    title: "Mural de Avisos & Comunicados",
+    subtitle: "Avisos fixados no painel e cópia formatada em 1 clique para o WhatsApp",
+  },
+  people: {
+    title: "Notas & Dossiê 360° da Equipe",
+    subtitle: "Ficha completa por colaborador, feedbacks, elogios, alertas, 1:1 e avaliações",
+  },
+};
 
 export function EscalaApp() {
   const [workspace, setWorkspace] = useState<WorkspaceState>(() =>
@@ -70,11 +124,13 @@ export function EscalaApp() {
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
-  const [activeTab, setActiveTab] = useState<ActiveTab>("overview");
+  const [activeTab, setActiveTab] = useState<AppSectionId>("overview");
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [weekMonday, setWeekMonday] = useState<string>(INITIAL_WEEK_MONDAY);
   const [hourlyDayIdx, setHourlyDayIdx] = useState<number>(0);
+  const [absencePreselectId, setAbsencePreselectId] = useState<string | null>(null);
 
-  // Modais
+  // Modais / Drawers
   const [editingAgent, setEditingAgent] = useState<CallCenterAgent | null>(null);
   const [showNewAgentModal, setShowNewAgentModal] = useState(false);
   const [editingDayShift, setEditingDayShift] = useState<{
@@ -93,7 +149,7 @@ export function EscalaApp() {
   const showToast = useCallback((message: string) => {
     setToast(message);
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = setTimeout(() => setToast(null), 2600);
+    toastTimerRef.current = setTimeout(() => setToast(null), 2800);
   }, []);
 
   const refreshFromBackend = useCallback(async () => {
@@ -110,7 +166,6 @@ export function EscalaApp() {
     void refreshFromBackend();
   }, [refreshFromBackend]);
 
-  // Sempre espelha no localStorage quando em modo local
   const persistLocalIfNeeded = useCallback(
     (next: WorkspaceState, currentMode: StorageMode) => {
       if (currentMode === "local") {
@@ -120,16 +175,43 @@ export function EscalaApp() {
     []
   );
 
+  const todayIso = useMemo(() => getTodayIso(), []);
+
+  const activeOffTodayCount = useMemo(
+    () =>
+      workspace.absences.filter((a) => getAbsencePhase(a, todayIso) === "ativo").length,
+    [workspace.absences, todayIso]
+  );
+
   const weekSummary = useMemo(
     () =>
       computeWeekAnalytics(
         workspace.agents,
         weekMonday,
         workspace.shifts,
-        workspace.settings
+        workspace.settings,
+        workspace.absences
       ),
-    [workspace.agents, weekMonday, workspace.shifts, workspace.settings]
+    [
+      workspace.agents,
+      weekMonday,
+      workspace.shifts,
+      workspace.settings,
+      workspace.absences,
+    ]
   );
+
+  const totalStaffCount =
+    workspace.agents.filter((a) => a.active).length +
+    workspace.controlDeskMembers.filter((m) => m.active).length;
+
+  const navigateTo = useCallback((section: AppSectionId) => {
+    setActiveTab(section);
+    setMobileMenuOpen(false);
+    if (section !== "absences") {
+      setAbsencePreselectId(null);
+    }
+  }, []);
 
   // ============================================================================
   // Handlers: Call Center
@@ -533,6 +615,132 @@ export function EscalaApp() {
     [mode, persistLocalIfNeeded, showToast]
   );
 
+  // ============================================================================
+  // Handlers: Gestão (Ausências OFF, Mural de Avisos, Notas de Colaboradores)
+  // ============================================================================
+  const handleSaveAbsence = useCallback(
+    async (absence: TeamAbsence): Promise<{ error: string | null }> => {
+      const res = await upsertTeamAbsence(absence, mode);
+      if (res.error) return res;
+
+      setWorkspace((prev) => {
+        const exists = prev.absences.some((a) => a.id === absence.id);
+        const nextAbsences = exists
+          ? prev.absences.map((a) => (a.id === absence.id ? absence : a))
+          : [absence, ...prev.absences];
+        const next: WorkspaceState = { ...prev, absences: nextAbsences };
+        persistLocalIfNeeded(next, mode);
+        return next;
+      });
+      showToast(`Ausência de ${absence.personName} salva`);
+      return { error: null };
+    },
+    [mode, persistLocalIfNeeded, showToast]
+  );
+
+  const handleDeleteAbsence = useCallback(
+    async (id: string): Promise<{ error: string | null }> => {
+      const res = await deleteTeamAbsence(id, mode);
+      if (res.error) {
+        showToast(`Erro ao remover: ${res.error}`);
+        return res;
+      }
+      setWorkspace((prev) => {
+        const next: WorkspaceState = {
+          ...prev,
+          absences: prev.absences.filter((a) => a.id !== id),
+        };
+        persistLocalIfNeeded(next, mode);
+        return next;
+      });
+      showToast("Registro de ausência removido");
+      return { error: null };
+    },
+    [mode, persistLocalIfNeeded, showToast]
+  );
+
+  const handleSaveAnnouncement = useCallback(
+    async (ann: TeamAnnouncement): Promise<{ error: string | null }> => {
+      const res = await upsertTeamAnnouncement(ann, mode);
+      if (res.error) return res;
+
+      setWorkspace((prev) => {
+        const exists = prev.announcements.some((a) => a.id === ann.id);
+        const nextAnn = exists
+          ? prev.announcements.map((a) => (a.id === ann.id ? ann : a))
+          : [ann, ...prev.announcements];
+        const next: WorkspaceState = { ...prev, announcements: nextAnn };
+        persistLocalIfNeeded(next, mode);
+        return next;
+      });
+      showToast("Aviso salvo no mural");
+      return { error: null };
+    },
+    [mode, persistLocalIfNeeded, showToast]
+  );
+
+  const handleDeleteAnnouncement = useCallback(
+    async (id: string): Promise<{ error: string | null }> => {
+      const res = await deleteTeamAnnouncement(id, mode);
+      if (res.error) {
+        showToast(`Erro ao remover aviso: ${res.error}`);
+        return res;
+      }
+      setWorkspace((prev) => {
+        const next: WorkspaceState = {
+          ...prev,
+          announcements: prev.announcements.filter((a) => a.id !== id),
+        };
+        persistLocalIfNeeded(next, mode);
+        return next;
+      });
+      showToast("Aviso excluído");
+      return { error: null };
+    },
+    [mode, persistLocalIfNeeded, showToast]
+  );
+
+  const handleSaveNote = useCallback(
+    async (note: EmployeeNote): Promise<{ error: string | null }> => {
+      const res = await upsertEmployeeNote(note, mode);
+      if (res.error) return res;
+
+      setWorkspace((prev) => {
+        const exists = prev.notes.some((n) => n.id === note.id);
+        const nextNotes = exists
+          ? prev.notes.map((n) => (n.id === note.id ? note : n))
+          : [note, ...prev.notes];
+        const next: WorkspaceState = { ...prev, notes: nextNotes };
+        persistLocalIfNeeded(next, mode);
+        return next;
+      });
+      showToast(`Nota adicionada ao dossiê de ${note.personName}`);
+      return { error: null };
+    },
+    [mode, persistLocalIfNeeded, showToast]
+  );
+
+  const handleDeleteNote = useCallback(
+    async (id: string): Promise<{ error: string | null }> => {
+      const res = await deleteEmployeeNote(id, mode);
+      if (res.error) {
+        showToast(`Erro ao remover nota: ${res.error}`);
+        return res;
+      }
+      setWorkspace((prev) => {
+        const next: WorkspaceState = {
+          ...prev,
+          notes: prev.notes.filter((n) => n.id !== id),
+        };
+        persistLocalIfNeeded(next, mode);
+        return next;
+      });
+      showToast("Nota removida");
+      return { error: null };
+    },
+    [mode, persistLocalIfNeeded, showToast]
+  );
+
   const handleSeedSupabase = useCallback(async () => {
     const res = await seedWorkspaceToSupabase(workspace);
     if (res.error) {
@@ -552,66 +760,240 @@ export function EscalaApp() {
     showToast("Dados originais das planilhas restaurados");
   }, [showToast]);
 
-  const tabs: {
-    id: ActiveTab;
-    label: string;
-    shortLabel: string;
-    icon: React.ReactNode;
+  const navGroups: {
+    groupLabel: string;
+    items: {
+      id: AppSectionId;
+      label: string;
+      icon: React.ReactNode;
+      badge?: { text: string; tone: "rose" | "navy" | "slate" };
+    }[];
   }[] = [
     {
-      id: "overview",
-      label: "Visão Geral & Analítico",
-      shortLabel: "Analítico",
-      icon: <BarChart3 className="h-4 w-4" />,
+      groupLabel: "Operação & Escala",
+      items: [
+        {
+          id: "overview",
+          label: "Painel Geral",
+          icon: <BarChart3 className="h-4 w-4" />,
+        },
+        {
+          id: "callcenter",
+          label: "Escala Call Center",
+          icon: <Headphones className="h-4 w-4" />,
+        },
+        {
+          id: "hourly",
+          label: "Por Horário & TMA",
+          icon: <Clock className="h-4 w-4" />,
+        },
+        {
+          id: "controldesk",
+          label: "Control Desk",
+          icon: <ShieldCheck className="h-4 w-4" />,
+        },
+      ],
     },
     {
-      id: "callcenter",
-      label: "Escala Call Center (5×2)",
-      shortLabel: "Call Center",
-      icon: <Headphones className="h-4 w-4" />,
-    },
-    {
-      id: "hourly",
-      label: "Por Horário & TMA",
-      shortLabel: "Por Horário",
-      icon: <Clock className="h-4 w-4" />,
-    },
-    {
-      id: "controldesk",
-      label: "Control Desk (Sábados)",
-      shortLabel: "Control Desk",
-      icon: <ShieldCheck className="h-4 w-4" />,
+      groupLabel: "Gestão de Pessoas",
+      items: [
+        {
+          id: "absences",
+          label: "Quem está OFF",
+          icon: <UserMinus className="h-4 w-4" />,
+          badge:
+            activeOffTodayCount > 0
+              ? { text: String(activeOffTodayCount), tone: "rose" }
+              : undefined,
+        },
+        {
+          id: "announcements",
+          label: "Mural de Avisos",
+          icon: <Megaphone className="h-4 w-4" />,
+          badge:
+            workspace.announcements.length > 0
+              ? { text: String(workspace.announcements.length), tone: "navy" }
+              : undefined,
+        },
+        {
+          id: "people",
+          label: "Notas & Equipe",
+          icon: <StickyNote className="h-4 w-4" />,
+          badge: {
+            text: String(workspace.notes.length),
+            tone: "slate",
+          },
+        },
+      ],
     },
   ];
 
+  const currentMeta = SECTION_META[activeTab];
+
+  const renderSidebarContent = () => (
+    <div className="flex h-full flex-col bg-navy-950 text-slate-200">
+      {/* Brand */}
+      <div className="flex h-16 items-center justify-between border-b border-white/10 px-4">
+        <div className="flex items-center gap-2.5">
+          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-sky-500/20 text-sky-300 ring-1 ring-sky-400/30">
+            <CalendarRange className="h-5 w-5" />
+          </div>
+          <div>
+            <p className="text-sm font-extrabold tracking-tight text-white">
+              Central de Gestão
+            </p>
+            <p className="text-[10px] font-medium text-slate-400">
+              Call Center &amp; Control Desk
+            </p>
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={() => setMobileMenuOpen(false)}
+          className="rounded-lg p-1.5 text-slate-400 hover:bg-white/10 hover:text-white lg:hidden"
+        >
+          <X className="h-4 w-4" />
+        </button>
+      </div>
+
+      {/* Navigation groups */}
+      <nav className="flex-1 space-y-6 overflow-y-auto px-3 py-5">
+        {navGroups.map((group) => (
+          <div key={group.groupLabel}>
+            <p className="mb-2 px-3 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+              {group.groupLabel}
+            </p>
+            <div className="space-y-1">
+              {group.items.map((item) => {
+                const active = activeTab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => navigateTo(item.id)}
+                    className={`flex w-full items-center justify-between rounded-xl px-3 py-2.5 text-xs font-semibold transition ${
+                      active
+                        ? "bg-white text-navy-950 shadow-sm"
+                        : "text-slate-300 hover:bg-white/10 hover:text-white"
+                    }`}
+                  >
+                    <span className="flex items-center gap-2.5">
+                      {item.icon}
+                      {item.label}
+                    </span>
+                    {item.badge && (
+                      <span
+                        className={`rounded-full px-2 py-0.5 font-mono text-[10px] font-bold ${
+                          item.badge.tone === "rose"
+                            ? "bg-rose-500 text-white"
+                            : active
+                              ? "bg-navy-100 text-navy-900"
+                              : "bg-white/15 text-slate-200"
+                        }`}
+                      >
+                        {item.badge.text}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        ))}
+      </nav>
+
+      {/* Footer status card */}
+      <div className="space-y-2.5 border-t border-white/10 p-3.5 text-[11px]">
+        <div className="grid grid-cols-2 gap-2 rounded-xl bg-white/5 p-2.5">
+          <div>
+            <span className="block text-[10px] text-slate-400">Setor Ativo</span>
+            <strong className="font-mono text-xs text-white">
+              {totalStaffCount} pessoas
+            </strong>
+          </div>
+          <div>
+            <span className="block text-[10px] text-slate-400">TMA Atual</span>
+            <strong className="font-mono text-xs text-sky-300">
+              {workspace.settings.tmaMinutes} min
+            </strong>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => {
+            setMobileMenuOpen(false);
+            setShowSupabaseModal(true);
+          }}
+          className={`flex w-full items-center justify-center gap-1.5 rounded-xl px-3 py-2 text-xs font-semibold transition ${
+            mode === "supabase"
+              ? "bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-400/30 hover:bg-emerald-500/25"
+              : "bg-amber-500/15 text-amber-300 ring-1 ring-amber-400/30 hover:bg-amber-500/25"
+          }`}
+        >
+          {mode === "supabase" ? (
+            <>
+              <Cloud className="h-3.5 w-3.5" />
+              Supabase Conectado
+            </>
+          ) : (
+            <>
+              <CloudOff className="h-3.5 w-3.5" />
+              Modo Local
+            </>
+          )}
+        </button>
+      </div>
+    </div>
+  );
+
   return (
-    <div className="min-h-screen bg-slate-50">
-      {/* Top Navbar */}
-      <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur-sm">
-        <div className="mx-auto max-w-7xl px-4 sm:px-6">
-          <div className="flex h-16 items-center justify-between gap-3">
-            {/* Marca */}
-            <div className="flex items-center gap-3">
-              <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-navy-900 text-white shadow-sm">
-                <CalendarRange className="h-5 w-5" />
-              </div>
-              <div>
-                <h1 className="text-sm font-extrabold tracking-tight text-slate-900 sm:text-base">
-                  Escala 5×2 — Operação Integrada
+    <div className="flex min-h-screen bg-slate-50">
+      {/* Desktop Sidebar */}
+      <aside className="hidden w-64 shrink-0 lg:sticky lg:top-0 lg:block lg:h-screen">
+        {renderSidebarContent()}
+      </aside>
+
+      {/* Mobile Sidebar Drawer */}
+      {mobileMenuOpen && (
+        <div className="fixed inset-0 z-50 flex lg:hidden">
+          <div className="w-72 max-w-[82vw] shadow-2xl">{renderSidebarContent()}</div>
+          <div
+            className="flex-1 bg-slate-900/50 backdrop-blur-[2px]"
+            onClick={() => setMobileMenuOpen(false)}
+          />
+        </div>
+      )}
+
+      {/* Main Content Area */}
+      <div className="flex min-w-0 flex-1 flex-col">
+        {/* Top Command Header */}
+        <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur-sm">
+          <div className="flex h-16 items-center justify-between gap-3 px-4 sm:px-6">
+            <div className="flex min-w-0 items-center gap-3">
+              <button
+                type="button"
+                onClick={() => setMobileMenuOpen(true)}
+                className="rounded-xl border border-slate-200 p-2 text-slate-600 hover:bg-slate-50 lg:hidden"
+                aria-label="Abrir menu"
+              >
+                <Menu className="h-4 w-4" />
+              </button>
+              <div className="min-w-0">
+                <h1 className="truncate text-sm font-extrabold tracking-tight text-slate-900 sm:text-base">
+                  {currentMeta.title}
                 </h1>
-                <p className="hidden text-[11px] text-slate-500 sm:block">
-                  Call Center (07:12 · TMA {workspace.settings.tmaMinutes}m) &amp; Control
-                  Desk (08h–18h)
+                <p className="hidden truncate text-[11px] text-slate-500 sm:block">
+                  {currentMeta.subtitle}
                 </p>
               </div>
             </div>
 
-            {/* Ações: Baixar Excel (.xlsx) + Status Supabase + Sync */}
-            <div className="flex items-center gap-2">
+            <div className="flex shrink-0 items-center gap-2">
               <a
                 href={`/api/export-excel?week=${encodeURIComponent(weekMonday)}`}
                 download={`Escala_5x2_CallCenter_ControlDesk_${weekMonday}.xlsx`}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white shadow-sm transition hover:bg-emerald-700"
+                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-emerald-700"
                 title="Baixar planilha Excel (.xlsx) formatada com Escala, Pausas 10-20-10 e Control Desk"
               >
                 <FileSpreadsheet className="h-3.5 w-3.5" />
@@ -619,35 +1001,11 @@ export function EscalaApp() {
                 <span className="sm:hidden">Excel</span>
               </a>
 
-              <button
-                type="button"
-                onClick={() => setShowSupabaseModal(true)}
-                className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold transition ${
-                  mode === "supabase"
-                    ? "border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100"
-                    : "border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100"
-                }`}
-              >
-                {mode === "supabase" ? (
-                  <>
-                    <Cloud className="h-3.5 w-3.5" />
-                    <span className="hidden sm:inline">Supabase Conectado</span>
-                    <span className="sm:hidden">Nuvem</span>
-                  </>
-                ) : (
-                  <>
-                    <CloudOff className="h-3.5 w-3.5" />
-                    <span className="hidden sm:inline">Modo Local (Config. Supabase)</span>
-                    <span className="sm:hidden">Local</span>
-                  </>
-                )}
-              </button>
-
               {mode === "supabase" && (
                 <button
                   type="button"
                   onClick={() => void refreshFromBackend()}
-                  title="Recarregar do Supabase"
+                  title="Sincronizar com Supabase"
                   className="rounded-xl border border-slate-200 bg-white p-2 text-slate-600 transition hover:bg-slate-50 hover:text-slate-900"
                 >
                   <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
@@ -655,127 +1013,142 @@ export function EscalaApp() {
               )}
             </div>
           </div>
+        </header>
 
-          {/* Navegação por Abas */}
-          <nav className="-mb-px flex gap-1 overflow-x-auto pb-0.5">
-            {tabs.map((tab) => {
-              const active = activeTab === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => setActiveTab(tab.id)}
-                  className={`inline-flex shrink-0 items-center gap-2 border-b-2 px-3.5 py-2.5 text-xs font-semibold transition sm:text-sm ${
-                    active
-                      ? "border-navy-900 text-navy-900"
-                      : "border-transparent text-slate-500 hover:border-slate-300 hover:text-slate-800"
-                  }`}
-                >
-                  {tab.icon}
-                  <span className="hidden sm:inline">{tab.label}</span>
-                  <span className="sm:hidden">{tab.shortLabel}</span>
-                </button>
-              );
-            })}
-          </nav>
-        </div>
-      </header>
-
-      {/* Banners informativos (Seed inicial Supabase / Erros) */}
-      <main className="mx-auto max-w-7xl px-4 py-6 sm:px-6">
-        {needsSeedInSupabase && mode === "supabase" && (
-          <div className="mb-5 flex flex-col items-start justify-between gap-3 rounded-2xl border border-emerald-200 bg-emerald-50 p-4 text-xs text-emerald-950 sm:flex-row sm:items-center">
-            <div className="flex items-center gap-2.5">
-              <Database className="h-5 w-5 shrink-0 text-emerald-700" />
-              <div>
-                <p className="font-bold">
-                  Supabase conectado, mas as tabelas ainda estão vazias!
-                </p>
-                <p className="text-emerald-800">
-                  Clique no botão ao lado para gravar os 15 colaboradores do Call Center
-                  + 3 analistas do Control Desk (Dez/26 e Jan/27) diretamente no banco.
-                </p>
+        {/* Page Body */}
+        <main className="mx-auto w-full max-w-7xl flex-1 px-4 py-6 sm:px-6">
+          {needsSeedInSupabase && mode === "supabase" && (
+            <div className="mb-5 flex flex-col items-start justify-between gap-3 rounded-2xl border border-emerald-200 bg-emerald-50 p-4 text-xs text-emerald-950 sm:flex-row sm:items-center">
+              <div className="flex items-center gap-2.5">
+                <Database className="h-5 w-5 shrink-0 text-emerald-700" />
+                <div>
+                  <p className="font-bold">
+                    Supabase conectado, mas as tabelas ainda estão vazias!
+                  </p>
+                  <p className="text-emerald-800">
+                    Clique no botão ao lado para gravar os colaboradores do Call Center +
+                    Control Desk diretamente no banco.
+                  </p>
+                </div>
               </div>
+              <button
+                type="button"
+                onClick={() => void handleSeedSupabase()}
+                className="shrink-0 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold text-white shadow-sm transition hover:bg-emerald-700"
+              >
+                Popular dados iniciais no Supabase
+              </button>
             </div>
-            <button
-              type="button"
-              onClick={() => void handleSeedSupabase()}
-              className="shrink-0 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold text-white shadow-sm transition hover:bg-emerald-700"
-            >
-              Popular dados iniciais no Supabase
-            </button>
-          </div>
-        )}
+          )}
 
-        {bannerError && (
-          <div className="mb-5 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
-            {bannerError}
-          </div>
-        )}
+          {bannerError && (
+            <div className="mb-5 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
+              {bannerError}
+            </div>
+          )}
 
-        {/* Conteúdo da Aba Ativa */}
-        {activeTab === "overview" && (
-          <OverviewAnalyticsTab
-            weekSummary={weekSummary}
-            settings={workspace.settings}
-            controlDeskMembers={workspace.controlDeskMembers}
-            controlDeskShifts={workspace.controlDeskShifts}
-            onChangeSettings={handleChangeSettings}
-            onNavigateTab={setActiveTab}
-            onSelectHourlyDay={setHourlyDayIdx}
-          />
-        )}
+          {activeTab === "overview" && (
+            <OverviewAnalyticsTab
+              weekSummary={weekSummary}
+              settings={workspace.settings}
+              controlDeskMembers={workspace.controlDeskMembers}
+              controlDeskShifts={workspace.controlDeskShifts}
+              absences={workspace.absences}
+              announcements={workspace.announcements}
+              notes={workspace.notes}
+              onChangeSettings={handleChangeSettings}
+              onNavigateTab={navigateTo}
+              onSelectHourlyDay={setHourlyDayIdx}
+            />
+          )}
 
-        {activeTab === "callcenter" && (
-          <CallCenterGridTab
-            agents={workspace.agents}
-            shifts={workspace.shifts}
-            weekMonday={weekMonday}
-            weekSummary={weekSummary}
-            onChangeWeekMonday={setWeekMonday}
-            onToggleShiftOff={handleToggleShiftOff}
-            onEditAgent={(agent) => setEditingAgent(agent)}
-            onAddAgent={() => setShowNewAgentModal(true)}
-            onEditDayShift={(agent, shift, dayLabel) =>
-              setEditingDayShift({
-                agentId: agent.id,
-                shiftDate: shift.shiftDate,
-                dayLabel,
-                fromTimeline: false,
-              })
-            }
-          />
-        )}
+          {activeTab === "callcenter" && (
+            <CallCenterGridTab
+              agents={workspace.agents}
+              shifts={workspace.shifts}
+              absences={workspace.absences}
+              weekMonday={weekMonday}
+              weekSummary={weekSummary}
+              onChangeWeekMonday={setWeekMonday}
+              onToggleShiftOff={handleToggleShiftOff}
+              onEditAgent={(agent) => setEditingAgent(agent)}
+              onAddAgent={() => setShowNewAgentModal(true)}
+              onEditDayShift={(agent, shift, dayLabel) =>
+                setEditingDayShift({
+                  agentId: agent.id,
+                  shiftDate: shift.shiftDate,
+                  dayLabel,
+                  fromTimeline: false,
+                })
+              }
+              onOpenAbsences={() => navigateTo("absences")}
+            />
+          )}
 
-        {activeTab === "hourly" && (
-          <HourlyCapacityTab
-            weekSummary={weekSummary}
-            selectedDayIdx={hourlyDayIdx}
-            settings={workspace.settings}
-            onSelectDayIdx={setHourlyDayIdx}
-            onChangeDemandHour={handleChangeDemandHour}
-            onEditDayShift={(agent, shift, dayLabel) =>
-              setEditingDayShift({
-                agentId: agent.id,
-                shiftDate: shift.shiftDate,
-                dayLabel,
-                fromTimeline: true,
-              })
-            }
-          />
-        )}
+          {activeTab === "hourly" && (
+            <HourlyCapacityTab
+              weekSummary={weekSummary}
+              selectedDayIdx={hourlyDayIdx}
+              settings={workspace.settings}
+              onSelectDayIdx={setHourlyDayIdx}
+              onChangeDemandHour={handleChangeDemandHour}
+              onEditDayShift={(agent, shift, dayLabel) =>
+                setEditingDayShift({
+                  agentId: agent.id,
+                  shiftDate: shift.shiftDate,
+                  dayLabel,
+                  fromTimeline: true,
+                })
+              }
+            />
+          )}
 
-        {activeTab === "controldesk" && (
-          <ControlDeskTab
-            members={workspace.controlDeskMembers}
-            shifts={workspace.controlDeskShifts}
-            onToggleSaturdayWork={handleToggleControlDeskSaturday}
-            onUpdateCompOffDate={handleUpdateCompOffDate}
-            onAddMember={() => setShowNewCdModal(true)}
-            onEditMember={(member) => setEditingCdMember(member)}
-          />
-        )}
-      </main>
+          {activeTab === "controldesk" && (
+            <ControlDeskTab
+              members={workspace.controlDeskMembers}
+              shifts={workspace.controlDeskShifts}
+              onToggleSaturdayWork={handleToggleControlDeskSaturday}
+              onUpdateCompOffDate={handleUpdateCompOffDate}
+              onAddMember={() => setShowNewCdModal(true)}
+              onEditMember={(member) => setEditingCdMember(member)}
+            />
+          )}
+
+          {activeTab === "absences" && (
+            <AbsencesTab
+              absences={workspace.absences}
+              agents={workspace.agents}
+              controlDeskMembers={workspace.controlDeskMembers}
+              initialPersonId={absencePreselectId}
+              onSaveAbsence={handleSaveAbsence}
+              onDeleteAbsence={handleDeleteAbsence}
+            />
+          )}
+
+          {activeTab === "announcements" && (
+            <AnnouncementsTab
+              announcements={workspace.announcements}
+              onSaveAnnouncement={handleSaveAnnouncement}
+              onDeleteAnnouncement={handleDeleteAnnouncement}
+            />
+          )}
+
+          {activeTab === "people" && (
+            <PeopleNotesTab
+              agents={workspace.agents}
+              controlDeskMembers={workspace.controlDeskMembers}
+              absences={workspace.absences}
+              notes={workspace.notes}
+              onSaveNote={handleSaveNote}
+              onDeleteNote={handleDeleteNote}
+              onQuickRegisterAbsence={(personId) => {
+                setAbsencePreselectId(personId);
+                setActiveTab("absences");
+              }}
+            />
+          )}
+        </main>
+      </div>
 
       {/* Modais e Drawer lateral */}
       {(editingAgent || showNewAgentModal) && (

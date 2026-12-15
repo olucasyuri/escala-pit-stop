@@ -401,5 +401,22 @@ export function createSeedWorkspaceState(): WorkspaceState {
     },
     controlDeskMembers: SEED_CONTROL_DESK_MEMBERS.map((m) => ({ ...m })),
     controlDeskShifts: SEED_CONTROL_DESK_SHIFTS.map((s) => ({ ...s })),
+    absences: [],
+    announcements: [
+      {
+        id: "ann-welcome-5x2",
+        title: "Nova Escala 5×2 e Pausas NR-17 (10-20-10) em vigor",
+        content:
+          "Pessoal, a nova escala 5×2 já está disponível no painel e no Excel. Respeitem os horários das pausas 10-20-10 (e o quadro específico de sábado) para mantermos nossa capacidade de atendimento equilibrada. Em caso de necessidade de troca, alinhe previamente com a supervisão.",
+        category: "escala",
+        priority: "alta",
+        pinned: true,
+        targetSector: "todos",
+        authorName: "Gestão",
+        expiresAt: null,
+        createdAt: new Date().toISOString(),
+      },
+    ],
+    notes: [],
   };
 }

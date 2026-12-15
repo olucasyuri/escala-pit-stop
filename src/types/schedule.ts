@@ -57,12 +57,77 @@ export interface ControlDeskSaturdayShift {
   notes?: string | null;
 }
 
+export type SectorType = "call_center" | "control_desk";
+
+export type AbsenceReasonType =
+  | "ferias"
+  | "atestado"
+  | "folga_extra"
+  | "licenca"
+  | "falta"
+  | "treinamento"
+  | "outro";
+
+export interface TeamAbsence {
+  id: string;
+  personId: string;
+  personName: string;
+  sector: SectorType;
+  reasonType: AbsenceReasonType;
+  reasonDetail: string;
+  startDate: string; // YYYY-MM-DD
+  endDate: string; // YYYY-MM-DD
+  impactSchedule: boolean;
+  createdAt: string;
+}
+
+export type AnnouncementCategory = "escala" | "operacao" | "meta" | "urgente" | "geral";
+export type AnnouncementPriority = "alta" | "media" | "normal";
+export type AnnouncementTarget = "todos" | "call_center" | "control_desk";
+
+export interface TeamAnnouncement {
+  id: string;
+  title: string;
+  content: string;
+  category: AnnouncementCategory;
+  priority: AnnouncementPriority;
+  pinned: boolean;
+  targetSector: AnnouncementTarget;
+  authorName: string;
+  expiresAt: string | null;
+  createdAt: string;
+}
+
+export type EmployeeNoteType =
+  | "feedback"
+  | "elogio"
+  | "alerta"
+  | "1on1"
+  | "atestado_doc"
+  | "observacao";
+
+export interface EmployeeNote {
+  id: string;
+  personId: string;
+  personName: string;
+  sector: SectorType;
+  noteType: EmployeeNoteType;
+  title: string;
+  content: string;
+  rating: number | null; // 1..5 opcional
+  authorName: string;
+  createdAt: string;
+}
+
 export interface WorkspaceState {
   agents: CallCenterAgent[];
   shifts: CallCenterShift[];
   settings: AnalyticsSettings;
   controlDeskMembers: ControlDeskMember[];
   controlDeskShifts: ControlDeskSaturdayShift[];
+  absences: TeamAbsence[];
+  announcements: TeamAnnouncement[];
+  notes: EmployeeNote[];
 }
 
 export type StorageMode = "supabase" | "local";

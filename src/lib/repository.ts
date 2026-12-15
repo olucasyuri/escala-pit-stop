@@ -1,14 +1,23 @@
 import { getSupabaseClient, isSupabaseConfigured } from "@/lib/supabase";
 import { createSeedWorkspaceState } from "@/lib/seedData";
 import type {
+  AbsenceReasonType,
   AnalyticsSettings,
+  AnnouncementCategory,
+  AnnouncementPriority,
+  AnnouncementTarget,
   CallCenterAgent,
   CallCenterShift,
   ControlDeskMember,
   ControlDeskSaturdayShift,
+  EmployeeNote,
+  EmployeeNoteType,
   PauseBlock,
+  SectorType,
   ShiftPeriod,
   StorageMode,
+  TeamAbsence,
+  TeamAnnouncement,
   WorkspaceState,
 } from "@/types/schedule";
 
@@ -51,6 +60,11 @@ function loadLocalState(): WorkspaceState {
       controlDeskShifts: Array.isArray(parsed.controlDeskShifts)
         ? parsed.controlDeskShifts
         : fallback.controlDeskShifts,
+      absences: Array.isArray(parsed.absences) ? parsed.absences : fallback.absences,
+      announcements: Array.isArray(parsed.announcements)
+        ? parsed.announcements
+        : fallback.announcements,
+      notes: Array.isArray(parsed.notes) ? parsed.notes : fallback.notes,
     };
   } catch {
     return createSeedWorkspaceState();
@@ -85,12 +99,28 @@ export async function loadWorkspace(): Promise<LoadWorkspaceResult> {
   }
 
   try {
-    const [agentsRes, shiftsRes, settingsRes, cdMembersRes, cdShiftsRes] = await Promise.all([
+    const [
+      agentsRes,
+      shiftsRes,
+      settingsRes,
+      cdMembersRes,
+      cdShiftsRes,
+      absencesRes,
+      announcementsRes,
+      notesRes,
+    ] = await Promise.all([
       supabase.from("cc_agents").select("*").order("sort_order", { ascending: true }),
       supabase.from("cc_shifts").select("*"),
       supabase.from("cc_settings").select("*").eq("id", "default").maybeSingle(),
       supabase.from("cd_members").select("*").order("sort_order", { ascending: true }),
       supabase.from("cd_saturday_shifts").select("*"),
+      supabase.from("team_absences").select("*").order("start_date", { ascending: false }),
+      supabase
+        .from("team_announcements")
+        .select("*")
+        .order("pinned", { ascending: false })
+        .order("created_at", { ascending: false }),
+      supabase.from("employee_notes").select("*").order("created_at", { ascending: false }),
     ]);
 
     const firstError =
@@ -186,6 +216,51 @@ export async function loadWorkspace(): Promise<LoadWorkspaceResult> {
       notes: row.notes ? String(row.notes) : null,
     }));
 
+    const absences: TeamAbsence[] = !absencesRes.error
+      ? (absencesRes.data || []).map((row) => ({
+          id: String(row.id),
+          personId: String(row.person_id),
+          personName: String(row.person_name),
+          sector: (row.sector as SectorType) || "call_center",
+          reasonType: (row.reason_type as AbsenceReasonType) || "outro",
+          reasonDetail: row.reason_detail ? String(row.reason_detail) : "",
+          startDate: String(row.start_date),
+          endDate: String(row.end_date),
+          impactSchedule: Boolean(row.impact_schedule ?? true),
+          createdAt: String(row.created_at ?? new Date().toISOString()),
+        }))
+      : [];
+
+    const announcements: TeamAnnouncement[] = !announcementsRes.error
+      ? (announcementsRes.data || []).map((row) => ({
+          id: String(row.id),
+          title: String(row.title),
+          content: String(row.content),
+          category: (row.category as AnnouncementCategory) || "geral",
+          priority: (row.priority as AnnouncementPriority) || "normal",
+          pinned: Boolean(row.pinned ?? false),
+          targetSector: (row.target_sector as AnnouncementTarget) || "todos",
+          authorName: String(row.author_name ?? "Gestão"),
+          expiresAt: row.expires_at ? String(row.expires_at) : null,
+          createdAt: String(row.created_at ?? new Date().toISOString()),
+        }))
+      : [];
+
+    const notes: EmployeeNote[] = !notesRes.error
+      ? (notesRes.data || []).map((row) => ({
+          id: String(row.id),
+          personId: String(row.person_id),
+          personName: String(row.person_name),
+          sector: (row.sector as SectorType) || "call_center",
+          noteType: (row.note_type as EmployeeNoteType) || "observacao",
+          title: String(row.title),
+          content: String(row.content),
+          rating: row.rating !== null && row.rating !== undefined ? Number(row.rating) : null,
+          authorName: String(row.author_name ?? "Gestão"),
+          createdAt: String(row.created_at ?? new Date().toISOString()),
+        }))
+      : [];
+
     return {
       state: {
         agents,
@@ -193,6 +268,9 @@ export async function loadWorkspace(): Promise<LoadWorkspaceResult> {
         settings,
         controlDeskMembers,
         controlDeskShifts,
+        absences,
+        announcements,
+        notes,
       },
       mode: "supabase",
       needsSeedInSupabase: false,
@@ -438,4 +516,107 @@ export async function upsertControlDeskShift(
     },
     { onConflict: "member_id,saturday_date" }
   );
+}
+
+// ============================================================================
+// CRUD Gestão: Ausências (OFF), Mural de Avisos e Notas de Colaboradores
+// ============================================================================
+
+export async function upsertTeamAbsence(
+  absence: TeamAbsence,
+  mode: StorageMode
+): Promise<{ error: string | null }> {
+  if (mode !== "supabase") return { error: null };
+  const supabase = getSupabaseClient();
+  if (!supabase) return { error: null };
+  const { error } = await supabase.from("team_absences").upsert({
+    id: absence.id,
+    person_id: absence.personId,
+    person_name: absence.personName,
+    sector: absence.sector,
+    reason_type: absence.reasonType,
+    reason_detail: absence.reasonDetail || null,
+    start_date: absence.startDate,
+    end_date: absence.endDate,
+    impact_schedule: absence.impactSchedule,
+    updated_at: new Date().toISOString(),
+  });
+  return { error: error ? error.message : null };
+}
+
+export async function deleteTeamAbsence(
+  id: string,
+  mode: StorageMode
+): Promise<{ error: string | null }> {
+  if (mode !== "supabase") return { error: null };
+  const supabase = getSupabaseClient();
+  if (!supabase) return { error: null };
+  const { error } = await supabase.from("team_absences").delete().eq("id", id);
+  return { error: error ? error.message : null };
+}
+
+export async function upsertTeamAnnouncement(
+  ann: TeamAnnouncement,
+  mode: StorageMode
+): Promise<{ error: string | null }> {
+  if (mode !== "supabase") return { error: null };
+  const supabase = getSupabaseClient();
+  if (!supabase) return { error: null };
+  const { error } = await supabase.from("team_announcements").upsert({
+    id: ann.id,
+    title: ann.title,
+    content: ann.content,
+    category: ann.category,
+    priority: ann.priority,
+    pinned: ann.pinned,
+    target_sector: ann.targetSector,
+    author_name: ann.authorName || "Gestão",
+    expires_at: ann.expiresAt || null,
+    updated_at: new Date().toISOString(),
+  });
+  return { error: error ? error.message : null };
+}
+
+export async function deleteTeamAnnouncement(
+  id: string,
+  mode: StorageMode
+): Promise<{ error: string | null }> {
+  if (mode !== "supabase") return { error: null };
+  const supabase = getSupabaseClient();
+  if (!supabase) return { error: null };
+  const { error } = await supabase.from("team_announcements").delete().eq("id", id);
+  return { error: error ? error.message : null };
+}
+
+export async function upsertEmployeeNote(
+  note: EmployeeNote,
+  mode: StorageMode
+): Promise<{ error: string | null }> {
+  if (mode !== "supabase") return { error: null };
+  const supabase = getSupabaseClient();
+  if (!supabase) return { error: null };
+  const { error } = await supabase.from("employee_notes").upsert({
+    id: note.id,
+    person_id: note.personId,
+    person_name: note.personName,
+    sector: note.sector,
+    note_type: note.noteType,
+    title: note.title,
+    content: note.content,
+    rating: note.rating,
+    author_name: note.authorName || "Gestão",
+    updated_at: new Date().toISOString(),
+  });
+  return { error: error ? error.message : null };
+}
+
+export async function deleteEmployeeNote(
+  id: string,
+  mode: StorageMode
+): Promise<{ error: string | null }> {
+  if (mode !== "supabase") return { error: null };
+  const supabase = getSupabaseClient();
+  if (!supabase) return { error: null };
+  const { error } = await supabase.from("employee_notes").delete().eq("id", id);
+  return { error: error ? error.message : null };
 }

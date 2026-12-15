@@ -15,9 +15,9 @@ const jetbrainsMono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "Escala 5×2 — Call Center & Control Desk",
+  title: "Central de Gestão — Escala 5×2, Call Center & Control Desk",
   description:
-    "Gestão integrada de escala 5×2 (07:12 + pausas 10-20-10), capacidade horária por TMA e revezamento de sábados do Control Desk com integração Supabase.",
+    "Plataforma completa de gestão de Call Center e Control Desk: escala 5×2 (07:12 + pausas 10-20-10), capacidade por TMA, quem está OFF, mural de avisos e dossiê de colaboradores com Supabase.",
 };
 
 export default function RootLayout({

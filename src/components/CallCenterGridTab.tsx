@@ -11,8 +11,11 @@ import {
   UserCheck,
 } from "lucide-react";
 import {
+  ABSENCE_REASON_META,
   addDays,
   buildShiftMap,
+  findAbsenceForPersonOnDate,
+  formatBrDate,
   formatDayMonth,
   getWeekDays,
   resolveAgentShiftForDate,
@@ -20,11 +23,17 @@ import {
 } from "@/lib/scheduleEngine";
 import { exportCallCenterWeekCsv } from "@/lib/csvExport";
 import { INITIAL_WEEK_MONDAY } from "@/lib/seedData";
-import type { CallCenterAgent, CallCenterShift, ShiftPeriod } from "@/types/schedule";
+import type {
+  CallCenterAgent,
+  CallCenterShift,
+  ShiftPeriod,
+  TeamAbsence,
+} from "@/types/schedule";
 
 interface CallCenterGridTabProps {
   agents: CallCenterAgent[];
   shifts: CallCenterShift[];
+  absences: TeamAbsence[];
   weekMonday: string;
   weekSummary: WeekAnalyticsSummary;
   onChangeWeekMonday: (nextMonday: string) => void;
@@ -32,11 +41,13 @@ interface CallCenterGridTabProps {
   onEditAgent: (agent: CallCenterAgent) => void;
   onAddAgent: () => void;
   onEditDayShift: (agent: CallCenterAgent, shift: CallCenterShift, dayLabel: string) => void;
+  onOpenAbsences: () => void;
 }
 
 export function CallCenterGridTab({
   agents,
   shifts,
+  absences,
   weekMonday,
   weekSummary,
   onChangeWeekMonday,
@@ -44,6 +55,7 @@ export function CallCenterGridTab({
   onEditAgent,
   onAddAgent,
   onEditDayShift,
+  onOpenAbsences,
 }: CallCenterGridTabProps) {
   const [periodFilter, setPeriodFilter] = useState<"todos" | ShiftPeriod>("todos");
   const [search, setSearch] = useState("");
@@ -224,6 +236,40 @@ export function CallCenterGridTab({
                     </td>
 
                     {weekDays.map((d) => {
+                      const activeAbsence = findAbsenceForPersonOnDate(
+                        agent.id,
+                        d.date,
+                        absences,
+                        true
+                      );
+
+                      if (activeAbsence) {
+                        const meta = ABSENCE_REASON_META[activeAbsence.reasonType];
+                        return (
+                          <td key={d.date} className="px-1.5 py-1.5">
+                            <button
+                              type="button"
+                              onClick={onOpenAbsences}
+                              title={`${agent.name} está OFF (${meta.label}: ${formatBrDate(
+                                activeAbsence.startDate
+                              )} a ${formatBrDate(activeAbsence.endDate)})${
+                                activeAbsence.reasonDetail
+                                  ? ` — ${activeAbsence.reasonDetail}`
+                                  : ""
+                              }`}
+                              className="flex h-11 w-full flex-col items-center justify-center rounded-lg border border-rose-200 bg-rose-50 px-1.5 text-center transition hover:bg-rose-100"
+                            >
+                              <span className="text-[10px] font-extrabold uppercase tracking-wide text-rose-700">
+                                OFF
+                              </span>
+                              <span className="truncate text-[10px] font-semibold text-rose-600">
+                                {meta.shortLabel}
+                              </span>
+                            </button>
+                          </td>
+                        );
+                      }
+
                       const sh = resolveAgentShiftForDate(
                         agent,
                         d.date,

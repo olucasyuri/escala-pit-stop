@@ -107,3 +107,66 @@ create policy "public_all_cd_members" on public.cd_members
 drop policy if exists "public_all_cd_saturday_shifts" on public.cd_saturday_shifts;
 create policy "public_all_cd_saturday_shifts" on public.cd_saturday_shifts
   for all to anon, authenticated using (true) with check (true);
+
+-- ============================================================================
+-- MÓDULO DE GESTÃO COMPLETA: QUEM ESTÁ OFF, AVISOS E NOTAS DE COLABORADORES
+-- ============================================================================
+
+create table if not exists public.team_absences (
+  id text primary key,
+  person_id text not null,
+  person_name text not null,
+  sector text not null check (sector in ('call_center', 'control_desk')),
+  reason_type text not null check (reason_type in ('ferias', 'atestado', 'folga_extra', 'licenca', 'falta', 'treinamento', 'outro')),
+  reason_detail text,
+  start_date date not null,
+  end_date date not null check (end_date >= start_date),
+  impact_schedule boolean not null default true,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create table if not exists public.team_announcements (
+  id text primary key,
+  title text not null,
+  content text not null,
+  category text not null default 'geral' check (category in ('escala', 'operacao', 'meta', 'urgente', 'geral')),
+  priority text not null default 'normal' check (priority in ('alta', 'media', 'normal')),
+  pinned boolean not null default false,
+  target_sector text not null default 'todos' check (target_sector in ('todos', 'call_center', 'control_desk')),
+  author_name text not null default 'Gestão',
+  expires_at date,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create table if not exists public.employee_notes (
+  id text primary key,
+  person_id text not null,
+  person_name text not null,
+  sector text not null check (sector in ('call_center', 'control_desk')),
+  note_type text not null default 'observacao' check (note_type in ('feedback', 'elogio', 'alerta', '1on1', 'atestado_doc', 'observacao')),
+  title text not null,
+  content text not null,
+  rating integer check (rating is null or (rating between 1 and 5)),
+  author_name text not null default 'Gestão',
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists idx_team_absences_dates on public.team_absences (start_date, end_date);
+create index if not exists idx_team_absences_person on public.team_absences (person_id);
+create index if not exists idx_team_announcements_pinned on public.team_announcements (pinned desc, created_at desc);
+create index if not exists idx_employee_notes_person on public.employee_notes (person_id, created_at desc);
+
+grant select, insert, update, delete on table public.team_absences to anon, authenticated;
+grant select, insert, update, delete on table public.team_announcements to anon, authenticated;
+grant select, insert, update, delete on table public.employee_notes to anon, authenticated;
+
+alter table public.team_absences enable row level security;
+alter table public.team_announcements enable row level security;
+alter table public.employee_notes enable row level security;
+
+create policy "public_all_team_absences" on public.team_absences for all to anon, authenticated using (true) with check (true);
+create policy "public_all_team_announcements" on public.team_announcements for all to anon, authenticated using (true) with check (true);
+create policy "public_all_employee_notes" on public.employee_notes for all to anon, authenticated using (true) with check (true);

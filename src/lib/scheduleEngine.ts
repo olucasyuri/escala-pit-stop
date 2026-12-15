@@ -1,10 +1,12 @@
 import type {
+  AbsenceReasonType,
   AnalyticsSettings,
   CallCenterAgent,
   CallCenterShift,
   ControlDeskMember,
   ControlDeskSaturdayShift,
   PauseBlock,
+  TeamAbsence,
 } from "@/types/schedule";
 
 export const OPERATING_HOURS = [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19] as const;
@@ -70,6 +72,101 @@ export function formatDayMonth(iso: string): string {
 
 export function formatMonthTitle(year: number, month: number): string {
   return `${MONTH_NAMES[(month - 1 + 12) % 12]}/${year}`;
+}
+
+export function getTodayIso(): string {
+  const now = new Date();
+  return formatIsoDate(now.getFullYear(), now.getMonth() + 1, now.getDate());
+}
+
+export function daysBetweenInclusive(startIso: string, endIso: string): number {
+  const s = parseIsoDate(startIso);
+  const e = parseIsoDate(endIso);
+  const sUtc = Date.UTC(s.year, s.month - 1, s.day);
+  const eUtc = Date.UTC(e.year, e.month - 1, e.day);
+  const diff = Math.round((eUtc - sUtc) / 86400000);
+  return Math.max(1, diff + 1);
+}
+
+export function daysDiff(fromIso: string, toIso: string): number {
+  const f = parseIsoDate(fromIso);
+  const t = parseIsoDate(toIso);
+  return Math.round(
+    (Date.UTC(t.year, t.month - 1, t.day) - Date.UTC(f.year, f.month - 1, f.day)) /
+      86400000
+  );
+}
+
+export type AbsencePhase = "ativo" | "programado" | "encerrado";
+
+export function getAbsencePhase(absence: TeamAbsence, referenceIso: string): AbsencePhase {
+  if (referenceIso < absence.startDate) return "programado";
+  if (referenceIso > absence.endDate) return "encerrado";
+  return "ativo";
+}
+
+export const ABSENCE_REASON_META: Record<
+  AbsenceReasonType,
+  { label: string; shortLabel: string; badgeClass: string; borderClass: string }
+> = {
+  ferias: {
+    label: "Férias",
+    shortLabel: "Férias",
+    badgeClass: "bg-sky-100 text-sky-800 border-sky-200",
+    borderClass: "border-l-sky-500",
+  },
+  atestado: {
+    label: "Atestado Médico",
+    shortLabel: "Atestado",
+    badgeClass: "bg-rose-100 text-rose-800 border-rose-200",
+    borderClass: "border-l-rose-500",
+  },
+  folga_extra: {
+    label: "Folga Extra / Banco",
+    shortLabel: "Folga Extra",
+    badgeClass: "bg-amber-100 text-amber-800 border-amber-200",
+    borderClass: "border-l-amber-500",
+  },
+  licenca: {
+    label: "Licença",
+    shortLabel: "Licença",
+    badgeClass: "bg-purple-100 text-purple-800 border-purple-200",
+    borderClass: "border-l-purple-500",
+  },
+  falta: {
+    label: "Falta / Ausência",
+    shortLabel: "Falta",
+    badgeClass: "bg-slate-200 text-slate-800 border-slate-300",
+    borderClass: "border-l-slate-600",
+  },
+  treinamento: {
+    label: "Treinamento / Externo",
+    shortLabel: "Treino",
+    badgeClass: "bg-teal-100 text-teal-800 border-teal-200",
+    borderClass: "border-l-teal-500",
+  },
+  outro: {
+    label: "Outro Motivo",
+    shortLabel: "OFF",
+    badgeClass: "bg-slate-100 text-slate-700 border-slate-200",
+    borderClass: "border-l-slate-400",
+  },
+};
+
+export function findAbsenceForPersonOnDate(
+  personId: string,
+  dateIso: string,
+  absences: TeamAbsence[],
+  onlyImpactingSchedule = false
+): TeamAbsence | null {
+  for (const ab of absences) {
+    if (ab.personId !== personId) continue;
+    if (onlyImpactingSchedule && !ab.impactSchedule) continue;
+    if (dateIso >= ab.startDate && dateIso <= ab.endDate) {
+      return ab;
+    }
+  }
+  return null;
 }
 
 export function getDefaultCompOffMonday(saturdayIso: string): string {
@@ -259,6 +356,7 @@ export interface DayCapacityReport {
   isSaturday: boolean;
   scheduledCount: number;
   offCount: number;
+  absenceOffCount: number;
   hourly: HourlyCapacitySlot[];
   timeline: AgentTimelineRow[];
   totalGrossCalls: number;
@@ -275,7 +373,8 @@ export function computeDayCapacity(
   agents: CallCenterAgent[],
   dayInfo: WeekDayInfo,
   shiftMap: Map<string, CallCenterShift>,
-  settings: AnalyticsSettings
+  settings: AnalyticsSettings,
+  absences: TeamAbsence[] = []
 ): DayCapacityReport {
   const activeAgents = agents.filter((a) => a.active);
   const tma = Math.max(1, settings.tmaMinutes || 10);
@@ -284,8 +383,21 @@ export function computeDayCapacity(
 
   const timeline: AgentTimelineRow[] = [];
   let offCount = 0;
+  let absenceOffCount = 0;
 
   for (const agent of activeAgents) {
+    const activeAbsence = findAbsenceForPersonOnDate(
+      agent.id,
+      dayInfo.date,
+      absences,
+      true
+    );
+    if (activeAbsence) {
+      offCount++;
+      absenceOffCount++;
+      continue;
+    }
+
     const shift = resolveAgentShiftForDate(agent, dayInfo.date, dayInfo.weekday, shiftMap);
     if (shift.isOff || !shift.startTime || !shift.endTime) {
       offCount++;
@@ -435,6 +547,7 @@ export function computeDayCapacity(
     isSaturday: dayInfo.isSaturday,
     scheduledCount: timeline.length,
     offCount,
+    absenceOffCount,
     hourly,
     timeline,
     totalGrossCalls,
@@ -468,18 +581,25 @@ export function computeWeekAnalytics(
   agents: CallCenterAgent[],
   weekMonday: string,
   shifts: CallCenterShift[],
-  settings: AnalyticsSettings
+  settings: AnalyticsSettings,
+  absences: TeamAbsence[] = []
 ): WeekAnalyticsSummary {
   const activeAgents = agents.filter((a) => a.active);
   const weekDays = getWeekDays(weekMonday);
   const shiftMap = buildShiftMap(shifts);
 
-  const days = weekDays.map((d) => computeDayCapacity(activeAgents, d, shiftMap, settings));
+  const days = weekDays.map((d) =>
+    computeDayCapacity(activeAgents, d, shiftMap, settings, absences)
+  );
 
   const agentWeeklyWorkdays: Record<string, number> = {};
   for (const agent of activeAgents) {
     let count = 0;
     for (const d of weekDays) {
+      const hasAbsence = Boolean(
+        findAbsenceForPersonOnDate(agent.id, d.date, absences, true)
+      );
+      if (hasAbsence) continue;
       const sh = resolveAgentShiftForDate(agent, d.date, d.weekday, shiftMap);
       if (!sh.isOff) count++;
     }
