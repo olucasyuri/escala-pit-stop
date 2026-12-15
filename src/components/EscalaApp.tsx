@@ -9,6 +9,7 @@ import {
   Cloud,
   CloudOff,
   Database,
+  FileSpreadsheet,
   Headphones,
   RefreshCw,
   ShieldCheck,
@@ -605,8 +606,19 @@ export function EscalaApp() {
               </div>
             </div>
 
-            {/* Status Supabase + Sync */}
+            {/* Ações: Baixar Excel (.xlsx) + Status Supabase + Sync */}
             <div className="flex items-center gap-2">
+              <a
+                href={`/api/export-excel?week=${encodeURIComponent(weekMonday)}`}
+                download={`Escala_5x2_CallCenter_ControlDesk_${weekMonday}.xlsx`}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white shadow-sm transition hover:bg-emerald-700"
+                title="Baixar planilha Excel (.xlsx) formatada com Escala, Pausas 10-20-10 e Control Desk"
+              >
+                <FileSpreadsheet className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Baixar Excel (.xlsx)</span>
+                <span className="sm:hidden">Excel</span>
+              </a>
+
               <button
                 type="button"
                 onClick={() => setShowSupabaseModal(true)}
