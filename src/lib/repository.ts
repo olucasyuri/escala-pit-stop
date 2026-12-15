@@ -12,12 +12,16 @@ import type {
   ControlDeskSaturdayShift,
   EmployeeNote,
   EmployeeNoteType,
+  EmployeeTraining,
   PauseBlock,
   SectorType,
   ShiftPeriod,
   StorageMode,
   TeamAbsence,
   TeamAnnouncement,
+  TrainingCategory,
+  TrainingPriority,
+  TrainingStatus,
   WorkspaceState,
 } from "@/types/schedule";
 
@@ -65,6 +69,7 @@ function loadLocalState(): WorkspaceState {
         ? parsed.announcements
         : fallback.announcements,
       notes: Array.isArray(parsed.notes) ? parsed.notes : fallback.notes,
+      trainings: Array.isArray(parsed.trainings) ? parsed.trainings : fallback.trainings,
     };
   } catch {
     return createSeedWorkspaceState();
@@ -108,6 +113,7 @@ export async function loadWorkspace(): Promise<LoadWorkspaceResult> {
       absencesRes,
       announcementsRes,
       notesRes,
+      trainingsRes,
     ] = await Promise.all([
       supabase.from("cc_agents").select("*").order("sort_order", { ascending: true }),
       supabase.from("cc_shifts").select("*"),
@@ -121,6 +127,7 @@ export async function loadWorkspace(): Promise<LoadWorkspaceResult> {
         .order("pinned", { ascending: false })
         .order("created_at", { ascending: false }),
       supabase.from("employee_notes").select("*").order("created_at", { ascending: false }),
+      supabase.from("employee_trainings").select("*").order("created_at", { ascending: false }),
     ]);
 
     const firstError =
@@ -261,6 +268,23 @@ export async function loadWorkspace(): Promise<LoadWorkspaceResult> {
         }))
       : [];
 
+    const trainings: EmployeeTraining[] = !trainingsRes.error
+      ? (trainingsRes.data || []).map((row) => ({
+          id: String(row.id),
+          personId: String(row.person_id),
+          personName: String(row.person_name),
+          sector: (row.sector as SectorType) || "call_center",
+          title: String(row.title),
+          category: (row.category as TrainingCategory) || "tecnico",
+          priority: (row.priority as TrainingPriority) || "media",
+          status: (row.status as TrainingStatus) || "pendente",
+          dueDate: row.due_date ? String(row.due_date) : null,
+          notes: row.notes ? String(row.notes) : "",
+          completedAt: row.completed_at ? String(row.completed_at) : null,
+          createdAt: String(row.created_at ?? new Date().toISOString()),
+        }))
+      : [];
+
     return {
       state: {
         agents,
@@ -271,6 +295,7 @@ export async function loadWorkspace(): Promise<LoadWorkspaceResult> {
         absences,
         announcements,
         notes,
+        trainings,
       },
       mode: "supabase",
       needsSeedInSupabase: false,
@@ -618,5 +643,40 @@ export async function deleteEmployeeNote(
   const supabase = getSupabaseClient();
   if (!supabase) return { error: null };
   const { error } = await supabase.from("employee_notes").delete().eq("id", id);
+  return { error: error ? error.message : null };
+}
+
+export async function upsertEmployeeTraining(
+  training: EmployeeTraining,
+  mode: StorageMode
+): Promise<{ error: string | null }> {
+  if (mode !== "supabase") return { error: null };
+  const supabase = getSupabaseClient();
+  if (!supabase) return { error: null };
+  const { error } = await supabase.from("employee_trainings").upsert({
+    id: training.id,
+    person_id: training.personId,
+    person_name: training.personName,
+    sector: training.sector,
+    title: training.title,
+    category: training.category,
+    priority: training.priority,
+    status: training.status,
+    due_date: training.dueDate || null,
+    notes: training.notes || null,
+    completed_at: training.completedAt || null,
+    updated_at: new Date().toISOString(),
+  });
+  return { error: error ? error.message : null };
+}
+
+export async function deleteEmployeeTraining(
+  id: string,
+  mode: StorageMode
+): Promise<{ error: string | null }> {
+  if (mode !== "supabase") return { error: null };
+  const supabase = getSupabaseClient();
+  if (!supabase) return { error: null };
+  const { error } = await supabase.from("employee_trainings").delete().eq("id", id);
   return { error: error ? error.message : null };
 }

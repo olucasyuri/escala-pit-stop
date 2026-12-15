@@ -418,5 +418,6 @@ export function createSeedWorkspaceState(): WorkspaceState {
       },
     ],
     notes: [],
+    trainings: [],
   };
 }

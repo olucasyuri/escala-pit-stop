@@ -10,12 +10,13 @@ import {
   CloudOff,
   Database,
   FileSpreadsheet,
+  GraduationCap,
   Headphones,
   Megaphone,
   Menu,
+  Palmtree,
   RefreshCw,
   ShieldCheck,
-  StickyNote,
   UserMinus,
   X,
 } from "lucide-react";
@@ -26,6 +27,7 @@ import {
 import { CallCenterGridTab } from "@/components/CallCenterGridTab";
 import { HourlyCapacityTab } from "@/components/HourlyCapacityTab";
 import { ControlDeskTab } from "@/components/ControlDeskTab";
+import { VacationsTab } from "@/components/VacationsTab";
 import { AbsencesTab } from "@/components/AbsencesTab";
 import { AnnouncementsTab } from "@/components/AnnouncementsTab";
 import { PeopleNotesTab } from "@/components/PeopleNotesTab";
@@ -40,6 +42,7 @@ import {
   deleteCallCenterAgent,
   deleteControlDeskMember,
   deleteEmployeeNote,
+  deleteEmployeeTraining,
   deleteTeamAbsence,
   deleteTeamAnnouncement,
   loadWorkspace,
@@ -52,6 +55,7 @@ import {
   upsertControlDeskMember,
   upsertControlDeskShift,
   upsertEmployeeNote,
+  upsertEmployeeTraining,
   upsertTeamAbsence,
   upsertTeamAnnouncement,
 } from "@/lib/repository";
@@ -73,6 +77,7 @@ import type {
   ControlDeskMember,
   ControlDeskSaturdayShift,
   EmployeeNote,
+  EmployeeTraining,
   PauseBlock,
   StorageMode,
   TeamAbsence,
@@ -85,8 +90,8 @@ const SECTION_META: Record<
   { title: string; subtitle: string }
 > = {
   overview: {
-    title: "Painel Geral da Gestão",
-    subtitle: "Avisos, quem está OFF hoje, capacidade TMA e visão integrada do setor",
+    title: "Painel Geral — Capacidade",
+    subtitle: "Quantas ligações comportamos por hora, dia, semana e mês",
   },
   callcenter: {
     title: "Escala Call Center (5×2)",
@@ -100,17 +105,21 @@ const SECTION_META: Record<
     title: "Control Desk — Sábados & Folgas",
     subtitle: "Escala 08h às 18h, revezamento de sábados e folgas compensatórias",
   },
+  vacations: {
+    title: "Férias da Equipe",
+    subtitle: "Períodos de férias, previsão de retorno, alerta de sobreposições e integração na escala",
+  },
   absences: {
     title: "Quem está OFF (Ausências)",
-    subtitle: "Férias, atestados, licenças, folgas extras, contagem de dias e impacto no TMA",
+    subtitle: "Atestados, licenças, folgas extras, faltas, contagem de dias e impacto no TMA",
+  },
+  people: {
+    title: "Equipe, Feedbacks & Treinamentos",
+    subtitle: "Equipe completa com lançamento de feedbacks, avaliações e treinamentos específicos",
   },
   announcements: {
     title: "Mural de Avisos & Comunicados",
-    subtitle: "Avisos fixados no painel e cópia formatada em 1 clique para o WhatsApp",
-  },
-  people: {
-    title: "Notas & Dossiê 360° da Equipe",
-    subtitle: "Ficha completa por colaborador, feedbacks, elogios, alertas, 1:1 e avaliações",
+    subtitle: "Avisos fixados e cópia formatada em 1 clique para o WhatsApp da equipe",
   },
 };
 
@@ -129,6 +138,7 @@ export function EscalaApp() {
   const [weekMonday, setWeekMonday] = useState<string>(INITIAL_WEEK_MONDAY);
   const [hourlyDayIdx, setHourlyDayIdx] = useState<number>(0);
   const [absencePreselectId, setAbsencePreselectId] = useState<string | null>(null);
+  const [vacationPreselectId, setVacationPreselectId] = useState<string | null>(null);
 
   // Modais / Drawers
   const [editingAgent, setEditingAgent] = useState<CallCenterAgent | null>(null);
@@ -183,6 +193,19 @@ export function EscalaApp() {
     [workspace.absences, todayIso]
   );
 
+  const activeVacationsCount = useMemo(
+    () =>
+      workspace.absences.filter(
+        (a) => a.reasonType === "ferias" && getAbsencePhase(a, todayIso) !== "encerrado"
+      ).length,
+    [workspace.absences, todayIso]
+  );
+
+  const pendingTrainingsCount = useMemo(
+    () => workspace.trainings.filter((t) => t.status !== "concluido").length,
+    [workspace.trainings]
+  );
+
   const weekSummary = useMemo(
     () =>
       computeWeekAnalytics(
@@ -210,6 +233,9 @@ export function EscalaApp() {
     setMobileMenuOpen(false);
     if (section !== "absences") {
       setAbsencePreselectId(null);
+    }
+    if (section !== "vacations") {
+      setVacationPreselectId(null);
     }
   }, []);
 
@@ -741,6 +767,47 @@ export function EscalaApp() {
     [mode, persistLocalIfNeeded, showToast]
   );
 
+  const handleSaveTraining = useCallback(
+    async (training: EmployeeTraining): Promise<{ error: string | null }> => {
+      const res = await upsertEmployeeTraining(training, mode);
+      if (res.error) return res;
+
+      setWorkspace((prev) => {
+        const exists = prev.trainings.some((t) => t.id === training.id);
+        const nextTrainings = exists
+          ? prev.trainings.map((t) => (t.id === training.id ? training : t))
+          : [training, ...prev.trainings];
+        const next: WorkspaceState = { ...prev, trainings: nextTrainings };
+        persistLocalIfNeeded(next, mode);
+        return next;
+      });
+      showToast(`Treinamento de ${training.personName} atualizado`);
+      return { error: null };
+    },
+    [mode, persistLocalIfNeeded, showToast]
+  );
+
+  const handleDeleteTraining = useCallback(
+    async (id: string): Promise<{ error: string | null }> => {
+      const res = await deleteEmployeeTraining(id, mode);
+      if (res.error) {
+        showToast(`Erro ao remover treinamento: ${res.error}`);
+        return res;
+      }
+      setWorkspace((prev) => {
+        const next: WorkspaceState = {
+          ...prev,
+          trainings: prev.trainings.filter((t) => t.id !== id),
+        };
+        persistLocalIfNeeded(next, mode);
+        return next;
+      });
+      showToast("Treinamento removido");
+      return { error: null };
+    },
+    [mode, persistLocalIfNeeded, showToast]
+  );
+
   const handleSeedSupabase = useCallback(async () => {
     const res = await seedWorkspaceToSupabase(workspace);
     if (res.error) {
@@ -798,6 +865,15 @@ export function EscalaApp() {
       groupLabel: "Gestão de Pessoas",
       items: [
         {
+          id: "vacations",
+          label: "Férias",
+          icon: <Palmtree className="h-4 w-4" />,
+          badge:
+            activeVacationsCount > 0
+              ? { text: String(activeVacationsCount), tone: "navy" }
+              : undefined,
+        },
+        {
           id: "absences",
           label: "Quem está OFF",
           icon: <UserMinus className="h-4 w-4" />,
@@ -807,22 +883,22 @@ export function EscalaApp() {
               : undefined,
         },
         {
+          id: "people",
+          label: "Equipe & Treinamentos",
+          icon: <GraduationCap className="h-4 w-4" />,
+          badge:
+            pendingTrainingsCount > 0
+              ? { text: String(pendingTrainingsCount), tone: "navy" }
+              : undefined,
+        },
+        {
           id: "announcements",
           label: "Mural de Avisos",
           icon: <Megaphone className="h-4 w-4" />,
           badge:
             workspace.announcements.length > 0
-              ? { text: String(workspace.announcements.length), tone: "navy" }
+              ? { text: String(workspace.announcements.length), tone: "slate" }
               : undefined,
-        },
-        {
-          id: "people",
-          label: "Notas & Equipe",
-          icon: <StickyNote className="h-4 w-4" />,
-          badge: {
-            text: String(workspace.notes.length),
-            tone: "slate",
-          },
         },
       ],
     },
@@ -1051,11 +1127,9 @@ export function EscalaApp() {
             <OverviewAnalyticsTab
               weekSummary={weekSummary}
               settings={workspace.settings}
-              controlDeskMembers={workspace.controlDeskMembers}
-              controlDeskShifts={workspace.controlDeskShifts}
               absences={workspace.absences}
               announcements={workspace.announcements}
-              notes={workspace.notes}
+              trainings={workspace.trainings}
               onChangeSettings={handleChangeSettings}
               onNavigateTab={navigateTo}
               onSelectHourlyDay={setHourlyDayIdx}
@@ -1114,6 +1188,17 @@ export function EscalaApp() {
             />
           )}
 
+          {activeTab === "vacations" && (
+            <VacationsTab
+              absences={workspace.absences}
+              agents={workspace.agents}
+              controlDeskMembers={workspace.controlDeskMembers}
+              initialPersonId={vacationPreselectId}
+              onSaveVacation={handleSaveAbsence}
+              onDeleteVacation={handleDeleteAbsence}
+            />
+          )}
+
           {activeTab === "absences" && (
             <AbsencesTab
               absences={workspace.absences}
@@ -1139,11 +1224,18 @@ export function EscalaApp() {
               controlDeskMembers={workspace.controlDeskMembers}
               absences={workspace.absences}
               notes={workspace.notes}
+              trainings={workspace.trainings}
               onSaveNote={handleSaveNote}
               onDeleteNote={handleDeleteNote}
+              onSaveTraining={handleSaveTraining}
+              onDeleteTraining={handleDeleteTraining}
               onQuickRegisterAbsence={(personId) => {
                 setAbsencePreselectId(personId);
                 setActiveTab("absences");
+              }}
+              onQuickRegisterVacation={(personId) => {
+                setVacationPreselectId(personId);
+                setActiveTab("vacations");
               }}
             />
           )}

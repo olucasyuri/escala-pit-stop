@@ -119,6 +119,31 @@ export interface EmployeeNote {
   createdAt: string;
 }
 
+export type TrainingCategory =
+  | "tecnico"
+  | "comportamental"
+  | "tma_qualidade"
+  | "sistema"
+  | "processo";
+
+export type TrainingPriority = "alta" | "media" | "normal";
+export type TrainingStatus = "pendente" | "em_andamento" | "concluido";
+
+export interface EmployeeTraining {
+  id: string;
+  personId: string;
+  personName: string;
+  sector: SectorType;
+  title: string;
+  category: TrainingCategory;
+  priority: TrainingPriority;
+  status: TrainingStatus;
+  dueDate: string | null; // YYYY-MM-DD
+  notes: string;
+  completedAt: string | null;
+  createdAt: string;
+}
+
 export interface WorkspaceState {
   agents: CallCenterAgent[];
   shifts: CallCenterShift[];
@@ -128,6 +153,7 @@ export interface WorkspaceState {
   absences: TeamAbsence[];
   announcements: TeamAnnouncement[];
   notes: EmployeeNote[];
+  trainings: EmployeeTraining[];
 }
 
 export type StorageMode = "supabase" | "local";

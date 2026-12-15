@@ -170,3 +170,30 @@ alter table public.employee_notes enable row level security;
 create policy "public_all_team_absences" on public.team_absences for all to anon, authenticated using (true) with check (true);
 create policy "public_all_team_announcements" on public.team_announcements for all to anon, authenticated using (true) with check (true);
 create policy "public_all_employee_notes" on public.employee_notes for all to anon, authenticated using (true) with check (true);
+
+-- 9. Treinamentos Específicos por Colaborador (PDI)
+create table if not exists public.employee_trainings (
+  id text primary key,
+  person_id text not null,
+  person_name text not null,
+  sector text not null check (sector in ('call_center', 'control_desk')),
+  title text not null,
+  category text not null default 'tecnico' check (category in ('tecnico', 'comportamental', 'tma_qualidade', 'sistema', 'processo')),
+  priority text not null default 'media' check (priority in ('alta', 'media', 'normal')),
+  status text not null default 'pendente' check (status in ('pendente', 'em_andamento', 'concluido')),
+  due_date date,
+  notes text,
+  completed_at timestamptz,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists idx_employee_trainings_person on public.employee_trainings (person_id, status);
+create index if not exists idx_employee_trainings_status on public.employee_trainings (status, due_date);
+
+grant select, insert, update, delete on table public.employee_trainings to anon, authenticated;
+
+alter table public.employee_trainings enable row level security;
+
+create policy "public_all_employee_trainings" on public.employee_trainings
+  for all to anon, authenticated using (true) with check (true);
