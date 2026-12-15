@@ -174,19 +174,23 @@ export function HourlyCapacityTab({
               </div>
             </div>
 
-            {/* Linhas por agente */}
-            <div className="divide-y divide-slate-100">
+            {/* Linhas por agente (ordenadas por entrada, saída e 1ª pausa) */}
+            <div>
               {day.timeline.length === 0 ? (
                 <p className="py-6 text-center text-xs text-slate-400">
                   Nenhum colaborador escalado neste dia.
                 </p>
               ) : (
-                day.timeline.map((row) => {
+                day.timeline.map((row, rowIdx) => {
                   const leftPct = pctFromMinutes(row.startMin);
                   const widthPct = Math.max(
                     1,
                     pctFromMinutes(row.endMin) - leftPct
                   );
+                  const prev = rowIdx > 0 ? day.timeline[rowIdx - 1] : null;
+                  const isNewTimeGroup =
+                    prev !== null &&
+                    (prev.startMin !== row.startMin || prev.endMin !== row.endMin);
 
                   return (
                     <div
@@ -198,7 +202,13 @@ export function HourlyCapacityTab({
                           `${day.shortLabel} ${day.dayMonth}`
                         )
                       }
-                      className="group flex cursor-pointer items-center py-2 transition hover:bg-slate-50"
+                      className={`group flex cursor-pointer items-center py-2 transition hover:bg-slate-50 ${
+                        rowIdx === 0
+                          ? ""
+                          : isNewTimeGroup
+                            ? "border-t border-slate-200/90"
+                            : "border-t border-slate-100"
+                      }`}
                     >
                       <div className="flex w-44 shrink-0 items-center justify-between pr-3">
                         <div className="min-w-0">

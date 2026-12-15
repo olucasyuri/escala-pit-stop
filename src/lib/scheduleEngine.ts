@@ -321,6 +321,16 @@ export function computeDayCapacity(
     });
   }
 
+  // Ordena em cascata cronológica: entrada -> saída -> 1ª pausa -> nome
+  timeline.sort((a, b) => {
+    if (a.startMin !== b.startMin) return a.startMin - b.startMin;
+    if (a.endMin !== b.endMin) return a.endMin - b.endMin;
+    const aFirstPause = a.pauses[0]?.startMin ?? Number.MAX_SAFE_INTEGER;
+    const bFirstPause = b.pauses[0]?.startMin ?? Number.MAX_SAFE_INTEGER;
+    if (aFirstPause !== bFirstPause) return aFirstPause - bFirstPause;
+    return a.agent.name.localeCompare(b.agent.name, "pt-BR");
+  });
+
   const hourly: HourlyCapacitySlot[] = OPERATING_HOURS.map((hour) => {
     const hStart = hour * 60;
     const hEnd = (hour + 1) * 60;
