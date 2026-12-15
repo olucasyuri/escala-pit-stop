@@ -15,6 +15,7 @@ create table if not exists public.cc_agents (
   saturday_end text not null default '15:12',
   default_off_weekday integer not null default 6 check (default_off_weekday between 1 and 6),
   pauses_json jsonb not null default '[]'::jsonb,
+  saturday_pauses_json jsonb,
   active boolean not null default true,
   sort_order integer not null default 1,
   updated_at timestamptz not null default now()

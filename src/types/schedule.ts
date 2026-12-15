@@ -16,7 +16,8 @@ export interface CallCenterAgent {
   saturdayStart: string; // "HH:MM"
   saturdayEnd: string; // "HH:MM"
   defaultOffWeekday: number; // 1=Seg .. 6=Sáb
-  pauses: PauseBlock[]; // NR-17 10-20-10 ou pausa estagiário
+  pauses: PauseBlock[]; // NR-17 10-20-10 ou pausa estagiário (Seg–Sex)
+  saturdayPauses?: PauseBlock[] | null; // pausas específicas de Sábado
   active: boolean;
   sortOrder: number;
 }

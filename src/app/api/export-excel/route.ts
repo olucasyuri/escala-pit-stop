@@ -3,7 +3,10 @@ import ExcelJS from "exceljs";
 import { getSupabaseClient } from "@/lib/supabase";
 import { createSeedWorkspaceState, INITIAL_WEEK_MONDAY } from "@/lib/seedData";
 import {
+  ABSENCE_REASON_META,
   buildShiftMap,
+  computeDayCapacity,
+  findAbsenceForPersonOnDate,
   formatBrDate,
   formatDayMonth,
   formatMinutesAsHours,
@@ -13,12 +16,16 @@ import {
   timeToMinutes,
 } from "@/lib/scheduleEngine";
 import type {
+  AbsenceReasonType,
+  AnalyticsSettings,
   CallCenterAgent,
   CallCenterShift,
   ControlDeskMember,
   ControlDeskSaturdayShift,
   PauseBlock,
+  SectorType,
   ShiftPeriod,
+  TeamAbsence,
 } from "@/types/schedule";
 
 export const runtime = "nodejs";
@@ -48,7 +55,11 @@ const C_ZEBRA = "FFF8FAFC";
 const C_WHITE = "FFFFFFFF";
 const C_FOLGA_BG = "FFFEF3C7";
 const C_FOLGA_TXT = "FF92400E";
+const C_OFF_BG = "FFFFE4E6";
+const C_OFF_TXT = "FFBE123C";
 const C_SAT_BG = "FFEFF6FF";
+const C_SAT_DIFF_BG = "FFDBEAFE";
+const C_SAT_DIFF_TXT = "FF1E3A8A";
 const C_EMERALD_BG = "FFDCFCE7";
 const C_EMERALD_TXT = "FF166534";
 const C_SLATE_BG = "FFF1F5F9";
@@ -100,9 +111,25 @@ function computePauseRanges(startHhmm: string | null, pauses: PauseBlock[]) {
     });
 }
 
+function normalizeDemandMap(
+  raw: unknown,
+  fallback: Record<number, number>
+): Record<number, number> {
+  if (!raw || typeof raw !== "object") return { ...fallback };
+  const out: Record<number, number> = { ...fallback };
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const h = Number(k);
+    const val = Number(v);
+    if (!Number.isNaN(h) && !Number.isNaN(val)) out[h] = val;
+  }
+  return out;
+}
+
 async function fetchLiveData(): Promise<{
   agents: CallCenterAgent[];
   shifts: CallCenterShift[];
+  settings: AnalyticsSettings;
+  absences: TeamAbsence[];
   cdMembers: ControlDeskMember[];
   cdShifts: ControlDeskSaturdayShift[];
 }> {
@@ -113,22 +140,37 @@ async function fetchLiveData(): Promise<{
     return {
       agents: fallback.agents,
       shifts: fallback.shifts,
+      settings: fallback.settings,
+      absences: fallback.absences,
       cdMembers: fallback.controlDeskMembers,
       cdShifts: fallback.controlDeskShifts,
     };
   }
 
-  const [agentsRes, shiftsRes, cdMembersRes, cdShiftsRes] = await Promise.all([
-    supabase.from("cc_agents").select("*").eq("active", true).order("sort_order", { ascending: true }),
-    supabase.from("cc_shifts").select("*"),
-    supabase.from("cd_members").select("*").eq("active", true).order("sort_order", { ascending: true }),
-    supabase.from("cd_saturday_shifts").select("*"),
-  ]);
+  const [agentsRes, shiftsRes, settingsRes, absencesRes, cdMembersRes, cdShiftsRes] =
+    await Promise.all([
+      supabase
+        .from("cc_agents")
+        .select("*")
+        .eq("active", true)
+        .order("sort_order", { ascending: true }),
+      supabase.from("cc_shifts").select("*"),
+      supabase.from("cc_settings").select("*").eq("id", "default").maybeSingle(),
+      supabase.from("team_absences").select("*"),
+      supabase
+        .from("cd_members")
+        .select("*")
+        .eq("active", true)
+        .order("sort_order", { ascending: true }),
+      supabase.from("cd_saturday_shifts").select("*"),
+    ]);
 
   if (agentsRes.error || !agentsRes.data || agentsRes.data.length === 0) {
     return {
       agents: fallback.agents,
       shifts: fallback.shifts,
+      settings: fallback.settings,
+      absences: fallback.absences,
       cdMembers: fallback.controlDeskMembers,
       cdShifts: fallback.controlDeskShifts,
     };
@@ -145,6 +187,9 @@ async function fetchLiveData(): Promise<{
     saturdayEnd: String(row.saturday_end ?? "15:12"),
     defaultOffWeekday: Number(row.default_off_weekday ?? 6),
     pauses: Array.isArray(row.pauses_json) ? (row.pauses_json as PauseBlock[]) : [],
+    saturdayPauses: Array.isArray(row.saturday_pauses_json)
+      ? (row.saturday_pauses_json as PauseBlock[])
+      : null,
     active: Boolean(row.active ?? true),
     sortOrder: Number(row.sort_order ?? 1),
   }));
@@ -160,6 +205,39 @@ async function fetchLiveData(): Promise<{
       ? (row.custom_pauses_json as PauseBlock[])
       : null,
   }));
+
+  const stRow = settingsRes.data;
+  const settings: AnalyticsSettings = stRow
+    ? {
+        id: "default",
+        tmaMinutes: Number(stRow.tma_minutes ?? 10),
+        discountPauses: Boolean(stRow.discount_pauses ?? true),
+        occupancyRate: Number(stRow.occupancy_rate ?? 1),
+        hourlyDemand: normalizeDemandMap(
+          stRow.hourly_demand_json,
+          fallback.settings.hourlyDemand
+        ),
+        saturdayHourlyDemand: normalizeDemandMap(
+          stRow.saturday_hourly_demand_json,
+          fallback.settings.saturdayHourlyDemand
+        ),
+      }
+    : fallback.settings;
+
+  const absences: TeamAbsence[] = !absencesRes.error
+    ? (absencesRes.data || []).map((row) => ({
+        id: String(row.id),
+        personId: String(row.person_id),
+        personName: String(row.person_name),
+        sector: (row.sector as SectorType) || "call_center",
+        reasonType: (row.reason_type as AbsenceReasonType) || "outro",
+        reasonDetail: row.reason_detail ? String(row.reason_detail) : "",
+        startDate: String(row.start_date),
+        endDate: String(row.end_date),
+        impactSchedule: Boolean(row.impact_schedule ?? true),
+        createdAt: String(row.created_at ?? new Date().toISOString()),
+      }))
+    : [];
 
   const cdMembers: ControlDeskMember[] = (cdMembersRes.data || []).map((row) => ({
     id: String(row.id),
@@ -178,7 +256,7 @@ async function fetchLiveData(): Promise<{
     notes: row.notes ? String(row.notes) : null,
   }));
 
-  return { agents, shifts, cdMembers, cdShifts };
+  return { agents, shifts, settings, absences, cdMembers, cdShifts };
 }
 
 export async function GET(request: NextRequest) {
@@ -189,8 +267,10 @@ export async function GET(request: NextRequest) {
         ? weekParam
         : INITIAL_WEEK_MONDAY;
 
-    const { agents, shifts, cdMembers, cdShifts } = await fetchLiveData();
+    const { agents, shifts, settings, absences, cdMembers, cdShifts } =
+      await fetchLiveData();
     const weekDays = getWeekDays(weekMonday);
+    const satDay = weekDays[5];
     const shiftMap = buildShiftMap(shifts);
 
     const sortedAgents = [...agents].sort((a, b) => {
@@ -205,11 +285,11 @@ export async function GET(request: NextRequest) {
     });
 
     const wb = new ExcelJS.Workbook();
-    wb.creator = "Escala 5x2 — Call Center & Control Desk";
+    wb.creator = "Central de Gestão — Call Center & Control Desk";
     wb.created = new Date();
 
     // ========================================================================
-    // ABA 1: Escala Call Center
+    // ABA 1: Escala Call Center (com OFF e destaque de horário diferente no Sáb)
     // ========================================================================
     const ws1 = wb.addWorksheet("Escala Call Center", {
       views: [{ showGridLines: false, state: "frozen", xSplit: 2, ySplit: 4 }],
@@ -223,8 +303,8 @@ export async function GET(request: NextRequest) {
     });
 
     const rangeSubtitle = `Semana de ${formatBrDate(weekDays[0].date)} a ${formatBrDate(
-      weekDays[5].date
-    )}  |  Jornada Padrão: 07:12  |  Pausas NR-17: 10-20-10 (40 min)  |  Domingo: Folga Fixa`;
+      satDay.date
+    )}  |  Jornada Padrão: 07:12  |  Pausas NR-17: 10-20-10  |  * Sábado destacado em azul indica horário diferente da semana`;
 
     ws1.mergeCells("A1:M1");
     ws1.getCell("A1").value = "ESCALA SEMANAL 5×2 — CALL CENTER (TELE)";
@@ -245,18 +325,18 @@ export async function GET(request: NextRequest) {
       "Colaborador",
       "Turno",
       ...weekDays.map((d) => `${d.fullLabel.split("-")[0]}\n${d.dayMonth}`),
-      "Folga na\nSemana",
+      "Folga / OFF\nna Semana",
       "Dias",
-      "1ª Pausa\n(10 min)",
-      "Lanche\n(20 min)",
-      "2ª Pausa\n(10 min)",
+      "1ª Pausa\nSeg–Sex",
+      "Lanche\nSeg–Sex",
+      "2ª Pausa\nSeg–Sex",
     ];
     ws1.getRow(4).height = 30;
     headers1.forEach((h, i) => {
       const c = ws1.getCell(4, i + 1);
       c.value = h;
       c.font = { name: "Calibri", size: 10, bold: true, color: { argb: C_WHITE } };
-      c.fill = solidFill(i + 1 <= 10 ? C_BLUE : "FF0F4C81");
+      c.fill = solidFill(i === 7 ? "FF1E40AF" : i + 1 <= 10 ? C_BLUE : "FF0F4C81");
       c.alignment = { horizontal: "center", vertical: "middle", wrapText: true };
       c.border = headerBorder;
     });
@@ -282,35 +362,68 @@ export async function GET(request: NextRequest) {
       cPer.alignment = { horizontal: "center", vertical: "middle" };
       cPer.border = thinBorder;
 
-      const offNames: string[] = [];
+      const offSummary: string[] = [];
+      let workDaysCount = 0;
+
       weekDays.forEach((d, dIdx) => {
-        const sh = resolveAgentShiftForDate(a, d.date, d.weekday, shiftMap);
         const cell = ws1.getCell(r, 3 + dIdx);
         cell.border = thinBorder;
         cell.alignment = { horizontal: "center", vertical: "middle" };
-        if (sh.isOff) {
+
+        const activeOff = findAbsenceForPersonOnDate(a.id, d.date, absences, true);
+        if (activeOff) {
+          const meta = ABSENCE_REASON_META[activeOff.reasonType];
+          cell.value = `OFF (${meta.shortLabel})`;
+          cell.font = { name: "Calibri", size: 9, bold: true, color: { argb: C_OFF_TXT } };
+          cell.fill = solidFill(C_OFF_BG);
+          offSummary.push(`${d.shortLabel} (${meta.shortLabel})`);
+          return;
+        }
+
+        const sh = resolveAgentShiftForDate(a, d.date, d.weekday, shiftMap);
+        if (sh.isOff || !sh.startTime || !sh.endTime) {
           cell.value = "FOLGA";
           cell.font = { name: "Calibri", size: 9.5, bold: true, color: { argb: C_FOLGA_TXT } };
           cell.fill = solidFill(C_FOLGA_BG);
-          offNames.push(d.fullLabel.split("-")[0]);
+          offSummary.push(d.fullLabel.split("-")[0]);
         } else {
-          cell.value = `${sh.startTime} – ${sh.endTime}`;
-          cell.font = { name: "Calibri", size: 10, bold: true, color: { argb: C_NAVY } };
-          cell.fill = solidFill(d.isSaturday ? C_SAT_BG : rowBg);
+          workDaysCount++;
+          const isDiffSat =
+            d.isSaturday &&
+            (sh.startTime !== a.defaultStart || sh.endTime !== a.defaultEnd);
+          cell.value = isDiffSat
+            ? `${sh.startTime} – ${sh.endTime} *`
+            : `${sh.startTime} – ${sh.endTime}`;
+          cell.font = {
+            name: "Calibri",
+            size: 10,
+            bold: true,
+            color: { argb: isDiffSat ? C_SAT_DIFF_TXT : C_NAVY },
+          };
+          cell.fill = solidFill(
+            isDiffSat ? C_SAT_DIFF_BG : d.isSaturday ? C_SAT_BG : rowBg
+          );
         }
       });
 
       const cOff = ws1.getCell(r, 9);
-      cOff.value = offNames.join(", ") || "—";
-      cOff.font = { name: "Calibri", size: 9.5, bold: true, color: { argb: C_FOLGA_TXT } };
+      cOff.value = offSummary.join(", ") || "—";
+      cOff.font = { name: "Calibri", size: 9, bold: true, color: { argb: C_FOLGA_TXT } };
       cOff.fill = solidFill(rowBg);
-      cOff.alignment = { horizontal: "center", vertical: "middle" };
+      cOff.alignment = { horizontal: "center", vertical: "middle", wrapText: true };
       cOff.border = thinBorder;
 
       const cDays = ws1.getCell(r, 10);
-      cDays.value = { formula: `COUNTIF(C${r}:H${r},"<>FOLGA")` };
-      cDays.font = { name: "Calibri", size: 10.5, bold: true, color: { argb: C_EMERALD_TXT } };
-      cDays.fill = solidFill(C_EMERALD_BG);
+      cDays.value = {
+        formula: `COUNTIFS(C${r}:H${r},"<>FOLGA",C${r}:H${r},"<>OFF*")`,
+      };
+      cDays.font = {
+        name: "Calibri",
+        size: 10.5,
+        bold: true,
+        color: { argb: workDaysCount === 5 ? C_EMERALD_TXT : C_FOLGA_TXT },
+      };
+      cDays.fill = solidFill(workDaysCount === 5 ? C_EMERALD_BG : C_FOLGA_BG);
       cDays.alignment = { horizontal: "center", vertical: "middle" };
       cDays.border = thinBorder;
 
@@ -345,29 +458,31 @@ export async function GET(request: NextRequest) {
     ws1.getCell(`A${rEsc}`).alignment = { horizontal: "left", vertical: "middle" };
 
     ws1.mergeCells(`A${rOff}:B${rOff}`);
-    ws1.getCell(`A${rOff}`).value = "Total de Folgas no Dia";
+    ws1.getCell(`A${rOff}`).value = "Folgas + OFF no Dia";
     ws1.getCell(`A${rOff}`).font = { name: "Calibri", size: 9.5, bold: true, color: { argb: C_FOLGA_TXT } };
     ws1.getCell(`A${rOff}`).alignment = { horizontal: "left", vertical: "middle" };
 
     for (let c = 1; c <= 13; c++) {
-      const ce = ws1.getCell(rEsc, c);
-      ce.fill = solidFill(C_SUB);
-      ce.border = headerBorder;
-      const co = ws1.getCell(rOff, c);
-      co.fill = solidFill(c <= 8 ? C_FOLGA_BG : C_SLATE_BG);
-      co.border = thinBorder;
+      ws1.getCell(rEsc, c).fill = solidFill(C_SUB);
+      ws1.getCell(rEsc, c).border = headerBorder;
+      ws1.getCell(rOff, c).fill = solidFill(c <= 8 ? C_FOLGA_BG : C_SLATE_BG);
+      ws1.getCell(rOff, c).border = thinBorder;
     }
 
     for (let d = 0; d < 6; d++) {
       const col = 3 + d;
       const ltr = colLetter(col);
       const ce = ws1.getCell(rEsc, col);
-      ce.value = { formula: `COUNTIF(${ltr}${startRow}:${ltr}${endRow},"<>FOLGA")` };
+      ce.value = {
+        formula: `COUNTIFS(${ltr}${startRow}:${ltr}${endRow},"<>FOLGA",${ltr}${startRow}:${ltr}${endRow},"<>OFF*")`,
+      };
       ce.font = { name: "Calibri", size: 10, bold: true, color: { argb: C_NAVY } };
       ce.alignment = { horizontal: "center", vertical: "middle" };
 
       const co = ws1.getCell(rOff, col);
-      co.value = { formula: `COUNTIF(${ltr}${startRow}:${ltr}${endRow},"FOLGA")` };
+      co.value = {
+        formula: `COUNTIF(${ltr}${startRow}:${ltr}${endRow},"FOLGA")+COUNTIF(${ltr}${startRow}:${ltr}${endRow},"OFF*")`,
+      };
       co.font = { name: "Calibri", size: 9.5, bold: true, color: { argb: C_FOLGA_TXT } };
       co.alignment = { horizontal: "center", vertical: "middle" };
     }
@@ -380,21 +495,309 @@ export async function GET(request: NextRequest) {
     const rNote = rOff + 2;
     ws1.mergeCells(`A${rNote}:M${rNote}`);
     ws1.getCell(`A${rNote}`).value =
-      "Observações: 1) Domingo é folga fixa para toda a equipe (escala 5×2).  2) Pausas exibidas referem-se à jornada Seg–Sex; consulte a aba 'Pausas 10-20-10' para as pausas de sábado.  3) Trocas devem ser alinhadas previamente com a supervisão.";
-    ws1.getCell(`A${rNote}`).font = { name: "Calibri", size: 9, italic: true, color: { argb: C_SLATE_TXT } };
+      "ATENÇÃO SÁBADO (*): Células em azul na coluna Sábado indicam horário especial diferente da semana. Consulte a aba 'Operação Sábado' para ver todos os horários e pausas exatas 10-20-10 do sábado!";
+    ws1.getCell(`A${rNote}`).font = { name: "Calibri", size: 9.5, bold: true, color: { argb: C_SAT_DIFF_TXT } };
+    ws1.getCell(`A${rNote}`).fill = solidFill(C_SAT_DIFF_BG);
     ws1.getCell(`A${rNote}`).alignment = { horizontal: "left", vertical: "middle", wrapText: true };
     ws1.getRow(rNote).height = 26;
 
-    [20, 12, 14.5, 14.5, 14.5, 14.5, 14.5, 14.5, 13.5, 7.5, 14.5, 16, 14.5].forEach(
-      (w, idx) => {
-        ws1.getColumn(idx + 1).width = w;
-      }
-    );
+    [20, 12, 15, 15, 15, 15, 15, 16, 16, 7.5, 14.5, 16, 14.5].forEach((w, idx) => {
+      ws1.getColumn(idx + 1).width = w;
+    });
 
     // ========================================================================
-    // ABA 2: Pausas 10-20-10 (Seg–Sex + Sábado)
+    // ABA 2 (DESTAQUE!): Operação Sábado — Horários Especiais, Pausas & TMA
     // ========================================================================
-    const ws2 = wb.addWorksheet("Pausas 10-20-10", {
+    const wsSat = wb.addWorksheet("Operação Sábado", {
+      views: [{ showGridLines: false, state: "frozen", xSplit: 2, ySplit: 5 }],
+      pageSetup: {
+        orientation: "landscape",
+        paperSize: 9,
+        fitToPage: true,
+        fitToWidth: 1,
+        fitToHeight: 1,
+      },
+    });
+
+    wsSat.mergeCells("A1:K1");
+    wsSat.getCell("A1").value = `OPERAÇÃO DE SÁBADO (${formatBrDate(
+      satDay.date
+    )}) — HORÁRIOS ESPECIAIS E PAUSAS 10-20-10`;
+    wsSat.getCell("A1").font = { name: "Calibri", size: 15, bold: true, color: { argb: C_WHITE } };
+    wsSat.getCell("A1").fill = solidFill("FF1E3A8A");
+    wsSat.getCell("A1").alignment = { horizontal: "center", vertical: "middle" };
+    wsSat.getRow(1).height = 34;
+
+    wsSat.mergeCells("A2:K2");
+    wsSat.getCell("A2").value =
+      "Aba exclusiva do sábado: destaque para quem muda de horário em relação à semana, pausas 10-20-10 exatas do sábado e capacidade por hora";
+    wsSat.getCell("A2").font = { name: "Calibri", size: 10, italic: true, color: { argb: "FFDBEAFE" } };
+    wsSat.getCell("A2").fill = solidFill("FF1E3A8A");
+    wsSat.getCell("A2").alignment = { horizontal: "center", vertical: "middle" };
+    wsSat.getRow(2).height = 20;
+    wsSat.getRow(3).height = 8;
+
+    wsSat.mergeCells("A4:K4");
+    wsSat.getCell("A4").value = "1. COLABORADORES ESCALADOS NO SÁBADO (ORDENADO POR HORÁRIO DE ENTRADA)";
+    wsSat.getCell("A4").font = { name: "Calibri", size: 11, bold: true, color: { argb: C_WHITE } };
+    wsSat.getCell("A4").fill = solidFill(C_NAVY);
+    wsSat.getCell("A4").alignment = { horizontal: "left", vertical: "middle" };
+    wsSat.getRow(4).height = 24;
+
+    const satHeaders = [
+      "Colaborador",
+      "Turno\nSemana",
+      "Horário\nSeg–Sex",
+      "Horário\nSÁBADO",
+      "Alteração de\nHorário",
+      "1ª Pausa Sáb.\n(10 min)",
+      "Lanche Sáb.\n(20 min)",
+      "2ª Pausa Sáb.\n(10 min)",
+      "Total\nPausas",
+      "Tempo\nEfetivo",
+      "Cap. Dia\n(lig.)",
+    ];
+    wsSat.getRow(5).height = 30;
+    satHeaders.forEach((h, i) => {
+      const c = wsSat.getCell(5, i + 1);
+      c.value = h;
+      c.font = { name: "Calibri", size: 10, bold: true, color: { argb: C_WHITE } };
+      c.fill = solidFill(i === 3 ? "FF1D4ED8" : i >= 5 && i <= 7 ? "FF0F4C81" : C_BLUE);
+      c.alignment = { horizontal: "center", vertical: "middle", wrapText: true };
+      c.border = headerBorder;
+    });
+
+    const satReport = computeDayCapacity(agents, satDay, shiftMap, settings, absences);
+    const satOffList: { agent: CallCenterAgent; reason: string }[] = [];
+
+    for (const a of sortedAgents) {
+      const offAb = findAbsenceForPersonOnDate(a.id, satDay.date, absences, true);
+      if (offAb) {
+        satOffList.push({
+          agent: a,
+          reason: `OFF — ${ABSENCE_REASON_META[offAb.reasonType].label}`,
+        });
+        continue;
+      }
+      const sh = resolveAgentShiftForDate(a, satDay.date, 6, shiftMap);
+      if (sh.isOff || !sh.startTime || !sh.endTime) {
+        satOffList.push({ agent: a, reason: "Folga 5×2" });
+      }
+    }
+
+    let rS = 6;
+    satReport.timeline.forEach((row, idx) => {
+      wsSat.getRow(rS).height = 24;
+      const bg = idx % 2 === 0 ? C_WHITE : C_ZEBRA;
+      const a = row.agent;
+      const ps = PERIOD_STYLES[a.period] || { bg: C_SLATE_BG, fg: C_SLATE_TXT, label: a.period };
+      const satRange = `${row.shift.startTime} – ${row.shift.endTime}`;
+      const weekRange = `${a.defaultStart} – ${a.defaultEnd}`;
+      const isDifferent =
+        row.shift.startTime !== a.defaultStart || row.shift.endTime !== a.defaultEnd;
+
+      const p1 = row.pauses[0] ? `${row.pauses[0].startLabel} – ${row.pauses[0].endLabel}` : "—";
+      const p2 = row.pauses[1] ? `${row.pauses[1].startLabel} – ${row.pauses[1].endLabel}` : "—";
+      const p3 = row.pauses[2] ? `${row.pauses[2].startLabel} – ${row.pauses[2].endLabel}` : "—";
+
+      const vals = [
+        a.name,
+        ps.label,
+        weekRange,
+        satRange,
+        isDifferent ? "HORÁRIO ESPECIAL" : "Mesmo horário",
+        p1,
+        p2,
+        p3,
+        `${row.totalPauseMinutes} min`,
+        formatMinutesAsHours(row.effectiveMinutes),
+        Number(row.dailyCallsCapacity.toFixed(1)),
+      ];
+
+      vals.forEach((v, i) => {
+        const c = wsSat.getCell(rS, i + 1);
+        c.value = v;
+        c.border = thinBorder;
+        c.alignment = { horizontal: i === 0 ? "left" : "center", vertical: "middle" };
+
+        if (i === 0) {
+          c.font = { name: "Calibri", size: 10.5, bold: true, color: { argb: C_NAVY } };
+          c.fill = solidFill(bg);
+        } else if (i === 1) {
+          c.font = { name: "Calibri", size: 9.5, bold: true, color: { argb: ps.fg } };
+          c.fill = solidFill(ps.bg);
+        } else if (i === 2) {
+          c.font = { name: "Calibri", size: 9.5, color: { argb: C_SLATE_TXT } };
+          c.fill = solidFill(bg);
+        } else if (i === 3) {
+          c.font = { name: "Calibri", size: 10.5, bold: true, color: { argb: C_SAT_DIFF_TXT } };
+          c.fill = solidFill(C_SAT_DIFF_BG);
+        } else if (i === 4) {
+          c.font = {
+            name: "Calibri",
+            size: 9,
+            bold: true,
+            color: { argb: isDifferent ? C_FOLGA_TXT : C_EMERALD_TXT },
+          };
+          c.fill = solidFill(isDifferent ? C_FOLGA_BG : C_EMERALD_BG);
+        } else if (i >= 5 && i <= 7) {
+          c.font = { name: "Calibri", size: 9.5, bold: true, color: { argb: C_SKY_TXT } };
+          c.fill = solidFill(C_SKY);
+        } else if (i === 10) {
+          c.font = { name: "Calibri", size: 10, bold: true, color: { argb: C_NAVY } };
+          c.fill = solidFill(C_SUB);
+        } else {
+          c.font = { name: "Calibri", size: 9.5, color: { argb: C_NAVY } };
+          c.fill = solidFill(bg);
+        }
+      });
+      rS++;
+    });
+
+    // Totalizador Sábado
+    wsSat.getRow(rS).height = 24;
+    wsSat.mergeCells(`A${rS}:C${rS}`);
+    wsSat.getCell(`A${rS}`).value = `Total Escalados no Sábado: ${satReport.scheduledCount} operadores`;
+    wsSat.getCell(`A${rS}`).font = { name: "Calibri", size: 10, bold: true, color: { argb: C_NAVY } };
+    wsSat.getCell(`A${rS}`).alignment = { horizontal: "left", vertical: "middle" };
+    for (let c = 1; c <= 11; c++) {
+      wsSat.getCell(rS, c).fill = solidFill(C_SUB);
+      wsSat.getCell(rS, c).border = headerBorder;
+    }
+    const cSatTotCalls = wsSat.getCell(rS, 11);
+    cSatTotCalls.value = Number(satReport.totalNetCalls.toFixed(1));
+    cSatTotCalls.font = { name: "Calibri", size: 10.5, bold: true, color: { argb: C_NAVY } };
+    cSatTotCalls.alignment = { horizontal: "center", vertical: "middle" };
+    rS += 2;
+
+    // Seção 2: Folgas / OFF no Sábado + Cobertura Hora a Hora lado a lado
+    wsSat.mergeCells(`A${rS}:D${rS}`);
+    wsSat.getCell(`A${rS}`).value = `2. FOLGAS & OFF NO SÁBADO (${satOffList.length})`;
+    wsSat.getCell(`A${rS}`).font = { name: "Calibri", size: 10.5, bold: true, color: { argb: C_WHITE } };
+    wsSat.getCell(`A${rS}`).fill = solidFill(C_NAVY);
+    wsSat.getCell(`A${rS}`).alignment = { horizontal: "left", vertical: "middle" };
+
+    wsSat.mergeCells(`F${rS}:K${rS}`);
+    wsSat.getCell(`F${rS}`).value = `3. CAPACIDADE HORA A HORA NO SÁBADO (TMA ${settings.tmaMinutes} min)`;
+    wsSat.getCell(`F${rS}`).font = { name: "Calibri", size: 10.5, bold: true, color: { argb: C_WHITE } };
+    wsSat.getCell(`F${rS}`).fill = solidFill("FF1E40AF");
+    wsSat.getCell(`F${rS}`).alignment = { horizontal: "left", vertical: "middle" };
+    wsSat.getRow(rS).height = 24;
+    rS++;
+
+    // Subcabeçalhos
+    const leftSub = ["Colaborador", "Turno", "Horário Semana", "Status no Sábado"];
+    leftSub.forEach((h, i) => {
+      const c = wsSat.getCell(rS, 1 + i);
+      c.value = h;
+      c.font = { name: "Calibri", size: 9.5, bold: true, color: { argb: C_WHITE } };
+      c.fill = solidFill("FF334E68");
+      c.alignment = { horizontal: "center", vertical: "middle" };
+      c.border = headerBorder;
+    });
+
+    const rightSub = ["Faixa", "No Turno", "Atendendo", "Em Pausa", "Cap. (lig./h)", "Meta"];
+    rightSub.forEach((h, i) => {
+      const c = wsSat.getCell(rS, 6 + i);
+      c.value = h;
+      c.font = { name: "Calibri", size: 9.5, bold: true, color: { argb: C_WHITE } };
+      c.fill = solidFill("FF334E68");
+      c.alignment = { horizontal: "center", vertical: "middle" };
+      c.border = headerBorder;
+    });
+    wsSat.getRow(rS).height = 22;
+    rS++;
+
+    const satActiveHours = satReport.hourly.filter(
+      (h) => h.hour >= 7 && h.hour <= 15
+    );
+    const maxSubRows = Math.max(satOffList.length, satActiveHours.length);
+
+    for (let i = 0; i < maxSubRows; i++) {
+      const curR = rS + i;
+      wsSat.getRow(curR).height = 21;
+      const bg = i % 2 === 0 ? C_WHITE : C_ZEBRA;
+
+      if (i < satOffList.length) {
+        const offItem = satOffList[i];
+        const ps = PERIOD_STYLES[offItem.agent.period] || {
+          bg: C_SLATE_BG,
+          fg: C_SLATE_TXT,
+          label: offItem.agent.period,
+        };
+        const isAbs = offItem.reason.startsWith("OFF");
+        const lVals = [
+          offItem.agent.name,
+          ps.label,
+          `${offItem.agent.defaultStart} – ${offItem.agent.defaultEnd}`,
+          offItem.reason,
+        ];
+        lVals.forEach((v, ci) => {
+          const c = wsSat.getCell(curR, 1 + ci);
+          c.value = v;
+          c.border = thinBorder;
+          c.alignment = { horizontal: ci === 0 ? "left" : "center", vertical: "middle" };
+          if (ci === 0) {
+            c.font = { name: "Calibri", size: 10, bold: true, color: { argb: C_NAVY } };
+            c.fill = solidFill(bg);
+          } else if (ci === 1) {
+            c.font = { name: "Calibri", size: 9, bold: true, color: { argb: ps.fg } };
+            c.fill = solidFill(ps.bg);
+          } else if (ci === 3) {
+            c.font = {
+              name: "Calibri",
+              size: 9.5,
+              bold: true,
+              color: { argb: isAbs ? C_OFF_TXT : C_FOLGA_TXT },
+            };
+            c.fill = solidFill(isAbs ? C_OFF_BG : C_FOLGA_BG);
+          } else {
+            c.font = { name: "Calibri", size: 9.5, color: { argb: C_SLATE_TXT } };
+            c.fill = solidFill(bg);
+          }
+        });
+      }
+
+      if (i < satActiveHours.length) {
+        const slot = satActiveHours[i];
+        const rVals = [
+          slot.rangeLabel,
+          slot.agentsAtHalfHour,
+          slot.attendingAtHalfHour,
+          slot.agentsInPause,
+          Number(slot.netCallsCapacity.toFixed(1)),
+          slot.demandCalls,
+        ];
+        const deficit = slot.demandCalls > 0 && slot.balanceCalls < -0.1;
+        rVals.forEach((v, ci) => {
+          const c = wsSat.getCell(curR, 6 + ci);
+          c.value = v;
+          c.border = thinBorder;
+          c.alignment = { horizontal: "center", vertical: "middle" };
+          if (ci === 4) {
+            c.font = {
+              name: "Calibri",
+              size: 10,
+              bold: true,
+              color: { argb: deficit ? C_OFF_TXT : C_EMERALD_TXT },
+            };
+            c.fill = solidFill(deficit ? C_OFF_BG : C_EMERALD_BG);
+          } else {
+            c.font = { name: "Calibri", size: 9.5, bold: ci === 0, color: { argb: C_NAVY } };
+            c.fill = solidFill(bg);
+          }
+        });
+      }
+    }
+
+    [20, 11.5, 14.5, 16, 17, 15, 15, 15, 11, 11, 11].forEach((w, idx) => {
+      wsSat.getColumn(idx + 1).width = w;
+    });
+
+    // ========================================================================
+    // ABA 3: Pausas Seg–Sex (Referência limpa da semana)
+    // ========================================================================
+    const ws2 = wb.addWorksheet("Pausas Seg-Sex", {
       views: [{ showGridLines: false, state: "frozen", xSplit: 2, ySplit: 5 }],
       pageSetup: {
         orientation: "landscape",
@@ -406,7 +809,7 @@ export async function GET(request: NextRequest) {
     });
 
     ws2.mergeCells("A1:K1");
-    ws2.getCell("A1").value = "QUADRO DE HORÁRIOS E PAUSAS NR-17 (10-20-10) — CALL CENTER";
+    ws2.getCell("A1").value = "QUADRO DE HORÁRIOS E PAUSAS NR-17 (10-20-10) — SEGUNDA A SEXTA";
     ws2.getCell("A1").font = { name: "Calibri", size: 15, bold: true, color: { argb: C_WHITE } };
     ws2.getCell("A1").fill = solidFill(C_NAVY);
     ws2.getCell("A1").alignment = { horizontal: "center", vertical: "middle" };
@@ -414,7 +817,7 @@ export async function GET(request: NextRequest) {
 
     ws2.mergeCells("A2:K2");
     ws2.getCell("A2").value =
-      "Horários de entrada, saída, pausas escalonadas e tempo efetivo em atendimento (Seg–Sex e Sábado)";
+      "Horários de entrada, saída, pausas escalonadas e tempo efetivo em atendimento de Segunda a Sexta-feira";
     ws2.getCell("A2").font = { name: "Calibri", size: 10, italic: true, color: { argb: "FFE2E8F0" } };
     ws2.getCell("A2").fill = solidFill(C_NAVY);
     ws2.getCell("A2").alignment = { horizontal: "center", vertical: "middle" };
@@ -422,7 +825,7 @@ export async function GET(request: NextRequest) {
     ws2.getRow(3).height = 10;
 
     ws2.mergeCells("A4:K4");
-    ws2.getCell("A4").value = "1. JORNADA E PAUSAS — SEGUNDA A SEXTA-FEIRA";
+    ws2.getCell("A4").value = "JORNADA E PAUSAS — SEGUNDA A SEXTA-FEIRA";
     ws2.getCell("A4").font = { name: "Calibri", size: 11, bold: true, color: { argb: C_WHITE } };
     ws2.getCell("A4").fill = solidFill(C_BLUE);
     ws2.getCell("A4").alignment = { horizontal: "left", vertical: "middle" };
@@ -508,108 +911,12 @@ export async function GET(request: NextRequest) {
       r2++;
     });
 
-    const satDay = weekDays[5];
-    r2 += 1;
-    ws2.mergeCells(`A${r2}:K${r2}`);
-    ws2.getCell(`A${r2}`).value = `2. JORNADA E PAUSAS — SÁBADO (${formatBrDate(
-      satDay.date
-    )}) — SOMENTE ESCALADOS`;
-    ws2.getCell(`A${r2}`).font = { name: "Calibri", size: 11, bold: true, color: { argb: C_WHITE } };
-    ws2.getCell(`A${r2}`).fill = solidFill(C_BLUE);
-    ws2.getCell(`A${r2}`).alignment = { horizontal: "left", vertical: "middle" };
-    ws2.getRow(r2).height = 24;
-    r2++;
-
-    const hdrsSat = [
-      "Colaborador",
-      "Turno Habitual",
-      "Início Sáb.",
-      "Fim Sáb.",
-      "Jornada",
-      "1ª Pausa Sáb.",
-      "Lanche Sáb.",
-      "2ª Pausa Sáb.",
-      "Total Pausas",
-      "Tempo Efetivo",
-      "Status",
-    ];
-    ws2.getRow(r2).height = 26;
-    hdrsSat.forEach((h, i) => {
-      const c = ws2.getCell(r2, i + 1);
-      c.value = h;
-      c.font = { name: "Calibri", size: 10, bold: true, color: { argb: C_WHITE } };
-      c.fill = solidFill("FF334E68");
-      c.alignment = { horizontal: "center", vertical: "middle" };
-      c.border = headerBorder;
-    });
-    r2++;
-
-    const satWorkers = sortedAgents
-      .map((a) => ({ a, sh: resolveAgentShiftForDate(a, satDay.date, 6, shiftMap) }))
-      .filter(({ sh }) => !sh.isOff && sh.startTime && sh.endTime)
-      .sort((x, y) => {
-        const d = timeToMinutes(x.sh.startTime!) - timeToMinutes(y.sh.startTime!);
-        return d !== 0 ? d : x.a.name.localeCompare(y.a.name, "pt-BR");
-      });
-
-    satWorkers.forEach(({ a, sh }, idx) => {
-      ws2.getRow(r2).height = 22;
-      const bg = idx % 2 === 0 ? C_WHITE : C_ZEBRA;
-      const dur = Math.max(0, timeToMinutes(sh.endTime!) - timeToMinutes(sh.startTime!));
-      const pSrc = sh.customPauses && sh.customPauses.length > 0 ? sh.customPauses : a.pauses;
-      const pauses = computePauseRanges(sh.startTime!, pSrc);
-      const totP = pauses.reduce((acc, p) => acc + p.dur, 0);
-      const eff = Math.max(0, dur - totP);
-      const ps = PERIOD_STYLES[a.period] || { bg: C_SLATE_BG, fg: C_SLATE_TXT, label: a.period };
-
-      const vals = [
-        a.name,
-        ps.label,
-        sh.startTime!,
-        sh.endTime!,
-        formatMinutesAsHours(dur),
-        pauses[0]?.range || "—",
-        pauses[1]?.range || "—",
-        pauses[2]?.range || "—",
-        `${totP} min`,
-        formatMinutesAsHours(eff),
-        "Escalado",
-      ];
-
-      vals.forEach((v, i) => {
-        const c = ws2.getCell(r2, i + 1);
-        c.value = v;
-        c.border = thinBorder;
-        c.alignment = { horizontal: i === 0 ? "left" : "center", vertical: "middle" };
-        if (i === 0) {
-          c.font = { name: "Calibri", size: 10.5, bold: true, color: { argb: C_NAVY } };
-          c.fill = solidFill(bg);
-        } else if (i === 1) {
-          c.font = { name: "Calibri", size: 9.5, bold: true, color: { argb: ps.fg } };
-          c.fill = solidFill(ps.bg);
-        } else if (i === 2 || i === 3) {
-          c.font = { name: "Calibri", size: 10, bold: true, color: { argb: C_NAVY } };
-          c.fill = solidFill(C_SAT_BG);
-        } else if (i >= 5 && i <= 7) {
-          c.font = { name: "Calibri", size: 9.5, color: { argb: C_SKY_TXT } };
-          c.fill = solidFill(C_SKY);
-        } else if (i === 10) {
-          c.font = { name: "Calibri", size: 9.5, bold: true, color: { argb: C_EMERALD_TXT } };
-          c.fill = solidFill(C_EMERALD_BG);
-        } else {
-          c.font = { name: "Calibri", size: 9.5, color: { argb: C_NAVY } };
-          c.fill = solidFill(bg);
-        }
-      });
-      r2++;
-    });
-
     [20, 14, 11, 11, 11, 15, 16, 15, 12, 13, 15].forEach((w, idx) => {
       ws2.getColumn(idx + 1).width = w;
     });
 
     // ========================================================================
-    // ABA 3: Control Desk (5x2)
+    // ABA 4: Control Desk (5x2)
     // ========================================================================
     const ws3 = wb.addWorksheet("Control Desk (5x2)", {
       views: [{ showGridLines: false }],
@@ -794,7 +1101,7 @@ export async function GET(request: NextRequest) {
         "Content-Type":
           "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         "Content-Disposition": `attachment; filename="Escala_5x2_CallCenter_ControlDesk_${weekMonday}.xlsx"`,
-        "Cache-Control": "no-store",
+        "Cache-Control": "no-store, no-cache, must-revalidate",
       },
     });
   } catch (err) {

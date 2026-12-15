@@ -842,7 +842,9 @@ export function DayShiftModal({
     const source =
       shift.customPauses && shift.customPauses.length > 0
         ? shift.customPauses
-        : agent.pauses;
+        : isSaturday && agent.saturdayPauses && agent.saturdayPauses.length > 0
+          ? agent.saturdayPauses
+          : agent.pauses;
     return blocksToDrafts(source, initialStart);
   });
   const [saving, setSaving] = useState(false);
@@ -868,7 +870,9 @@ export function DayShiftModal({
     const source =
       shift.customPauses && shift.customPauses.length > 0
         ? shift.customPauses
-        : agent.pauses;
+        : isSaturday && agent.saturdayPauses && agent.saturdayPauses.length > 0
+          ? agent.saturdayPauses
+          : agent.pauses;
     setPauseDrafts(blocksToDrafts(source, nextStart));
     setErrorMsg(null);
     if (isDifferentTarget) {

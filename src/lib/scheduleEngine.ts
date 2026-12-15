@@ -412,7 +412,11 @@ export function computeDayCapacity(
     }
 
     const pauseSource =
-      shift.customPauses && shift.customPauses.length > 0 ? shift.customPauses : agent.pauses;
+      shift.customPauses && shift.customPauses.length > 0
+        ? shift.customPauses
+        : dayInfo.isSaturday && agent.saturdayPauses && agent.saturdayPauses.length > 0
+          ? agent.saturdayPauses
+          : agent.pauses;
     const pauses = getAbsolutePauseWindows(startMin, endMin, pauseSource);
     const totalShiftMinutes = endMin - startMin;
     const totalPauseMinutes = pauses.reduce((acc, p) => acc + p.durationMinutes, 0);

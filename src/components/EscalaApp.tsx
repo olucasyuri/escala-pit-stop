@@ -12,6 +12,7 @@ import {
   FileSpreadsheet,
   GraduationCap,
   Headphones,
+  Loader2,
   Megaphone,
   Menu,
   Palmtree,
@@ -139,6 +140,7 @@ export function EscalaApp() {
   const [hourlyDayIdx, setHourlyDayIdx] = useState<number>(0);
   const [absencePreselectId, setAbsencePreselectId] = useState<string | null>(null);
   const [vacationPreselectId, setVacationPreselectId] = useState<string | null>(null);
+  const [downloadingExcel, setDownloadingExcel] = useState(false);
 
   // Modais / Drawers
   const [editingAgent, setEditingAgent] = useState<CallCenterAgent | null>(null);
@@ -333,7 +335,7 @@ export function EscalaApp() {
               ...targetAgent,
               saturdayStart: newStart,
               saturdayEnd: newEnd,
-              pauses,
+              saturdayPauses: pauses,
             }
           : {
               ...targetAgent,
@@ -808,6 +810,33 @@ export function EscalaApp() {
     [mode, persistLocalIfNeeded, showToast]
   );
 
+  const handleDownloadExcel = useCallback(async () => {
+    setDownloadingExcel(true);
+    try {
+      const url = `/api/export-excel?week=${encodeURIComponent(
+        weekMonday
+      )}&t=${Date.now()}`;
+      const res = await fetch(url, { cache: "no-store" });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      const blob = await res.blob();
+      const blobUrl = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = blobUrl;
+      link.download = `Escala_5x2_CallCenter_ControlDesk_${weekMonday}.xlsx`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(blobUrl);
+      showToast("Excel (.xlsx) atualizado baixado com sucesso!");
+    } catch {
+      showToast("Erro ao gerar o Excel. Tente novamente.");
+    } finally {
+      setDownloadingExcel(false);
+    }
+  }, [weekMonday, showToast]);
+
   const handleSeedSupabase = useCallback(async () => {
     const res = await seedWorkspaceToSupabase(workspace);
     if (res.error) {
@@ -1066,16 +1095,23 @@ export function EscalaApp() {
             </div>
 
             <div className="flex shrink-0 items-center gap-2">
-              <a
-                href={`/api/export-excel?week=${encodeURIComponent(weekMonday)}`}
-                download={`Escala_5x2_CallCenter_ControlDesk_${weekMonday}.xlsx`}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-emerald-700"
-                title="Baixar planilha Excel (.xlsx) formatada com Escala, Pausas 10-20-10 e Control Desk"
+              <button
+                type="button"
+                disabled={downloadingExcel}
+                onClick={() => void handleDownloadExcel()}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-emerald-700 disabled:opacity-60"
+                title="Baixar planilha Excel (.xlsx) formatada com Escala, Operação Sábado, Pausas Seg–Sex e Control Desk"
               >
-                <FileSpreadsheet className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Baixar Excel (.xlsx)</span>
+                {downloadingExcel ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <FileSpreadsheet className="h-3.5 w-3.5" />
+                )}
+                <span className="hidden sm:inline">
+                  {downloadingExcel ? "Gerando Excel..." : "Baixar Excel (.xlsx)"}
+                </span>
                 <span className="sm:hidden">Excel</span>
-              </a>
+              </button>
 
               {mode === "supabase" && (
                 <button
