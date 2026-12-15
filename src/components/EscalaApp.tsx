@@ -32,6 +32,7 @@ import {
   upsertAnalyticsSettings,
   upsertCallCenterAgent,
   upsertCallCenterShift,
+  upsertCallCenterShiftsBulk,
   upsertControlDeskMember,
   upsertControlDeskShift,
 } from "@/lib/repository";
@@ -39,6 +40,7 @@ import {
   buildShiftMap,
   computeWeekAnalytics,
   getDefaultCompOffMonday,
+  getWeekday,
   resolveAgentShiftForDate,
 } from "@/lib/scheduleEngine";
 import { INITIAL_WEEK_MONDAY, createSeedWorkspaceState } from "@/lib/seedData";
@@ -171,7 +173,7 @@ export function EscalaApp() {
   );
 
   const handleSaveDayShift = useCallback(
-    (updatedShift: CallCenterShift) => {
+    async (updatedShift: CallCenterShift) => {
       setWorkspace((prev) => {
         const filtered = prev.shifts.filter(
           (s) =>
@@ -184,30 +186,77 @@ export function EscalaApp() {
         persistLocalIfNeeded(next, mode);
         return next;
       });
-      void upsertCallCenterShift(updatedShift, mode);
       setEditingDayShift(null);
-      showToast("Horário do turno atualizado");
+      const res = await upsertCallCenterShift(updatedShift, mode);
+      if (res.error) {
+        showToast(`Erro ao salvar no Supabase: ${res.error}`);
+      } else {
+        showToast("Horário e pausas do turno atualizados");
+      }
     },
     [mode, persistLocalIfNeeded, showToast]
   );
 
   const handleSaveAgent = useCallback(
-    (agent: CallCenterAgent) => {
+    async (agent: CallCenterAgent, applyToExistingShifts = true) => {
+      const updatedAgentShifts: CallCenterShift[] = applyToExistingShifts
+        ? workspace.shifts
+            .filter((s) => s.agentId === agent.id && !s.isOff)
+            .map((s) => {
+              const isSat = getWeekday(s.shiftDate) === 6;
+              return {
+                ...s,
+                startTime: isSat ? agent.saturdayStart : agent.defaultStart,
+                endTime: isSat ? agent.saturdayEnd : agent.defaultEnd,
+                customPauses: null,
+              };
+            })
+        : [];
+
+      const updatedById = new Map(updatedAgentShifts.map((s) => [s.id, s]));
+
       setWorkspace((prev) => {
         const exists = prev.agents.some((a) => a.id === agent.id);
         const nextAgents = exists
           ? prev.agents.map((a) => (a.id === agent.id ? agent : a))
           : [...prev.agents, agent];
-        const next: WorkspaceState = { ...prev, agents: nextAgents };
+
+        const nextShifts =
+          updatedById.size > 0
+            ? prev.shifts.map((s) => updatedById.get(s.id) ?? s)
+            : prev.shifts;
+
+        const next: WorkspaceState = {
+          ...prev,
+          agents: nextAgents,
+          shifts: nextShifts,
+        };
         persistLocalIfNeeded(next, mode);
         return next;
       });
-      void upsertCallCenterAgent(agent, mode);
+
       setEditingAgent(null);
       setShowNewAgentModal(false);
-      showToast(`Colaborador ${agent.name} salvo`);
+
+      const agentRes = await upsertCallCenterAgent(agent, mode);
+      const shiftsRes =
+        updatedAgentShifts.length > 0
+          ? await upsertCallCenterShiftsBulk(updatedAgentShifts, mode)
+          : { error: null };
+
+      if (agentRes.error || shiftsRes.error) {
+        showToast(
+          `Erro ao salvar no Supabase: ${agentRes.error || shiftsRes.error}`
+        );
+      } else {
+        showToast(
+          updatedAgentShifts.length > 0
+            ? `${agent.name} salvo e ${updatedAgentShifts.length} turno(s) sincronizados`
+            : `Colaborador ${agent.name} salvo`
+        );
+      }
     },
-    [mode, persistLocalIfNeeded, showToast]
+    [workspace.shifts, mode, persistLocalIfNeeded, showToast]
   );
 
   const handleDeleteAgent = useCallback(

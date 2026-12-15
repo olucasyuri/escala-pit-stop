@@ -40,6 +40,7 @@ function PauseListEditor({ shiftStart, pauses, onChange }: PauseListEditorProps)
   };
 
   const handleTimeChange = (idx: number, hhmm: string) => {
+    if (!hhmm || !hhmm.includes(":")) return;
     const targetMin = timeToMinutes(hhmm);
     const offset = Math.max(0, targetMin - shiftStartMin);
     handleUpdatePause(idx, { startMinuteOffset: offset });
@@ -171,7 +172,7 @@ function PauseListEditor({ shiftStart, pauses, onChange }: PauseListEditorProps)
 interface AgentModalProps {
   agent: CallCenterAgent | null; // null = novo
   nextSortOrder: number;
-  onSave: (agent: CallCenterAgent) => void;
+  onSave: (agent: CallCenterAgent, applyToExistingShifts: boolean) => void;
   onDelete?: (agentId: string) => void;
   onClose: () => void;
 }
@@ -198,6 +199,7 @@ export function AgentModal({
       ? agent.pauses.map((p) => ({ ...p }))
       : buildNr17Pauses((nextSortOrder % 4) * 10)
   );
+  const [applyToExistingShifts, setApplyToExistingShifts] = useState<boolean>(true);
 
   const handlePeriodChange = (nextPeriod: ShiftPeriod) => {
     setPeriod(nextPeriod);
@@ -215,8 +217,20 @@ export function AgentModal({
   };
 
   const handleStartChange = (val: string) => {
+    if (!val || !val.includes(":")) return;
+    const oldStartMin = timeToMinutes(defaultStart);
+    const newStartMin = timeToMinutes(val);
+    const delta = newStartMin - oldStartMin;
     setDefaultStart(val);
     setDefaultEnd(computeEndTime(val, dailyMinutes));
+    if (delta !== 0) {
+      setPauses((prev) =>
+        prev.map((p) => ({
+          ...p,
+          startMinuteOffset: Math.max(0, p.startMinuteOffset - delta),
+        }))
+      );
+    }
   };
 
   const handleSatStartChange = (val: string) => {
@@ -239,20 +253,23 @@ export function AgentModal({
       (a, b) => a.startMinuteOffset - b.startMinuteOffset
     );
 
-    onSave({
-      id,
-      name: name.trim(),
-      period,
-      dailyMinutes,
-      defaultStart,
-      defaultEnd,
-      saturdayStart,
-      saturdayEnd,
-      defaultOffWeekday,
-      pauses: sortedPauses,
-      active: true,
-      sortOrder: agent?.sortOrder ?? nextSortOrder,
-    });
+    onSave(
+      {
+        id,
+        name: name.trim(),
+        period,
+        dailyMinutes,
+        defaultStart,
+        defaultEnd,
+        saturdayStart,
+        saturdayEnd,
+        defaultOffWeekday,
+        pauses: sortedPauses,
+        active: true,
+        sortOrder: agent?.sortOrder ?? nextSortOrder,
+      },
+      applyToExistingShifts
+    );
   };
 
   return (
@@ -372,6 +389,20 @@ export function AgentModal({
             pauses={pauses}
             onChange={setPauses}
           />
+
+          {agent && (
+            <label className="flex cursor-pointer items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2">
+              <input
+                type="checkbox"
+                checked={applyToExistingShifts}
+                onChange={(e) => setApplyToExistingShifts(e.target.checked)}
+                className="h-4 w-4 rounded border-slate-300 accent-navy-900"
+              />
+              <span className="text-[11px] font-medium text-slate-700">
+                Aplicar novo horário padrão e pausas aos turnos já escalados deste operador
+              </span>
+            </label>
+          )}
 
           <div className="flex items-center justify-between border-t border-slate-100 pt-4">
             {agent && onDelete ? (

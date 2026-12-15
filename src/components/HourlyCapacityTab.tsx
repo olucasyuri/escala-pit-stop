@@ -151,8 +151,8 @@ export function HourlyCapacityTab({
           <div className="min-w-[780px]">
             {/* Cabeçalho de horas */}
             <div className="flex items-center border-b border-slate-200 pb-2 text-[11px] font-mono text-slate-500">
-              <div className="w-44 shrink-0 pr-3 font-sans font-semibold text-slate-700">
-                Operador
+              <div className="w-56 shrink-0 pr-3 font-sans font-semibold text-slate-700">
+                Operador &amp; Pausas
               </div>
               <div className="relative flex-1">
                 <div className="relative text-left">
@@ -192,6 +192,9 @@ export function HourlyCapacityTab({
                   const isNewTimeGroup =
                     prev !== null &&
                     (prev.startMin !== row.startMin || prev.endMin !== row.endMin);
+                  const hasCustomDayPauses = Boolean(
+                    row.shift.customPauses && row.shift.customPauses.length > 0
+                  );
 
                   return (
                     <div
@@ -211,15 +214,35 @@ export function HourlyCapacityTab({
                             : "border-t border-slate-100"
                       }`}
                     >
-                      <div className="flex w-44 shrink-0 items-center justify-between pr-3">
+                      <div className="flex w-56 shrink-0 items-center justify-between pr-3">
                         <div className="min-w-0">
-                          <p className="truncate text-xs font-semibold text-slate-900">
-                            {row.agent.name}
-                          </p>
-                          <p className="font-mono text-[10px] text-slate-400">
+                          <div className="flex items-center gap-1.5">
+                            <p className="truncate text-xs font-semibold text-slate-900">
+                              {row.agent.name}
+                            </p>
+                            {hasCustomDayPauses && (
+                              <span
+                                title="Pausas personalizadas para este dia"
+                                className="shrink-0 rounded bg-amber-100 px-1 py-0.2 text-[9px] font-bold text-amber-800"
+                              >
+                                dia
+                              </span>
+                            )}
+                          </div>
+                          <p className="font-mono text-[10px] text-slate-500">
                             {row.shift.startTime}–{row.shift.endTime} ·{" "}
                             {row.agent.period}
                           </p>
+                          {row.pauses.length > 0 && (
+                            <p
+                              className="truncate font-mono text-[10px] text-sky-700"
+                              title={row.pauses
+                                .map((p) => `${p.label}: ${p.startLabel}–${p.endLabel}`)
+                                .join(" | ")}
+                            >
+                              Pausas: {row.pauses.map((p) => p.startLabel).join(" · ")}
+                            </p>
+                          )}
                         </div>
                         <Pencil className="h-3 w-3 shrink-0 text-slate-300 opacity-0 transition group-hover:opacity-100" />
                       </div>

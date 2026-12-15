@@ -298,11 +298,14 @@ export async function seedWorkspaceToSupabase(state: WorkspaceState): Promise<{ 
   return { error: null };
 }
 
-export async function upsertCallCenterAgent(agent: CallCenterAgent, mode: StorageMode): Promise<void> {
-  if (mode !== "supabase") return;
+export async function upsertCallCenterAgent(
+  agent: CallCenterAgent,
+  mode: StorageMode
+): Promise<{ error: string | null }> {
+  if (mode !== "supabase") return { error: null };
   const supabase = getSupabaseClient();
-  if (!supabase) return;
-  await supabase.from("cc_agents").upsert({
+  if (!supabase) return { error: null };
+  const { error } = await supabase.from("cc_agents").upsert({
     id: agent.id,
     name: agent.name,
     period: agent.period,
@@ -317,6 +320,7 @@ export async function upsertCallCenterAgent(agent: CallCenterAgent, mode: Storag
     sort_order: agent.sortOrder,
     updated_at: new Date().toISOString(),
   });
+  return { error: error ? error.message : null };
 }
 
 export async function deleteCallCenterAgent(agentId: string, mode: StorageMode): Promise<void> {
@@ -326,11 +330,14 @@ export async function deleteCallCenterAgent(agentId: string, mode: StorageMode):
   await supabase.from("cc_agents").delete().eq("id", agentId);
 }
 
-export async function upsertCallCenterShift(shift: CallCenterShift, mode: StorageMode): Promise<void> {
-  if (mode !== "supabase") return;
+export async function upsertCallCenterShift(
+  shift: CallCenterShift,
+  mode: StorageMode
+): Promise<{ error: string | null }> {
+  if (mode !== "supabase") return { error: null };
   const supabase = getSupabaseClient();
-  if (!supabase) return;
-  await supabase.from("cc_shifts").upsert(
+  if (!supabase) return { error: null };
+  const { error } = await supabase.from("cc_shifts").upsert(
     {
       id: shift.id,
       agent_id: shift.agentId,
@@ -343,6 +350,31 @@ export async function upsertCallCenterShift(shift: CallCenterShift, mode: Storag
     },
     { onConflict: "agent_id,shift_date" }
   );
+  return { error: error ? error.message : null };
+}
+
+export async function upsertCallCenterShiftsBulk(
+  shifts: CallCenterShift[],
+  mode: StorageMode
+): Promise<{ error: string | null }> {
+  if (mode !== "supabase" || shifts.length === 0) return { error: null };
+  const supabase = getSupabaseClient();
+  if (!supabase) return { error: null };
+  const now = new Date().toISOString();
+  const rows = shifts.map((shift) => ({
+    id: shift.id,
+    agent_id: shift.agentId,
+    shift_date: shift.shiftDate,
+    is_off: shift.isOff,
+    start_time: shift.startTime,
+    end_time: shift.endTime,
+    custom_pauses_json: shift.customPauses ?? null,
+    updated_at: now,
+  }));
+  const { error } = await supabase
+    .from("cc_shifts")
+    .upsert(rows, { onConflict: "agent_id,shift_date" });
+  return { error: error ? error.message : null };
 }
 
 export async function upsertAnalyticsSettings(
