@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
+import { unstable_noStore as noStore } from "next/cache";
 import ExcelJS from "exceljs";
-import { getSupabaseClient } from "@/lib/supabase";
+import { createNoStoreSupabaseClient } from "@/lib/supabase";
 import { createSeedWorkspaceState, INITIAL_WEEK_MONDAY } from "@/lib/seedData";
 import {
   ABSENCE_REASON_META,
@@ -30,6 +31,8 @@ import type {
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+export const fetchCache = "force-no-store";
+export const revalidate = 0;
 
 const WEEKDAY_FULL: Record<number, string> = {
   1: "Segunda-feira",
@@ -133,7 +136,7 @@ async function fetchLiveData(): Promise<{
   cdMembers: ControlDeskMember[];
   cdShifts: ControlDeskSaturdayShift[];
 }> {
-  const supabase = getSupabaseClient();
+  const supabase = createNoStoreSupabaseClient();
   const fallback = createSeedWorkspaceState();
 
   if (!supabase) {
@@ -260,6 +263,7 @@ async function fetchLiveData(): Promise<{
 }
 
 export async function GET(request: NextRequest) {
+  noStore();
   try {
     const weekParam = request.nextUrl.searchParams.get("week");
     const weekMonday =

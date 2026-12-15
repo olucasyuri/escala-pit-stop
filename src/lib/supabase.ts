@@ -17,7 +17,30 @@ export function getSupabaseClient(): SupabaseClient | null {
       auth: {
         persistSession: false,
       },
+      global: {
+        fetch: (input, init) =>
+          fetch(input, {
+            ...init,
+            cache: "no-store",
+          }),
+      },
     });
   }
   return cachedClient;
+}
+
+export function createNoStoreSupabaseClient(): SupabaseClient | null {
+  if (!isSupabaseConfigured) return null;
+  return createClient(supabaseUrl, supabasePublicKey, {
+    auth: {
+      persistSession: false,
+    },
+    global: {
+      fetch: (input, init) =>
+        fetch(input, {
+          ...init,
+          cache: "no-store",
+        }),
+    },
+  });
 }
