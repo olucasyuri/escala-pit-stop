@@ -51,7 +51,9 @@ import { RhidAttendanceTab } from "@/components/RhidAttendanceTab";
 import { UserManagementTab } from "@/components/UserManagementTab";
 import { HOGWARTS_HOUSES, type AuthUser } from "@/lib/hogwartsTheme";
 import {
+  createUnthrottledPoller,
   playDiscordLikeChime,
+  registerNotificationServiceWorker,
   showDesktopPopup,
 } from "@/lib/desktopNotifications";
 import type { ChatChannelSummary } from "@/types/chat";
@@ -236,7 +238,43 @@ export function EscalaApp({
     void refreshFromBackend();
   }, [refreshFromBackend]);
 
-  // Polling de novas mensagens do Corujal (5s) -> dispara Pop-up Desktop (Windows/Mac) + Som + Card In-App estilo Discord
+  // Registra Service Worker (/sw.js) e escuta cliques nos pop-ups nativos do Windows
+  useEffect(() => {
+    void registerNotificationServiceWorker();
+    if (typeof navigator === "undefined" || !("serviceWorker" in navigator)) {
+      return;
+    }
+    const handleSwMessage = (event: MessageEvent) => {
+      const data = event.data as {
+        type?: string;
+        targetTab?: AppSectionId;
+        channelKey?: string | null;
+      } | null;
+      if (data?.type === "HP_NOTIFICATION_CLICK") {
+        if (data.channelKey) {
+          setChatTargetChannel(data.channelKey);
+        }
+        if (data.targetTab) {
+          setActiveTab(data.targetTab);
+        }
+      }
+    };
+    navigator.serviceWorker.addEventListener("message", handleSwMessage);
+    return () => {
+      navigator.serviceWorker.removeEventListener("message", handleSwMessage);
+    };
+  }, []);
+
+  // Atualiza título da aba do navegador com contador de não lidas: "(3) 🦉 Mapa do Maroto Ops"
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    document.title =
+      chatUnreadCount > 0
+        ? `(${chatUnreadCount}) 🦉 Mapa do Maroto Ops`
+        : "Mapa do Maroto Ops — Escala 5×2, Call Center & Control Desk";
+  }, [chatUnreadCount]);
+
+  // Polling via Web Worker (não sofre redução em abas em segundo plano!) -> dispara Pop-up Desktop + Som + Card In-App
   useEffect(() => {
     let active = true;
     const me = currentUser.username.toLowerCase();
@@ -258,7 +296,7 @@ export function EscalaApp({
 
     const pollUnread = async () => {
       try {
-        const res = await fetch("/api/chat?summaryOnly=1", {
+        const res = await fetch(`/api/chat?summaryOnly=1&t=${Date.now()}`, {
           cache: "no-store",
         });
         if (!res.ok) return;
@@ -273,7 +311,6 @@ export function EscalaApp({
         }
 
         const inboxList = json.inbox || [];
-        // Primeira carga: registra IDs existentes sem disparar pop-up de mensagens antigas
         if (!seenChatMsgIdsRef.current) {
           seenChatMsgIdsRef.current = new Set(
             inboxList.map((i) => i.lastMessageId).filter(Boolean)
@@ -313,10 +350,12 @@ export function EscalaApp({
 
           playDiscordLikeChime();
 
-          showDesktopPopup({
+          void showDesktopPopup({
             title: `🦉 ${item.lastSenderName} · ${channelLabel}`,
             body: previewText.slice(0, 140),
-            tag: `chat-${item.channelKey}`,
+            tag: `chat-${item.lastMessageId}`,
+            targetTab: "chat",
+            channelKey: item.channelKey,
             onClick: () => {
               setChatTargetChannel(item.channelKey);
               setActiveTab("chat");
@@ -338,59 +377,62 @@ export function EscalaApp({
     };
 
     void pollUnread();
-    const timer = setInterval(() => {
+    const stopPoller = createUnthrottledPoller(4000, () => {
       void pollUnread();
-    }, 5000);
+    });
     return () => {
       active = false;
-      clearInterval(timer);
+      stopPoller();
     };
   }, [currentUser.username]);
 
-  // Monitora novos avisos publicados no Mural (a cada 45s) e dispara Pop-up Desktop
+  // Monitora novos avisos publicados no Mural (via Web Worker a cada 45s) e dispara Pop-up Desktop
   useEffect(() => {
     if (loading) return;
     if (!seenAnnIdsRef.current) {
       seenAnnIdsRef.current = new Set(workspace.announcements.map((a) => a.id));
     }
-    const timer = setInterval(async () => {
-      try {
-        const res = await loadWorkspace();
-        const latestAnns = res.state.announcements || [];
-        if (!seenAnnIdsRef.current) {
-          seenAnnIdsRef.current = new Set(latestAnns.map((a) => a.id));
-          return;
+    const stopAnnPoller = createUnthrottledPoller(45000, () => {
+      void (async () => {
+        try {
+          const res = await loadWorkspace();
+          const latestAnns = res.state.announcements || [];
+          if (!seenAnnIdsRef.current) {
+            seenAnnIdsRef.current = new Set(latestAnns.map((a) => a.id));
+            return;
+          }
+          let foundNew = false;
+          for (const ann of latestAnns) {
+            if (seenAnnIdsRef.current.has(ann.id)) continue;
+            seenAnnIdsRef.current.add(ann.id);
+            foundNew = true;
+            playDiscordLikeChime();
+            void showDesktopPopup({
+              title: `📢 Novo Aviso: ${ann.title}`,
+              body: ann.content.slice(0, 140),
+              tag: `ann-${ann.id}`,
+              targetTab: "announcements",
+              onClick: () => setActiveTab("announcements"),
+            });
+            setLivePopup({
+              id: `ann-${ann.id}`,
+              title: `📢 Novo Aviso: ${ann.title}`,
+              body: ann.content.slice(0, 140),
+              actionLabel: "Ver aviso →",
+              targetTab: "announcements",
+            });
+            if (popupTimerRef.current) clearTimeout(popupTimerRef.current);
+            popupTimerRef.current = setTimeout(() => setLivePopup(null), 8000);
+          }
+          if (foundNew) {
+            setWorkspace((prev) => ({ ...prev, announcements: latestAnns }));
+          }
+        } catch {
+          // silencioso
         }
-        let foundNew = false;
-        for (const ann of latestAnns) {
-          if (seenAnnIdsRef.current.has(ann.id)) continue;
-          seenAnnIdsRef.current.add(ann.id);
-          foundNew = true;
-          playDiscordLikeChime();
-          showDesktopPopup({
-            title: `📢 Novo Aviso: ${ann.title}`,
-            body: ann.content.slice(0, 140),
-            tag: `ann-${ann.id}`,
-            onClick: () => setActiveTab("announcements"),
-          });
-          setLivePopup({
-            id: `ann-${ann.id}`,
-            title: `📢 Novo Aviso: ${ann.title}`,
-            body: ann.content.slice(0, 140),
-            actionLabel: "Ver aviso →",
-            targetTab: "announcements",
-          });
-          if (popupTimerRef.current) clearTimeout(popupTimerRef.current);
-          popupTimerRef.current = setTimeout(() => setLivePopup(null), 8000);
-        }
-        if (foundNew) {
-          setWorkspace((prev) => ({ ...prev, announcements: latestAnns }));
-        }
-      } catch {
-        // silencioso
-      }
-    }, 45000);
-    return () => clearInterval(timer);
+      })();
+    });
+    return () => stopAnnPoller();
   }, [loading, workspace.announcements]);
 
   const persistLocalIfNeeded = useCallback(

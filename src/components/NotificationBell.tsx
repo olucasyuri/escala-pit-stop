@@ -62,6 +62,7 @@ export function NotificationBell({
   const [seenIds, setSeenIds] = useState<string[]>([]);
   const [deskPerm, setDeskPerm] = useState<DesktopPermissionState>("default");
   const [soundOn, setSoundOn] = useState<boolean>(true);
+  const [testingDelay, setTestingDelay] = useState<boolean>(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
 
   const storageKey = `hp_seen_reminders_${username.toLowerCase()}`;
@@ -104,12 +105,26 @@ export function NotificationBell({
     setDeskPerm(perm);
     if (perm === "granted") {
       playDiscordLikeChime();
-      showDesktopPopup({
+      void showDesktopPopup({
         title: "🦉 Mapa do Maroto Ops — Notificações Ativas!",
-        body: "Você receberá pop-ups na tela do PC igual ao Discord quando chegar mensagem, aviso ou lembrete.",
-        tag: "hp-test-notif",
+        body: "Você receberá pop-ups na tela do PC igual ao Discord mesmo usando outras abas.",
+        tag: `hp-test-notif-${Date.now()}`,
       });
     }
+  };
+
+  const handleTestOtherTab = () => {
+    setTestingDelay(true);
+    setTimeout(() => {
+      playDiscordLikeChime();
+      void showDesktopPopup({
+        title: "🦉 Teste de Pop-up em Outra Aba!",
+        body: "Perfeito! As notificações aparecem mesmo com você trabalhando em outra aba ou janela.",
+        tag: `hp-bg-test-${Date.now()}`,
+        targetTab: "chat",
+      });
+      setTestingDelay(false);
+    }, 5000);
   };
 
   const handleToggleSound = () => {
@@ -335,53 +350,72 @@ export function NotificationBell({
           </div>
 
           {/* Barra de Pop-up Desktop (Windows/Mac estilo Discord) + Som */}
-          <div className="flex items-center justify-between gap-2 border-b border-amber-200/80 bg-[#fbf6ea] px-4 py-2.5 text-[11px]">
-            {deskPerm === "granted" ? (
-              <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-800">
-                <span className="h-2 w-2 rounded-full bg-emerald-500" />
-                Pop-up na tela do PC ativo
-              </span>
-            ) : deskPerm === "denied" ? (
-              <span className="text-rose-700">
-                Pop-up bloqueado no navegador (libere no cadeado da URL)
-              </span>
-            ) : deskPerm === "unsupported" ? (
-              <span className="text-stone-500">
-                Pop-up nativo indisponível neste navegador
-              </span>
-            ) : (
+          <div className="space-y-1.5 border-b border-amber-200/80 bg-[#fbf6ea] px-4 py-2.5 text-[11px]">
+            <div className="flex items-center justify-between gap-2">
+              {deskPerm === "granted" ? (
+                <div className="flex items-center gap-2">
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-800">
+                    <span className="h-2 w-2 rounded-full bg-emerald-500" />
+                    Pop-up PC ativo
+                  </span>
+                  <button
+                    type="button"
+                    disabled={testingDelay}
+                    onClick={handleTestOtherTab}
+                    className="rounded-md border border-amber-300 bg-white px-2 py-0.5 text-[10px] font-bold text-[#740001] hover:bg-amber-50 disabled:opacity-60"
+                    title="Clique aqui e mude para outra aba para ver o pop-up aparecer em 5 segundos!"
+                  >
+                    {testingDelay ? "Mude de aba (5s)..." : "Testar em 5s"}
+                  </button>
+                </div>
+              ) : deskPerm === "denied" ? (
+                <span className="text-rose-700">
+                  Bloqueado no navegador (libere no cadeado da URL)
+                </span>
+              ) : deskPerm === "unsupported" ? (
+                <span className="text-stone-500">
+                  Pop-up nativo indisponível neste navegador
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void handleEnableDesktop()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-[#740001] to-[#b8860b] px-2.5 py-1 text-[11px] font-bold text-amber-50 shadow-sm hover:brightness-110"
+                >
+                  <BellRing className="h-3.5 w-3.5" />
+                  Ativar Pop-up no PC (outras abas)
+                </button>
+              )}
+
               <button
                 type="button"
-                onClick={() => void handleEnableDesktop()}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-[#740001] to-[#b8860b] px-2.5 py-1 text-[11px] font-bold text-amber-50 shadow-sm hover:brightness-110"
+                onClick={handleToggleSound}
+                className={`inline-flex shrink-0 items-center gap-1 rounded-lg border px-2 py-1 text-[10px] font-bold transition ${
+                  soundOn
+                    ? "border-amber-300 bg-white text-stone-700 hover:bg-amber-50"
+                    : "border-stone-200 bg-stone-100 text-stone-400"
+                }`}
+                title={soundOn ? "Silenciar som" : "Ativar som de notificação"}
               >
-                <BellRing className="h-3.5 w-3.5" />
-                Ativar Pop-up no PC (Discord)
+                {soundOn ? (
+                  <>
+                    <Volume2 className="h-3.5 w-3.5 text-amber-700" />
+                    Som
+                  </>
+                ) : (
+                  <>
+                    <VolumeX className="h-3.5 w-3.5" />
+                    Mudo
+                  </>
+                )}
               </button>
+            </div>
+            {deskPerm === "granted" && (
+              <p className="text-[10px] text-stone-500">
+                Mantenha esta aba aberta (mesmo em segundo plano). No Windows,
+                verifique se o <strong>Não Incomodar</strong> está desligado.
+              </p>
             )}
-
-            <button
-              type="button"
-              onClick={handleToggleSound}
-              className={`inline-flex shrink-0 items-center gap-1 rounded-lg border px-2 py-1 text-[10px] font-bold transition ${
-                soundOn
-                  ? "border-amber-300 bg-white text-stone-700 hover:bg-amber-50"
-                  : "border-stone-200 bg-stone-100 text-stone-400"
-              }`}
-              title={soundOn ? "Silenciar som" : "Ativar som de notificação"}
-            >
-              {soundOn ? (
-                <>
-                  <Volume2 className="h-3.5 w-3.5 text-amber-700" />
-                  Som
-                </>
-              ) : (
-                <>
-                  <VolumeX className="h-3.5 w-3.5" />
-                  Mudo
-                </>
-              )}
-            </button>
           </div>
 
           {/* Lista de lembretes */}
