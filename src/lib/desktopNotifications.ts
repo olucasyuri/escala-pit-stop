@@ -4,9 +4,18 @@ export type DesktopPermissionState =
   | "default"
   | "unsupported";
 
+export interface DesktopPopupResult {
+  ok: boolean;
+  via: "window_notification" | "window_no_icon" | "service_worker" | "blocked" | "error";
+  detail?: string;
+}
+
 const SOUND_STORAGE_KEY = "hp_notif_sound_enabled";
 let swRegistrationPromise: Promise<ServiceWorkerRegistration | null> | null =
   null;
+
+// Mantém referência ativa às notificações (evita coleta de lixo prematura no Chrome — mesmo padrão do WhatsApp Web)
+const activeNotifications = new Set<Notification>();
 
 export function getDesktopPermission(): DesktopPermissionState {
   if (typeof window === "undefined" || !("Notification" in window)) {
@@ -69,7 +78,7 @@ export function setNotifSoundEnabled(enabled: boolean): void {
   }
 }
 
-// Som suave estilo Discord (dois tons curtos via Web Audio API)
+// Som suave estilo Discord/WhatsApp (dois tons curtos via Web Audio API)
 export function playDiscordLikeChime(): void {
   if (typeof window === "undefined" || !isNotifSoundEnabled()) return;
   try {
@@ -111,6 +120,58 @@ export function playDiscordLikeChime(): void {
   }
 }
 
+function tryWindowNotification(opts: {
+  title: string;
+  body: string;
+  icon?: string;
+  onClick?: () => void;
+}): Promise<"onshow" | "timeout" | "error"> {
+  return new Promise((resolve) => {
+    let settled = false;
+    let cancelTimer: (() => void) | null = null;
+    const finish = (status: "onshow" | "timeout" | "error") => {
+      if (settled) return;
+      settled = true;
+      cancelTimer?.();
+      resolve(status);
+    };
+
+    try {
+      const notifOptions: NotificationOptions = {
+        body: opts.body,
+      };
+      if (opts.icon) {
+        notifOptions.icon = opts.icon;
+      }
+
+      const notif = new window.Notification(opts.title, notifOptions);
+      activeNotifications.add(notif);
+
+      notif.onshow = () => {
+        finish("onshow");
+      };
+      notif.onerror = () => {
+        activeNotifications.delete(notif);
+        finish("error");
+      };
+      notif.onclose = () => {
+        activeNotifications.delete(notif);
+      };
+      notif.onclick = () => {
+        window.focus();
+        notif.close();
+        activeNotifications.delete(notif);
+        opts.onClick?.();
+      };
+
+      // Alguns navegadores não disparam onshow rapidamente em segundo plano; considera entregue após 1.5s se não deu onerror
+      cancelTimer = scheduleUnthrottledTimeout(1500, () => finish("timeout"));
+    } catch {
+      finish("error");
+    }
+  });
+}
+
 export async function showDesktopPopup(opts: {
   title: string;
   body: string;
@@ -118,58 +179,86 @@ export async function showDesktopPopup(opts: {
   targetTab?: string;
   channelKey?: string;
   onClick?: () => void;
-}): Promise<boolean> {
+}): Promise<DesktopPopupResult> {
   if (typeof window === "undefined" || !("Notification" in window)) {
-    return false;
+    return {
+      ok: false,
+      via: "blocked",
+      detail: "Navegador não suporta Notification API.",
+    };
   }
   if (window.Notification.permission !== "granted") {
-    return false;
+    return {
+      ok: false,
+      via: "blocked",
+      detail: `Permissão atual: "${window.Notification.permission}". Clique em Ativar Pop-ups e permita no navegador.`,
+    };
   }
 
-  const uniqueTag = opts.tag || `hp-notif-${Date.now()}`;
   const iconUrl = `${window.location.origin}/owl-icon.png`;
 
-  // 1. Tenta via Notification API direta (mais imediata no Windows Chrome/Edge com ícone PNG real)
-  try {
-    const notif = new window.Notification(opts.title, {
-      body: opts.body,
-      icon: iconUrl,
-      tag: uniqueTag,
-      silent: false,
-    });
-    notif.onclick = () => {
-      window.focus();
-      notif.close();
-      opts.onClick?.();
+  // 1. Padrão exato do WhatsApp Web: new Notification(title, { body, icon }) sem tag/silent restritivos
+  const resWithIcon = await tryWindowNotification({
+    title: opts.title,
+    body: opts.body,
+    icon: iconUrl,
+    onClick: opts.onClick,
+  });
+  if (resWithIcon === "onshow" || resWithIcon === "timeout") {
+    return {
+      ok: true,
+      via: "window_notification",
+      detail:
+        resWithIcon === "onshow"
+          ? "onshow confirmado pelo navegador"
+          : "enviado sem erro",
     };
-    setTimeout(() => notif.close(), 10000);
-    return true;
-  } catch {
-    // fallback para Service Worker (ex.: mobile / PWA)
   }
 
-  // 2. Fallback via Service Worker
+  // 2. Fallback sem ícone caso o Windows/Chrome rejeite o bitmap
+  const resNoIcon = await tryWindowNotification({
+    title: opts.title,
+    body: opts.body,
+    onClick: opts.onClick,
+  });
+  if (resNoIcon === "onshow" || resNoIcon === "timeout") {
+    return {
+      ok: true,
+      via: "window_no_icon",
+      detail:
+        resNoIcon === "onshow"
+          ? "onshow confirmado sem ícone"
+          : "enviado sem ícone",
+    };
+  }
+
+  // 3. Fallback via Service Worker (ex.: Chrome Android / PWA)
   try {
     const reg = await registerNotificationServiceWorker();
     if (reg && "showNotification" in reg) {
       await reg.showNotification(opts.title, {
         body: opts.body,
         icon: iconUrl,
-        badge: iconUrl,
-        tag: uniqueTag,
-        silent: false,
         data: {
           targetTab: opts.targetTab || "chat",
           channelKey: opts.channelKey || null,
         },
       });
-      return true;
+      return { ok: true, via: "service_worker" };
     }
-  } catch {
-    return false;
+  } catch (err) {
+    return {
+      ok: false,
+      via: "error",
+      detail: err instanceof Error ? err.message : "Erro ao exibir notificação.",
+    };
   }
 
-  return false;
+  return {
+    ok: false,
+    via: "error",
+    detail: "O navegador recusou exibir a notificação (onerror).",
+  };
 }
 
 // Timer em Web Worker: NÃO sofre throttling do Chrome/Edge quando o usuário muda para outra aba!
@@ -202,6 +291,40 @@ export function createUnthrottledPoller(
 
   const id = window.setInterval(onTick, intervalMs);
   return () => window.clearInterval(id);
+}
+
+// Timeout único em Web Worker (para o teste de 5s disparar exato mesmo em outra aba)
+export function scheduleUnthrottledTimeout(
+  delayMs: number,
+  onDone: () => void
+): () => void {
+  if (typeof window === "undefined") return () => {};
+
+  if (typeof Worker !== "undefined" && typeof Blob !== "undefined") {
+    try {
+      const workerCode = `setTimeout(function(){ postMessage("done"); }, ${Math.max(
+        100,
+        delayMs
+      )});`;
+      const blob = new Blob([workerCode], { type: "application/javascript" });
+      const blobUrl = URL.createObjectURL(blob);
+      const worker = new Worker(blobUrl);
+      worker.onmessage = () => {
+        worker.terminate();
+        URL.revokeObjectURL(blobUrl);
+        onDone();
+      };
+      return () => {
+        worker.terminate();
+        URL.revokeObjectURL(blobUrl);
+      };
+    } catch {
+      // fallback abaixo
+    }
+  }
+
+  const id = window.setTimeout(onDone, delayMs);
+  return () => window.clearTimeout(id);
 }
 
 // Redimensiona/comprime imagens grandes no navegador (mantendo GIFs intactos)

@@ -25,6 +25,7 @@ import {
   isNotifSoundEnabled,
   playDiscordLikeChime,
   requestDesktopPermission,
+  scheduleUnthrottledTimeout,
   setNotifSoundEnabled,
   showDesktopPopup,
   type DesktopPermissionState,
@@ -96,6 +97,8 @@ export function NotificationBell({
       }
     };
     if (open) {
+      setDeskPerm(getDesktopPermission());
+      setSoundOn(isNotifSoundEnabled());
       document.addEventListener("mousedown", onOutside);
     }
     return () => document.removeEventListener("mousedown", onOutside);
@@ -106,32 +109,56 @@ export function NotificationBell({
     setDeskPerm(perm);
     if (perm === "granted") {
       playDiscordLikeChime();
-      void showDesktopPopup({
+      const res = await showDesktopPopup({
         title: "🦉 Mapa do Maroto Ops — Notificações Ativas!",
-        body: "Você receberá pop-ups na tela do PC igual ao Discord mesmo usando outras abas.",
-        tag: `hp-test-notif-${Date.now()}`,
+        body: "Igual ao WhatsApp Web: pop-ups ativos mesmo trabalhando em outras abas.",
+        targetTab: "chat",
       });
+      setTestFeedback(
+        res.ok
+          ? `✅ Permissão concedida e banner enviado (${res.via}).`
+          : `⚠️ ${res.detail || "Não foi possível exibir o banner."}`
+      );
+    } else if (perm === "denied") {
+      setTestFeedback(
+        "❌ Permissão bloqueada no navegador. Clique no ícone de cadeado/ajustes ao lado da URL e mude Notificações para Permitir."
+      );
     }
+  };
+
+  const handleTestNow = async () => {
+    playDiscordLikeChime();
+    const res = await showDesktopPopup({
+      title: "🦉 Teste Imediato — Corujal",
+      body: "Se este banner subiu no canto do Windows, está 100% funcionando igual ao WhatsApp Web!",
+      targetTab: "chat",
+    });
+    setTestFeedback(
+      res.ok
+        ? `✅ Banner entregue (${res.via}${res.detail ? ` · ${res.detail}` : ""})! Agora clique em "Testar em 5s" e mude de aba.`
+        : `⚠️ ${res.detail || "Falha ao exibir notificação."}`
+    );
   };
 
   const handleTestOtherTab = () => {
     setTestingDelay(true);
-    setTestFeedback("Mude para outra aba agora — o pop-up sobe em 5s...");
-    setTimeout(async () => {
-      playDiscordLikeChime();
-      const sent = await showDesktopPopup({
-        title: "🦉 Teste de Pop-up em Outra Aba!",
-        body: "Perfeito! As notificações aparecem mesmo com você trabalhando em outra aba ou janela.",
-        tag: `hp-bg-test-${Date.now()}`,
-        targetTab: "chat",
-      });
-      setTestingDelay(false);
-      setTestFeedback(
-        sent
-          ? "Enviado ao Windows! Se o som tocou mas não subiu banner, ative o Chrome/Edge em Configurações do Windows → Sistema → Notificações e desligue Não Incomodar."
-          : "O navegador bloqueou o pop-up. Verifique a permissão de Notificações no cadeado ao lado da URL."
-      );
-    }, 5000);
+    setTestFeedback("Mude para outra aba AGORA — o pop-up sobe em 5s...");
+    scheduleUnthrottledTimeout(5000, () => {
+      void (async () => {
+        playDiscordLikeChime();
+        const res = await showDesktopPopup({
+          title: "🦉 Teste em Outra Aba — Corujal!",
+          body: "Funcionou igual ao WhatsApp Web! Clique aqui para voltar ao site.",
+          targetTab: "chat",
+        });
+        setTestingDelay(false);
+        setTestFeedback(
+          res.ok
+            ? `✅ Entregue (${res.via}${res.detail ? ` · ${res.detail}` : ""})! Se não apareceu no canto, verifique o ícone de cadeado da URL ou se está em aba anônima.`
+            : `⚠️ ${res.detail || "O navegador bloqueou o pop-up."}`
+        );
+      })();
+    });
   };
 
   const handleToggleSound = () => {
@@ -360,11 +387,18 @@ export function NotificationBell({
           <div className="space-y-1.5 border-b border-amber-200/80 bg-[#fbf6ea] px-4 py-2.5 text-[11px]">
             <div className="flex items-center justify-between gap-2">
               {deskPerm === "granted" ? (
-                <div className="flex items-center gap-2">
-                  <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-800">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="inline-flex items-center gap-1 font-semibold text-emerald-800">
                     <span className="h-2 w-2 rounded-full bg-emerald-500" />
-                    Pop-up PC ativo
+                    Ativo
                   </span>
+                  <button
+                    type="button"
+                    onClick={() => void handleTestNow()}
+                    className="rounded-md border border-stone-300 bg-white px-2 py-0.5 text-[10px] font-bold text-stone-700 hover:bg-amber-50"
+                  >
+                    Testar agora
+                  </button>
                   <button
                     type="button"
                     disabled={testingDelay}

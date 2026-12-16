@@ -386,6 +386,15 @@ export function EscalaApp({
     };
   }, [currentUser.username]);
 
+  // Atualiza o título da aba igual ao WhatsApp Web: "(N) 🦉 Mapa do Maroto Ops"
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    document.title =
+      chatUnreadCount > 0
+        ? `(${chatUnreadCount}) 🦉 Mapa do Maroto Ops`
+        : "Mapa do Maroto Ops — Gestão 5×2 & Corujal";
+  }, [chatUnreadCount]);
+
   // Monitora novos avisos publicados no Mural (via Web Worker a cada 45s) e dispara Pop-up Desktop
   useEffect(() => {
     if (loading) return;

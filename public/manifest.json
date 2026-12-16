@@ -1,0 +1,17 @@
+{
+  "name": "Mapa do Maroto Ops — Escala & Corujal",
+  "short_name": "Mapa do Maroto",
+  "description": "Gestão de Call Center, Control Desk, Ponto RHiD e Chat Corujal",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#1a132b",
+  "theme_color": "#1a132b",
+  "icons": [
+    {
+      "src": "/owl-icon.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}
