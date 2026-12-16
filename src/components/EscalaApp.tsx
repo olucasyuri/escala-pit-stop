@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   BarChart3,
+  CalendarDays,
   CheckCircle2,
   Clock,
   Cloud,
@@ -33,6 +34,7 @@ import {
 import { CallCenterGridTab } from "@/components/CallCenterGridTab";
 import { HourlyCapacityTab } from "@/components/HourlyCapacityTab";
 import { ControlDeskTab } from "@/components/ControlDeskTab";
+import { HolidaysPanelTab } from "@/components/HolidaysPanelTab";
 import { VacationsTab } from "@/components/VacationsTab";
 import { AbsencesTab } from "@/components/AbsencesTab";
 import { AnnouncementsTab } from "@/components/AnnouncementsTab";
@@ -62,6 +64,7 @@ import {
   deleteControlDeskMember,
   deleteEmployeeNote,
   deleteEmployeeTraining,
+  deleteSpecialDate,
   deleteTeamAbsence,
   deleteTeamAnnouncement,
   loadWorkspace,
@@ -70,15 +73,18 @@ import {
   upsertAnalyticsSettings,
   upsertCallCenterAgent,
   upsertCallCenterShift,
+  upsertCallCenterShiftsBatch,
   upsertCallCenterShiftsBulk,
   upsertControlDeskMember,
   upsertControlDeskShift,
   upsertEmployeeNote,
   upsertEmployeeTraining,
+  upsertSpecialDate,
   upsertTeamAbsence,
   upsertTeamAnnouncement,
 } from "@/lib/repository";
 import {
+  addDays,
   buildShiftMap,
   computeWeekAnalytics,
   getAbsencePhase,
@@ -98,6 +104,7 @@ import type {
   EmployeeNote,
   EmployeeTraining,
   PauseBlock,
+  SpecialDateItem,
   StorageMode,
   TeamAbsence,
   TeamAnnouncement,
@@ -123,6 +130,10 @@ const SECTION_META: Record<
   controldesk: {
     title: "Control Desk — Torre de Sábados & Folgas",
     subtitle: "Escala 08h às 18h, revezamento de sábados e folgas compensatórias",
+  },
+  holidays: {
+    title: "Feriados & Folgas Especiais",
+    subtitle: "Visão limpa de feriados, vésperas, trocas de folga e meta de escalados por data",
   },
   rhid: {
     title: "Ponto & Banco de Horas (RHiD)",
@@ -555,6 +566,152 @@ export function EscalaApp({
     },
     [workspace.shifts, mode, persistLocalIfNeeded, showToast]
   );
+
+  const handleSaveSpecialDate = useCallback(
+    async (item: SpecialDateItem, markAllOff: boolean) => {
+      const res = await upsertSpecialDate(item, mode);
+      if (res.error) {
+        showToast(`Erro ao salvar data: ${res.error}`);
+        return;
+      }
+
+      let extraShifts: CallCenterShift[] = [];
+      if (markAllOff) {
+        extraShifts = workspace.agents
+          .filter((a) => a.active)
+          .map((a) => ({
+            id: `${a.id}__${item.dateIso}`,
+            agentId: a.id,
+            shiftDate: item.dateIso,
+            isOff: true,
+            startTime: null,
+            endTime: null,
+            customPauses: null,
+          }));
+        await upsertCallCenterShiftsBatch(extraShifts, mode);
+      }
+
+      setWorkspace((prev) => {
+        const filteredDates = prev.specialDates.filter(
+          (d) => d.id !== item.id && d.dateIso !== item.dateIso
+        );
+        const nextDates = [...filteredDates, item].sort((a, b) =>
+          a.dateIso.localeCompare(b.dateIso)
+        );
+        let nextShifts = prev.shifts;
+        if (extraShifts.length > 0) {
+          const overrideKeys = new Set(
+            extraShifts.map((s) => `${s.agentId}__${s.shiftDate}`)
+          );
+          nextShifts = [
+            ...prev.shifts.filter(
+              (s) => !overrideKeys.has(`${s.agentId}__${s.shiftDate}`)
+            ),
+            ...extraShifts,
+          ];
+        }
+        const next: WorkspaceState = {
+          ...prev,
+          specialDates: nextDates,
+          shifts: nextShifts,
+        };
+        persistLocalIfNeeded(next, mode);
+        return next;
+      });
+
+      showToast(
+        markAllOff
+          ? `${item.title} salva e toda a equipe marcada como Feriado/OFF`
+          : `${item.title} salva no painel`
+      );
+    },
+    [workspace.agents, mode, persistLocalIfNeeded, showToast]
+  );
+
+  const handleDeleteSpecialDate = useCallback(
+    async (id: string) => {
+      const res = await deleteSpecialDate(id, mode);
+      if (res.error) {
+        showToast(`Erro ao remover data: ${res.error}`);
+        return;
+      }
+      setWorkspace((prev) => {
+        const next: WorkspaceState = {
+          ...prev,
+          specialDates: prev.specialDates.filter((d) => d.id !== id),
+        };
+        persistLocalIfNeeded(next, mode);
+        return next;
+      });
+      showToast("Data removida do painel");
+    },
+    [mode, persistLocalIfNeeded, showToast]
+  );
+
+  const handleSwapDayOff = useCallback(
+    async (
+      agent: CallCenterAgent,
+      workDateIso: string,
+      offDateIso: string
+    ) => {
+      const workWd = getWeekday(workDateIso);
+      const workShift: CallCenterShift = {
+        id: `${agent.id}__${workDateIso}`,
+        agentId: agent.id,
+        shiftDate: workDateIso,
+        isOff: false,
+        startTime: workWd === 6 ? agent.saturdayStart : agent.defaultStart,
+        endTime: workWd === 6 ? agent.saturdayEnd : agent.defaultEnd,
+        customPauses: null,
+      };
+      const offShift: CallCenterShift = {
+        id: `${agent.id}__${offDateIso}`,
+        agentId: agent.id,
+        shiftDate: offDateIso,
+        isOff: true,
+        startTime: null,
+        endTime: null,
+        customPauses: null,
+      };
+
+      const res = await upsertCallCenterShiftsBatch([workShift, offShift], mode);
+      if (res.error) {
+        showToast(`Erro ao aplicar troca: ${res.error}`);
+        return;
+      }
+
+      setWorkspace((prev) => {
+        const filtered = prev.shifts.filter(
+          (s) =>
+            !(
+              s.agentId === agent.id &&
+              (s.shiftDate === workDateIso || s.shiftDate === offDateIso)
+            )
+        );
+        const next: WorkspaceState = {
+          ...prev,
+          shifts: [...filtered, workShift, offShift],
+        };
+        persistLocalIfNeeded(next, mode);
+        return next;
+      });
+
+      showToast(
+        `Troca aplicada: ${agent.name} trabalha em ${workDateIso
+          .split("-")
+          .reverse()
+          .join("/")} e folga em ${offDateIso.split("-").reverse().join("/")}`
+      );
+    },
+    [mode, persistLocalIfNeeded, showToast]
+  );
+
+  const handleOpenWeekForDate = useCallback((dateIso: string) => {
+    const wd = getWeekday(dateIso);
+    const deltaToMonday = wd === 0 ? -6 : 1 - wd;
+    setWeekMonday(addDays(dateIso, deltaToMonday));
+    setActiveTab("callcenter");
+  }, []);
 
   const handleSaveDayShift = useCallback(
     async ({
@@ -1158,6 +1315,15 @@ export function EscalaApp({
           icon: <ShieldCheck className="h-4 w-4" />,
         },
         {
+          id: "holidays",
+          label: "Feriados & Folgas",
+          icon: <CalendarDays className="h-4 w-4" />,
+          badge:
+            workspace.specialDates.length > 0
+              ? { text: String(workspace.specialDates.length), tone: "slate" }
+              : undefined,
+        },
+        {
           id: "rhid",
           label: "Ponto & Banco (RHiD)",
           icon: <Fingerprint className="h-4 w-4" />,
@@ -1659,6 +1825,20 @@ export function EscalaApp({
               onUpdateCompOffDate={handleUpdateCompOffDate}
               onAddMember={() => setShowNewCdModal(true)}
               onEditMember={(member) => setEditingCdMember(member)}
+            />
+          )}
+
+          {activeTab === "holidays" && (
+            <HolidaysPanelTab
+              agents={workspace.agents}
+              shifts={workspace.shifts}
+              absences={workspace.absences}
+              specialDates={workspace.specialDates}
+              onToggleShiftOff={handleToggleShiftOff}
+              onSaveSpecialDate={handleSaveSpecialDate}
+              onDeleteSpecialDate={handleDeleteSpecialDate}
+              onSwapDayOff={handleSwapDayOff}
+              onOpenWeekForDate={handleOpenWeekForDate}
             />
           )}
 

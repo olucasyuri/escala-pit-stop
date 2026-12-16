@@ -16,6 +16,8 @@ import type {
   PauseBlock,
   SectorType,
   ShiftPeriod,
+  SpecialDateItem,
+  SpecialDateKind,
   StorageMode,
   TeamAbsence,
   TeamAnnouncement,
@@ -70,6 +72,9 @@ function loadLocalState(): WorkspaceState {
         : fallback.announcements,
       notes: Array.isArray(parsed.notes) ? parsed.notes : fallback.notes,
       trainings: Array.isArray(parsed.trainings) ? parsed.trainings : fallback.trainings,
+      specialDates: Array.isArray(parsed.specialDates)
+        ? parsed.specialDates
+        : fallback.specialDates,
     };
   } catch {
     return createSeedWorkspaceState();
@@ -114,6 +119,7 @@ export async function loadWorkspace(): Promise<LoadWorkspaceResult> {
       announcementsRes,
       notesRes,
       trainingsRes,
+      specialDatesRes,
     ] = await Promise.all([
       supabase.from("cc_agents").select("*").order("sort_order", { ascending: true }),
       supabase.from("cc_shifts").select("*"),
@@ -128,6 +134,7 @@ export async function loadWorkspace(): Promise<LoadWorkspaceResult> {
         .order("created_at", { ascending: false }),
       supabase.from("employee_notes").select("*").order("created_at", { ascending: false }),
       supabase.from("employee_trainings").select("*").order("created_at", { ascending: false }),
+      supabase.from("special_dates").select("*").order("date_iso", { ascending: true }),
     ]);
 
     const firstError =
@@ -288,6 +295,20 @@ export async function loadWorkspace(): Promise<LoadWorkspaceResult> {
         }))
       : [];
 
+    const specialDates: SpecialDateItem[] = !specialDatesRes.error
+      ? (specialDatesRes.data || []).map((row) => ({
+          id: String(row.id),
+          dateIso: String(row.date_iso),
+          title: String(row.title),
+          kind: (row.kind as SpecialDateKind) || "operacao",
+          targetHeadcount:
+            row.target_headcount !== null && row.target_headcount !== undefined
+              ? Number(row.target_headcount)
+              : null,
+          notes: row.notes ? String(row.notes) : "",
+        }))
+      : [];
+
     return {
       state: {
         agents,
@@ -299,6 +320,7 @@ export async function loadWorkspace(): Promise<LoadWorkspaceResult> {
         announcements,
         notes,
         trainings,
+        specialDates,
       },
       mode: "supabase",
       needsSeedInSupabase: false,
@@ -683,5 +705,61 @@ export async function deleteEmployeeTraining(
   const supabase = getSupabaseClient();
   if (!supabase) return { error: null };
   const { error } = await supabase.from("employee_trainings").delete().eq("id", id);
+  return { error: error ? error.message : null };
+}
+
+export async function upsertSpecialDate(
+  item: SpecialDateItem,
+  mode: StorageMode
+): Promise<{ error: string | null }> {
+  if (mode !== "supabase") return { error: null };
+  const supabase = getSupabaseClient();
+  if (!supabase) return { error: null };
+  const { error } = await supabase.from("special_dates").upsert(
+    {
+      id: item.id,
+      date_iso: item.dateIso,
+      title: item.title,
+      kind: item.kind,
+      target_headcount: item.targetHeadcount,
+      notes: item.notes || null,
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: "date_iso" }
+  );
+  return { error: error ? error.message : null };
+}
+
+export async function deleteSpecialDate(
+  id: string,
+  mode: StorageMode
+): Promise<{ error: string | null }> {
+  if (mode !== "supabase") return { error: null };
+  const supabase = getSupabaseClient();
+  if (!supabase) return { error: null };
+  const { error } = await supabase.from("special_dates").delete().eq("id", id);
+  return { error: error ? error.message : null };
+}
+
+export async function upsertCallCenterShiftsBatch(
+  shifts: CallCenterShift[],
+  mode: StorageMode
+): Promise<{ error: string | null }> {
+  if (mode !== "supabase" || shifts.length === 0) return { error: null };
+  const supabase = getSupabaseClient();
+  if (!supabase) return { error: null };
+  const payload = shifts.map((s) => ({
+    id: s.id,
+    agent_id: s.agentId,
+    shift_date: s.shiftDate,
+    is_off: s.isOff,
+    start_time: s.startTime,
+    end_time: s.endTime,
+    custom_pauses_json: s.customPauses ?? null,
+    updated_at: new Date().toISOString(),
+  }));
+  const { error } = await supabase
+    .from("cc_shifts")
+    .upsert(payload, { onConflict: "agent_id,shift_date" });
   return { error: error ? error.message : null };
 }

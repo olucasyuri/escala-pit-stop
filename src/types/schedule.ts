@@ -145,6 +145,17 @@ export interface EmployeeTraining {
   createdAt: string;
 }
 
+export type SpecialDateKind = "feriado" | "vespera" | "operacao" | "compensacao";
+
+export interface SpecialDateItem {
+  id: string;
+  dateIso: string; // YYYY-MM-DD
+  title: string;
+  kind: SpecialDateKind;
+  targetHeadcount: number | null;
+  notes: string;
+}
+
 export interface WorkspaceState {
   agents: CallCenterAgent[];
   shifts: CallCenterShift[];
@@ -155,6 +166,7 @@ export interface WorkspaceState {
   announcements: TeamAnnouncement[];
   notes: EmployeeNote[];
   trainings: EmployeeTraining[];
+  specialDates: SpecialDateItem[];
 }
 
 export type StorageMode = "supabase" | "local";

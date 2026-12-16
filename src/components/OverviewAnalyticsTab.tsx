@@ -34,6 +34,7 @@ export type AppSectionId =
   | "callcenter"
   | "hourly"
   | "controldesk"
+  | "holidays"
   | "rhid"
   | "vacations"
   | "absences"
