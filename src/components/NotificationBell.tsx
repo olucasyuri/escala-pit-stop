@@ -3,11 +3,14 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Bell,
+  BellRing,
   CheckCheck,
   Megaphone,
   MessageSquare,
   Palmtree,
   UserMinus,
+  Volume2,
+  VolumeX,
   X,
 } from "lucide-react";
 import {
@@ -17,6 +20,15 @@ import {
   formatBrDate,
   getTodayIso,
 } from "@/lib/scheduleEngine";
+import {
+  getDesktopPermission,
+  isNotifSoundEnabled,
+  playDiscordLikeChime,
+  requestDesktopPermission,
+  setNotifSoundEnabled,
+  showDesktopPopup,
+  type DesktopPermissionState,
+} from "@/lib/desktopNotifications";
 import type { TeamAbsence, TeamAnnouncement } from "@/types/schedule";
 import type { AppSectionId } from "@/components/OverviewAnalyticsTab";
 
@@ -48,6 +60,8 @@ export function NotificationBell({
 }: NotificationBellProps) {
   const [open, setOpen] = useState(false);
   const [seenIds, setSeenIds] = useState<string[]>([]);
+  const [deskPerm, setDeskPerm] = useState<DesktopPermissionState>("default");
+  const [soundOn, setSoundOn] = useState<boolean>(true);
   const containerRef = useRef<HTMLDivElement | null>(null);
 
   const storageKey = `hp_seen_reminders_${username.toLowerCase()}`;
@@ -55,6 +69,8 @@ export function NotificationBell({
   const tomorrowIso = useMemo(() => addDays(todayIso, 1), [todayIso]);
 
   useEffect(() => {
+    setDeskPerm(getDesktopPermission());
+    setSoundOn(isNotifSoundEnabled());
     try {
       const raw = window.localStorage.getItem(storageKey);
       if (raw) {
@@ -83,10 +99,29 @@ export function NotificationBell({
     return () => document.removeEventListener("mousedown", onOutside);
   }, [open]);
 
+  const handleEnableDesktop = async () => {
+    const perm = await requestDesktopPermission();
+    setDeskPerm(perm);
+    if (perm === "granted") {
+      playDiscordLikeChime();
+      showDesktopPopup({
+        title: "🦉 Mapa do Maroto Ops — Notificações Ativas!",
+        body: "Você receberá pop-ups na tela do PC igual ao Discord quando chegar mensagem, aviso ou lembrete.",
+        tag: "hp-test-notif",
+      });
+    }
+  };
+
+  const handleToggleSound = () => {
+    const next = !soundOn;
+    setSoundOn(next);
+    setNotifSoundEnabled(next);
+    if (next) playDiscordLikeChime();
+  };
+
   const reminders = useMemo<ReminderItem[]>(() => {
     const items: ReminderItem[] = [];
 
-    // 1. Mensagens não lidas no Corujal (sempre destacam enquanto não lidas!)
     if (chatUnreadCount > 0) {
       items.push({
         id: `chat-unread-${chatUnreadCount}`,
@@ -103,7 +138,6 @@ export function NotificationBell({
       });
     }
 
-    // 2. Lembretes de Férias (em andamento hoje, começando nos próximos 10 dias ou retornando amanhã)
     const vacations = absences.filter((a) => a.reasonType === "ferias");
     for (const v of vacations) {
       const returnDate = addDays(v.endDate, 1);
@@ -144,7 +178,6 @@ export function NotificationBell({
       }
     }
 
-    // 3. Faltas / Ausências OFF hoje ou agendadas para amanhã
     const offs = absences.filter((a) => a.reasonType !== "ferias");
     for (const o of offs) {
       const meta = ABSENCE_REASON_META[o.reasonType];
@@ -173,14 +206,14 @@ export function NotificationBell({
       }
     }
 
-    // 4. Avisos ativos do Mural (não expirados)
     for (const ann of announcements) {
       if (ann.expiresAt && ann.expiresAt < todayIso) continue;
       items.push({
         id: `ann-${ann.id}`,
         kind: "announcement",
         title: ann.title,
-        subtitle: ann.content.slice(0, 95) + (ann.content.length > 95 ? "..." : ""),
+        subtitle:
+          ann.content.slice(0, 95) + (ann.content.length > 95 ? "..." : ""),
         badge:
           ann.priority === "alta" || ann.category === "urgente"
             ? "Urgente"
@@ -252,7 +285,11 @@ export function NotificationBell({
         title="Sino de Lembretes (Férias, Avisos, OFF e Chat)"
         aria-label="Abrir lembretes"
       >
-        <Bell className="h-4 w-4" />
+        {unreadRemindersCount > 0 ? (
+          <BellRing className="h-4 w-4 text-[#740001]" />
+        ) : (
+          <Bell className="h-4 w-4" />
+        )}
         {unreadRemindersCount > 0 && (
           <span className="absolute -right-1.5 -top-1.5 inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-rose-600 px-1 font-mono text-[10px] font-bold text-white shadow-sm ring-2 ring-[#fffdf8]">
             {unreadRemindersCount > 9 ? "9+" : unreadRemindersCount}
@@ -297,8 +334,58 @@ export function NotificationBell({
             </div>
           </div>
 
+          {/* Barra de Pop-up Desktop (Windows/Mac estilo Discord) + Som */}
+          <div className="flex items-center justify-between gap-2 border-b border-amber-200/80 bg-[#fbf6ea] px-4 py-2.5 text-[11px]">
+            {deskPerm === "granted" ? (
+              <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-800">
+                <span className="h-2 w-2 rounded-full bg-emerald-500" />
+                Pop-up na tela do PC ativo
+              </span>
+            ) : deskPerm === "denied" ? (
+              <span className="text-rose-700">
+                Pop-up bloqueado no navegador (libere no cadeado da URL)
+              </span>
+            ) : deskPerm === "unsupported" ? (
+              <span className="text-stone-500">
+                Pop-up nativo indisponível neste navegador
+              </span>
+            ) : (
+              <button
+                type="button"
+                onClick={() => void handleEnableDesktop()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-[#740001] to-[#b8860b] px-2.5 py-1 text-[11px] font-bold text-amber-50 shadow-sm hover:brightness-110"
+              >
+                <BellRing className="h-3.5 w-3.5" />
+                Ativar Pop-up no PC (Discord)
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={handleToggleSound}
+              className={`inline-flex shrink-0 items-center gap-1 rounded-lg border px-2 py-1 text-[10px] font-bold transition ${
+                soundOn
+                  ? "border-amber-300 bg-white text-stone-700 hover:bg-amber-50"
+                  : "border-stone-200 bg-stone-100 text-stone-400"
+              }`}
+              title={soundOn ? "Silenciar som" : "Ativar som de notificação"}
+            >
+              {soundOn ? (
+                <>
+                  <Volume2 className="h-3.5 w-3.5 text-amber-700" />
+                  Som
+                </>
+              ) : (
+                <>
+                  <VolumeX className="h-3.5 w-3.5" />
+                  Mudo
+                </>
+              )}
+            </button>
+          </div>
+
           {/* Lista de lembretes */}
-          <div className="max-h-[68vh] divide-y divide-amber-100 overflow-y-auto">
+          <div className="max-h-[60vh] divide-y divide-amber-100 overflow-y-auto">
             {reminders.length === 0 ? (
               <div className="px-5 py-10 text-center text-xs text-stone-500">
                 <span className="mb-1 block text-2xl">✨</span>

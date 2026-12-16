@@ -9,6 +9,7 @@ import type {
   ChatContact,
   ChatGroup,
   ChatMessage,
+  ChatReplyPreview,
 } from "@/types/chat";
 
 export const runtime = "nodejs";
@@ -40,6 +41,11 @@ interface RawMessageRow {
   recipient_username: string | null;
   category: string;
   body: string;
+  attachment_url?: string | null;
+  attachment_name?: string | null;
+  reply_to_id?: string | null;
+  reply_preview?: unknown;
+  reactions?: unknown;
   pinned: boolean;
   read_by: unknown;
   created_at: string;
@@ -48,7 +54,10 @@ interface RawMessageRow {
 interface RawInboxRow {
   channel_key: string;
   unread_count: number | string;
+  last_message_id?: string;
   last_body: string;
+  last_has_image?: boolean;
+  last_sender_username?: string;
   last_sender_name: string;
   last_category: string;
   last_created_at: string;
@@ -83,6 +92,29 @@ function toCategory(val: string): ChatCategory {
     : "geral";
 }
 
+function normalizeReactions(raw: unknown): Record<string, string[]> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out: Record<string, string[]> = {};
+  for (const [emoji, list] of Object.entries(raw as Record<string, unknown>)) {
+    if (Array.isArray(list) && list.length > 0) {
+      out[emoji] = list.map((u) => String(u).toLowerCase());
+    }
+  }
+  return out;
+}
+
+function normalizeReplyPreview(raw: unknown): ChatReplyPreview | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  if (!obj.id && !obj.senderName) return null;
+  return {
+    id: String(obj.id || ""),
+    senderName: String(obj.senderName || ""),
+    body: String(obj.body || ""),
+    hasImage: Boolean(obj.hasImage),
+  };
+}
+
 function mapMessage(row: RawMessageRow): ChatMessage {
   return {
     id: String(row.id),
@@ -94,7 +126,12 @@ function mapMessage(row: RawMessageRow): ChatMessage {
       ? String(row.recipient_username)
       : null,
     category: toCategory(String(row.category || "geral")),
-    body: String(row.body),
+    body: String(row.body || ""),
+    attachmentUrl: row.attachment_url ? String(row.attachment_url) : null,
+    attachmentName: row.attachment_name ? String(row.attachment_name) : null,
+    replyToId: row.reply_to_id ? String(row.reply_to_id) : null,
+    replyPreview: normalizeReplyPreview(row.reply_preview),
+    reactions: normalizeReactions(row.reactions),
     pinned: Boolean(row.pinned),
     readBy: Array.isArray(row.read_by)
       ? (row.read_by as unknown[]).map((x) => String(x))
@@ -128,12 +165,12 @@ export async function GET(request: NextRequest) {
     summaryOnly
       ? Promise.resolve({ data: null, error: null })
       : supabase.rpc("app_list_public_wizards"),
-    supabase.rpc("chat_get_inbox", { p_username: user.username }),
+    supabase.rpc("chat_get_inbox_v2", { p_username: user.username }),
     summaryOnly
       ? Promise.resolve({ data: null, error: null })
       : supabase.rpc("chat_list_groups", { p_username: user.username }),
     !summaryOnly && channelKey
-      ? supabase.rpc("chat_get_messages", {
+      ? supabase.rpc("chat_get_messages_v2", {
           p_username: user.username,
           p_channel_key: channelKey,
           p_limit: 150,
@@ -145,7 +182,10 @@ export async function GET(request: NextRequest) {
     ? (inboxRes.data as RawInboxRow[]).map((row) => ({
         channelKey: String(row.channel_key),
         unreadCount: Number(row.unread_count || 0),
+        lastMessageId: String(row.last_message_id || ""),
         lastBody: String(row.last_body || ""),
+        lastHasImage: Boolean(row.last_has_image),
+        lastSenderUsername: String(row.last_sender_username || ""),
         lastSenderName: String(row.last_sender_name || ""),
         lastCategory: toCategory(String(row.last_category || "geral")),
         lastCreatedAt: String(row.last_created_at || ""),
@@ -222,12 +262,19 @@ export async function POST(request: NextRequest) {
       recipientUsername?: string | null;
       category?: string;
       body?: string;
+      attachmentUrl?: string | null;
+      attachmentName?: string | null;
+      replyToId?: string | null;
     };
 
     const text = (body.body || "").trim();
-    if (!text) {
+    const attachmentUrl = (body.attachmentUrl || "").trim() || null;
+    const attachmentName = (body.attachmentName || "").trim() || null;
+    const replyToId = (body.replyToId || "").trim() || null;
+
+    if (!text && !attachmentUrl) {
       return NextResponse.json(
-        { error: "Escreva uma mensagem antes de enviar." },
+        { error: "Escreva uma mensagem ou anexe uma imagem." },
         { status: 400 }
       );
     }
@@ -240,12 +287,15 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const { data, error } = await supabase.rpc("chat_send_message", {
+    const { data, error } = await supabase.rpc("chat_send_message_v2", {
       p_sender_username: user.username,
       p_channel_key: (body.channelKey || "geral").trim(),
       p_recipient_username: body.recipientUsername || null,
       p_category: toCategory(body.category || "geral"),
       p_body: text,
+      p_attachment_url: attachmentUrl,
+      p_attachment_name: attachmentName,
+      p_reply_to_id: replyToId,
     });
 
     if (error) {
@@ -276,9 +326,10 @@ export async function PATCH(request: NextRequest) {
 
   try {
     const body = (await request.json()) as {
-      action?: "mark_read" | "toggle_pin";
+      action?: "mark_read" | "toggle_pin" | "toggle_reaction";
       channelKey?: string;
       messageId?: string;
+      emoji?: string;
     };
 
     const supabase = createNoStoreSupabaseClient();
@@ -313,6 +364,24 @@ export async function PATCH(request: NextRequest) {
       }
       return NextResponse.json(
         { ok: true },
+        { status: 200, headers: { "Cache-Control": "no-store" } }
+      );
+    }
+
+    if (body.action === "toggle_reaction" && body.messageId && body.emoji) {
+      const { data, error } = await supabase.rpc("chat_toggle_reaction", {
+        p_username: user.username,
+        p_message_id: body.messageId,
+        p_emoji: body.emoji,
+      });
+      if (error || data === null) {
+        return NextResponse.json(
+          { error: "Não foi possível registrar a reação." },
+          { status: 400 }
+        );
+      }
+      return NextResponse.json(
+        { ok: true, reactions: normalizeReactions(data) },
         { status: 200, headers: { "Cache-Control": "no-store" } }
       );
     }

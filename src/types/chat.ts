@@ -7,6 +7,13 @@ export type ChatCategory =
   | "operacao"
   | "urgente";
 
+export interface ChatReplyPreview {
+  id: string;
+  senderName: string;
+  body: string;
+  hasImage: boolean;
+}
+
 export interface ChatMessage {
   id: string;
   channelKey: string;
@@ -16,6 +23,11 @@ export interface ChatMessage {
   recipientUsername: string | null;
   category: ChatCategory;
   body: string;
+  attachmentUrl: string | null;
+  attachmentName: string | null;
+  replyToId: string | null;
+  replyPreview: ChatReplyPreview | null;
+  reactions: Record<string, string[]>;
   pinned: boolean;
   readBy: string[];
   createdAt: string;
@@ -24,7 +36,10 @@ export interface ChatMessage {
 export interface ChatChannelSummary {
   channelKey: string;
   unreadCount: number;
+  lastMessageId: string;
   lastBody: string;
+  lastHasImage: boolean;
+  lastSenderUsername: string;
   lastSenderName: string;
   lastCategory: ChatCategory;
   lastCreatedAt: string;
@@ -48,9 +63,7 @@ export interface ChatGroup {
   createdAt: string;
 }
 
-export function makeGroupChannelKey(groupId: string): string {
-  return `grp:${groupId}`;
-}
+export const QUICK_REACTIONS = ["👍", "✅", "👀", "⚡", "🔥", "❤️"] as const;
 
 export const CHAT_CATEGORY_META: Record<
   ChatCategory,
@@ -103,4 +116,8 @@ export function makeDmChannelKey(userA: string, userB: string): string {
   const a = userA.trim().toLowerCase();
   const b = userB.trim().toLowerCase();
   return a <= b ? `dm:${a}:${b}` : `dm:${b}:${a}`;
+}
+
+export function makeGroupChannelKey(groupId: string): string {
+  return `grp:${groupId}`;
 }

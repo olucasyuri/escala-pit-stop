@@ -51,6 +51,11 @@ import { RhidAttendanceTab } from "@/components/RhidAttendanceTab";
 import { UserManagementTab } from "@/components/UserManagementTab";
 import { HOGWARTS_HOUSES, type AuthUser } from "@/lib/hogwartsTheme";
 import {
+  playDiscordLikeChime,
+  showDesktopPopup,
+} from "@/lib/desktopNotifications";
+import type { ChatChannelSummary } from "@/types/chat";
+import {
   deleteCallCenterAgent,
   deleteControlDeskMember,
   deleteEmployeeNote,
@@ -190,9 +195,26 @@ export function EscalaApp({
   const [showPasswordModal, setShowPasswordModal] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
   const [chatUnreadCount, setChatUnreadCount] = useState(0);
+  const [chatTargetChannel, setChatTargetChannel] = useState<string | null>(null);
+  const [activeChatChannel, setActiveChatChannel] = useState<string>("geral");
+  const [livePopup, setLivePopup] = useState<{
+    id: string;
+    title: string;
+    body: string;
+    actionLabel: string;
+    targetTab: AppSectionId;
+    channelKey?: string;
+  } | null>(null);
 
   const settingsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const popupTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const seenChatMsgIdsRef = useRef<Set<string> | null>(null);
+  const seenAnnIdsRef = useRef<Set<string> | null>(null);
+  const activeTabRef = useRef<AppSectionId>(activeTab);
+  activeTabRef.current = activeTab;
+  const activeChatChannelRef = useRef<string>(activeChatChannel);
+  activeChatChannelRef.current = activeChatChannel;
 
   const showToast = useCallback((message: string) => {
     setToast(message);
@@ -214,32 +236,162 @@ export function EscalaApp({
     void refreshFromBackend();
   }, [refreshFromBackend]);
 
-  // Polling leve de mensagens não lidas do Corujal (Chat)
+  // Polling de novas mensagens do Corujal (5s) -> dispara Pop-up Desktop (Windows/Mac) + Som + Card In-App estilo Discord
   useEffect(() => {
     let active = true;
+    const me = currentUser.username.toLowerCase();
+
+    const triggerInAppPopup = (popup: {
+      id: string;
+      title: string;
+      body: string;
+      actionLabel: string;
+      targetTab: AppSectionId;
+      channelKey?: string;
+    }) => {
+      setLivePopup(popup);
+      if (popupTimerRef.current) clearTimeout(popupTimerRef.current);
+      popupTimerRef.current = setTimeout(() => {
+        setLivePopup((cur) => (cur?.id === popup.id ? null : cur));
+      }, 7500);
+    };
+
     const pollUnread = async () => {
       try {
         const res = await fetch("/api/chat?summaryOnly=1", {
           cache: "no-store",
         });
         if (!res.ok) return;
-        const json = (await res.json()) as { totalUnread?: number };
-        if (active && typeof json.totalUnread === "number") {
+        const json = (await res.json()) as {
+          totalUnread?: number;
+          inbox?: ChatChannelSummary[];
+        };
+        if (!active) return;
+
+        if (typeof json.totalUnread === "number") {
           setChatUnreadCount(json.totalUnread);
+        }
+
+        const inboxList = json.inbox || [];
+        // Primeira carga: registra IDs existentes sem disparar pop-up de mensagens antigas
+        if (!seenChatMsgIdsRef.current) {
+          seenChatMsgIdsRef.current = new Set(
+            inboxList.map((i) => i.lastMessageId).filter(Boolean)
+          );
+          return;
+        }
+
+        for (const item of inboxList) {
+          if (!item.lastMessageId) continue;
+          if (seenChatMsgIdsRef.current.has(item.lastMessageId)) continue;
+          seenChatMsgIdsRef.current.add(item.lastMessageId);
+
+          if (item.lastSenderUsername.toLowerCase() === me) continue;
+          if (item.unreadCount <= 0) continue;
+
+          const isViewingSameChannel =
+            activeTabRef.current === "chat" &&
+            activeChatChannelRef.current === item.channelKey &&
+            typeof document !== "undefined" &&
+            !document.hidden;
+
+          if (isViewingSameChannel) continue;
+
+          const channelLabel =
+            item.channelKey === "geral"
+              ? "Alinhamento Geral"
+              : item.channelKey.startsWith("grp:")
+                ? "Grupo do Corujal"
+                : "Mensagem Direta";
+
+          const previewText =
+            item.lastHasImage && !item.lastBody
+              ? "📷 Enviou uma imagem"
+              : item.lastHasImage
+                ? `📷 ${item.lastBody}`
+                : item.lastBody;
+
+          playDiscordLikeChime();
+
+          showDesktopPopup({
+            title: `🦉 ${item.lastSenderName} · ${channelLabel}`,
+            body: previewText.slice(0, 140),
+            tag: `chat-${item.channelKey}`,
+            onClick: () => {
+              setChatTargetChannel(item.channelKey);
+              setActiveTab("chat");
+            },
+          });
+
+          triggerInAppPopup({
+            id: item.lastMessageId,
+            title: `🦉 ${item.lastSenderName} (${channelLabel})`,
+            body: previewText.slice(0, 140),
+            actionLabel: "Responder →",
+            targetTab: "chat",
+            channelKey: item.channelKey,
+          });
         }
       } catch {
         // silencioso
       }
     };
+
     void pollUnread();
     const timer = setInterval(() => {
       void pollUnread();
-    }, 15000);
+    }, 5000);
     return () => {
       active = false;
       clearInterval(timer);
     };
   }, [currentUser.username]);
+
+  // Monitora novos avisos publicados no Mural (a cada 45s) e dispara Pop-up Desktop
+  useEffect(() => {
+    if (loading) return;
+    if (!seenAnnIdsRef.current) {
+      seenAnnIdsRef.current = new Set(workspace.announcements.map((a) => a.id));
+    }
+    const timer = setInterval(async () => {
+      try {
+        const res = await loadWorkspace();
+        const latestAnns = res.state.announcements || [];
+        if (!seenAnnIdsRef.current) {
+          seenAnnIdsRef.current = new Set(latestAnns.map((a) => a.id));
+          return;
+        }
+        let foundNew = false;
+        for (const ann of latestAnns) {
+          if (seenAnnIdsRef.current.has(ann.id)) continue;
+          seenAnnIdsRef.current.add(ann.id);
+          foundNew = true;
+          playDiscordLikeChime();
+          showDesktopPopup({
+            title: `📢 Novo Aviso: ${ann.title}`,
+            body: ann.content.slice(0, 140),
+            tag: `ann-${ann.id}`,
+            onClick: () => setActiveTab("announcements"),
+          });
+          setLivePopup({
+            id: `ann-${ann.id}`,
+            title: `📢 Novo Aviso: ${ann.title}`,
+            body: ann.content.slice(0, 140),
+            actionLabel: "Ver aviso →",
+            targetTab: "announcements",
+          });
+          if (popupTimerRef.current) clearTimeout(popupTimerRef.current);
+          popupTimerRef.current = setTimeout(() => setLivePopup(null), 8000);
+        }
+        if (foundNew) {
+          setWorkspace((prev) => ({ ...prev, announcements: latestAnns }));
+        }
+      } catch {
+        // silencioso
+      }
+    }, 45000);
+    return () => clearInterval(timer);
+  }, [loading, workspace.announcements]);
 
   const persistLocalIfNeeded = useCallback(
     (next: WorkspaceState, currentMode: StorageMode) => {
@@ -1515,6 +1667,8 @@ export function EscalaApp({
           {activeTab === "chat" && (
             <ChatTab
               currentUser={currentUser}
+              initialChannelKey={chatTargetChannel}
+              onActiveChannelChange={setActiveChatChannel}
               onUnreadCountChange={setChatUnreadCount}
               onNotify={showToast}
             />
@@ -1631,8 +1785,46 @@ export function EscalaApp({
         />
       )}
 
+      {/* Pop-up flutuante estilo Discord para novas mensagens e avisos */}
+      {livePopup && (
+        <div className="fixed bottom-5 right-5 z-50 w-80 max-w-[90vw] overflow-hidden rounded-2xl border border-amber-400/60 bg-[#1a132b] text-amber-50 shadow-2xl">
+          <div className="flex items-start justify-between gap-2 p-3.5">
+            <div className="min-w-0 flex-1">
+              <p className="truncate text-xs font-extrabold text-amber-200">
+                {livePopup.title}
+              </p>
+              <p className="mt-1 line-clamp-2 text-xs text-amber-50/90">
+                {livePopup.body}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setLivePopup(null)}
+              className="rounded-lg p-1 text-amber-200/70 hover:bg-white/10 hover:text-white"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          <div className="flex justify-end border-t border-white/10 bg-white/5 px-3.5 py-2">
+            <button
+              type="button"
+              onClick={() => {
+                if (livePopup.channelKey) {
+                  setChatTargetChannel(livePopup.channelKey);
+                }
+                setActiveTab(livePopup.targetTab);
+                setLivePopup(null);
+              }}
+              className="rounded-lg bg-gradient-to-r from-[#740001] to-[#b8860b] px-3 py-1 text-[11px] font-bold text-amber-50 hover:brightness-110"
+            >
+              {livePopup.actionLabel}
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Toast flutuante */}
-      {toast && (
+      {toast && !livePopup && (
         <div className="fixed bottom-5 right-5 z-50 flex items-center gap-2 rounded-xl border border-amber-400/45 bg-[#1a132b] px-4 py-2.5 text-xs font-semibold text-amber-50 shadow-xl">
           <CheckCircle2 className="h-4 w-4 text-amber-300" />
           {toast}

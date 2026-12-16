@@ -236,6 +236,11 @@ create table if not exists public.chat_messages (
   recipient_username text,
   category text not null default 'geral' check (category in ('geral', 'direcionamento', 'conhecimento', 'operacao', 'urgente')),
   body text not null,
+  attachment_url text,
+  attachment_name text,
+  reply_to_id text,
+  reply_preview jsonb,
+  reactions jsonb not null default '{}'::jsonb,
   pinned boolean not null default false,
   read_by jsonb not null default '[]'::jsonb,
   created_at timestamptz not null default now()
