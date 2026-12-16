@@ -37,6 +37,21 @@ export interface ChatContact {
   roleTitle: string;
 }
 
+export interface ChatGroup {
+  id: string;
+  channelKey: string;
+  name: string;
+  description: string;
+  emoji: string;
+  members: string[];
+  createdBy: string;
+  createdAt: string;
+}
+
+export function makeGroupChannelKey(groupId: string): string {
+  return `grp:${groupId}`;
+}
+
 export const CHAT_CATEGORY_META: Record<
   ChatCategory,
   {

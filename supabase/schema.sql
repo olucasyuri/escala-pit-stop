@@ -252,3 +252,24 @@ create policy "chat_messages_no_direct_access"
   to anon, authenticated
   using (false)
   with check (false);
+
+
+-- 12. Grupos Personalizados do Chat (Corujal)
+create table if not exists public.chat_groups (
+  id text primary key,
+  name text not null,
+  description text not null default '',
+  emoji text not null default '⚡',
+  members jsonb not null default '[]'::jsonb,
+  created_by text not null,
+  created_at timestamptz not null default now()
+);
+
+alter table public.chat_groups enable row level security;
+
+create policy "chat_groups_no_direct_access"
+  on public.chat_groups
+  for all
+  to anon, authenticated
+  using (false)
+  with check (false);

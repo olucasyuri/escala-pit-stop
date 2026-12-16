@@ -7,6 +7,7 @@ import type {
   ChatCategory,
   ChatChannelSummary,
   ChatContact,
+  ChatGroup,
   ChatMessage,
 } from "@/types/chat";
 
@@ -57,6 +58,16 @@ interface RawWizardRow {
   display_name: string;
   house: string;
   role_title: string;
+}
+
+interface RawGroupRow {
+  id: string;
+  name: string;
+  description: string;
+  emoji: string;
+  members: unknown;
+  created_by: string;
+  created_at: string;
 }
 
 function toHouse(val: string): HogwartsHouse {
@@ -112,11 +123,14 @@ export async function GET(request: NextRequest) {
   const channelKey = request.nextUrl.searchParams.get("channel")?.trim() || "";
   const summaryOnly = request.nextUrl.searchParams.get("summaryOnly") === "1";
 
-  const [wizardsRes, inboxRes, messagesRes] = await Promise.all([
+  const [wizardsRes, inboxRes, groupsRes, messagesRes] = await Promise.all([
     summaryOnly
       ? Promise.resolve({ data: null, error: null })
       : supabase.rpc("app_list_public_wizards"),
     supabase.rpc("chat_get_inbox", { p_username: user.username }),
+    summaryOnly
+      ? Promise.resolve({ data: null, error: null })
+      : supabase.rpc("chat_list_groups", { p_username: user.username }),
     !summaryOnly && channelKey
       ? supabase.rpc("chat_get_messages", {
           p_username: user.username,
@@ -146,18 +160,32 @@ export async function GET(request: NextRequest) {
     );
   }
 
-  const contacts: ChatContact[] = Array.isArray(wizardsRes.data)
-    ? (wizardsRes.data as RawWizardRow[])
-        .filter(
-          (w) =>
-            String(w.username).toLowerCase() !== user.username.toLowerCase()
-        )
-        .map((w) => ({
-          username: String(w.username).toLowerCase(),
-          displayName: String(w.display_name),
-          house: toHouse(String(w.house || "gryffindor")),
-          roleTitle: String(w.role_title || "Equipe Operações"),
-        }))
+  const allUsers: ChatContact[] = Array.isArray(wizardsRes.data)
+    ? (wizardsRes.data as RawWizardRow[]).map((w) => ({
+        username: String(w.username).toLowerCase(),
+        displayName: String(w.display_name),
+        house: toHouse(String(w.house || "gryffindor")),
+        roleTitle: String(w.role_title || "Equipe Operações"),
+      }))
+    : [];
+
+  const contacts: ChatContact[] = allUsers.filter(
+    (w) => w.username !== user.username.toLowerCase()
+  );
+
+  const groups: ChatGroup[] = Array.isArray(groupsRes.data)
+    ? (groupsRes.data as RawGroupRow[]).map((g) => ({
+        id: String(g.id),
+        channelKey: `grp:${String(g.id)}`,
+        name: String(g.name),
+        description: String(g.description || ""),
+        emoji: String(g.emoji || "⚡"),
+        members: Array.isArray(g.members)
+          ? (g.members as unknown[]).map((m) => String(m).toLowerCase())
+          : [],
+        createdBy: String(g.created_by || ""),
+        createdAt: String(g.created_at || ""),
+      }))
     : [];
 
   const messages: ChatMessage[] = Array.isArray(messagesRes.data)
@@ -166,7 +194,9 @@ export async function GET(request: NextRequest) {
 
   return NextResponse.json(
     {
+      allUsers,
       contacts,
+      groups,
       inbox: inboxRows,
       totalUnread,
       messages,
