@@ -46,6 +46,7 @@ import {
 } from "@/components/Modals";
 import { ChangePasswordModal } from "@/components/ChangePasswordModal";
 import { ChatTab } from "@/components/ChatTab";
+import { NotificationBell } from "@/components/NotificationBell";
 import { RhidAttendanceTab } from "@/components/RhidAttendanceTab";
 import { UserManagementTab } from "@/components/UserManagementTab";
 import { HOGWARTS_HOUSES, type AuthUser } from "@/lib/hogwartsTheme";
@@ -125,8 +126,8 @@ const SECTION_META: Record<
     subtitle: "Períodos de férias, previsão de retorno, alerta de sobreposições e integração na escala",
   },
   absences: {
-    title: "Quem está OFF — Ala Hospitalar",
-    subtitle: "Atestados, licenças, folgas extras, faltas, contagem de dias e impacto no TMA",
+    title: "Quem está OFF Hoje — Ala Hospitalar",
+    subtitle: "Exibe somente quem está OFF no dia selecionado; faltas futuras entram automaticamente na data",
   },
   people: {
     title: "Armada & Treinamentos — Equipe",
@@ -253,7 +254,10 @@ export function EscalaApp({
 
   const activeOffTodayCount = useMemo(
     () =>
-      workspace.absences.filter((a) => getAbsencePhase(a, todayIso) === "ativo").length,
+      workspace.absences.filter(
+        (a) =>
+          a.reasonType !== "ferias" && getAbsencePhase(a, todayIso) === "ativo"
+      ).length,
     [workspace.absences, todayIso]
   );
 
@@ -1261,6 +1265,14 @@ export function EscalaApp({
             </div>
 
             <div className="flex shrink-0 items-center gap-2">
+              <NotificationBell
+                username={currentUser.username}
+                absences={workspace.absences}
+                announcements={workspace.announcements}
+                chatUnreadCount={chatUnreadCount}
+                onNavigate={navigateTo}
+              />
+
               <button
                 type="button"
                 onClick={() => navigateTo("chat")}
@@ -1467,6 +1479,7 @@ export function EscalaApp({
               initialPersonId={absencePreselectId}
               onSaveAbsence={handleSaveAbsence}
               onDeleteAbsence={handleDeleteAbsence}
+              onOpenVacations={() => navigateTo("vacations")}
             />
           )}
 
