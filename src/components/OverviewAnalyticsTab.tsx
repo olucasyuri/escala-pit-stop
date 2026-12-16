@@ -38,6 +38,7 @@ export type AppSectionId =
   | "absences"
   | "people"
   | "announcements"
+  | "chat"
   | "users";
 
 interface OverviewAnalyticsTabProps {

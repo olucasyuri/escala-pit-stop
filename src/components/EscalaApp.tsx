@@ -17,6 +17,7 @@ import {
   LogOut,
   Megaphone,
   Menu,
+  MessageSquare,
   Palmtree,
   RefreshCw,
   ShieldCheck,
@@ -43,6 +44,7 @@ import {
   type ShiftApplyScope,
 } from "@/components/Modals";
 import { ChangePasswordModal } from "@/components/ChangePasswordModal";
+import { ChatTab } from "@/components/ChatTab";
 import { UserManagementTab } from "@/components/UserManagementTab";
 import { HOGWARTS_HOUSES, type AuthUser } from "@/lib/hogwartsTheme";
 import {
@@ -128,6 +130,10 @@ const SECTION_META: Record<
     title: "Profeta Diário — Mural de Avisos",
     subtitle: "Avisos fixados e cópia formatada em 1 clique para o WhatsApp da equipe",
   },
+  chat: {
+    title: "Corujal — Chat da Operação",
+    subtitle: "Mensagens diretas (1 a 1), reports de conhecimento, direcionamentos e sala da gestão",
+  },
   users: {
     title: "Livro de Admissões — Acessos & Usuários",
     subtitle: "Área do gerente para criar novos logins, resetar senhas e gerenciar permissões",
@@ -176,6 +182,7 @@ export function EscalaApp({
   const [showSupabaseModal, setShowSupabaseModal] = useState(false);
   const [showPasswordModal, setShowPasswordModal] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
+  const [chatUnreadCount, setChatUnreadCount] = useState(0);
 
   const settingsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -199,6 +206,33 @@ export function EscalaApp({
   useEffect(() => {
     void refreshFromBackend();
   }, [refreshFromBackend]);
+
+  // Polling leve de mensagens não lidas do Corujal (Chat)
+  useEffect(() => {
+    let active = true;
+    const pollUnread = async () => {
+      try {
+        const res = await fetch("/api/chat?summaryOnly=1", {
+          cache: "no-store",
+        });
+        if (!res.ok) return;
+        const json = (await res.json()) as { totalUnread?: number };
+        if (active && typeof json.totalUnread === "number") {
+          setChatUnreadCount(json.totalUnread);
+        }
+      } catch {
+        // silencioso
+      }
+    };
+    void pollUnread();
+    const timer = setInterval(() => {
+      void pollUnread();
+    }, 15000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [currentUser.username]);
 
   const persistLocalIfNeeded = useCallback(
     (next: WorkspaceState, currentMode: StorageMode) => {
@@ -943,6 +977,15 @@ export function EscalaApp({
               : undefined,
         },
         {
+          id: "chat",
+          label: "Corujal (Chat)",
+          icon: <MessageSquare className="h-4 w-4" />,
+          badge:
+            chatUnreadCount > 0
+              ? { text: String(chatUnreadCount), tone: "rose" }
+              : undefined,
+        },
+        {
           id: "announcements",
           label: "Mural de Avisos",
           icon: <Megaphone className="h-4 w-4" />,
@@ -1209,6 +1252,25 @@ export function EscalaApp({
             <div className="flex shrink-0 items-center gap-2">
               <button
                 type="button"
+                onClick={() => navigateTo("chat")}
+                className={`relative inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-semibold transition ${
+                  activeTab === "chat"
+                    ? "border-amber-500 bg-[#1a132b] text-amber-100"
+                    : "border-amber-300/70 bg-white text-stone-700 hover:bg-amber-50"
+                }`}
+                title="Abrir Corujal (Chat da Operação)"
+              >
+                <MessageSquare className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Chat</span>
+                {chatUnreadCount > 0 && (
+                  <span className="inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-rose-600 px-1 font-mono text-[10px] font-bold text-white">
+                    {chatUnreadCount}
+                  </span>
+                )}
+              </button>
+
+              <button
+                type="button"
                 onClick={() => setShowPasswordModal(true)}
                 className={`hidden items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-semibold transition md:inline-flex ${userHouse.badgeClass} hover:brightness-95`}
                 title="Perfil do bruxo, Casa de Hogwarts e troca de senha"
@@ -1419,6 +1481,14 @@ export function EscalaApp({
               }}
             />
           )}
+          {activeTab === "chat" && (
+            <ChatTab
+              currentUser={currentUser}
+              onUnreadCountChange={setChatUnreadCount}
+              onNotify={showToast}
+            />
+          )}
+
           {activeTab === "users" && currentUser.isAdmin && (
             <UserManagementTab
               currentUser={currentUser}

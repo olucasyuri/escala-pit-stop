@@ -224,3 +224,31 @@ create policy "app_users_no_direct_access"
   to anon, authenticated
   using (false)
   with check (false);
+
+
+-- 11. Chat Interno da Operação (Corujal — DMs e Sala Geral)
+create table if not exists public.chat_messages (
+  id text primary key,
+  channel_key text not null,
+  sender_username text not null,
+  sender_name text not null,
+  sender_house text not null default 'gryffindor',
+  recipient_username text,
+  category text not null default 'geral' check (category in ('geral', 'direcionamento', 'conhecimento', 'operacao', 'urgente')),
+  body text not null,
+  pinned boolean not null default false,
+  read_by jsonb not null default '[]'::jsonb,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists idx_chat_messages_channel_created
+  on public.chat_messages (channel_key, created_at desc);
+
+alter table public.chat_messages enable row level security;
+
+create policy "chat_messages_no_direct_access"
+  on public.chat_messages
+  for all
+  to anon, authenticated
+  using (false)
+  with check (false);
