@@ -74,13 +74,6 @@ export function formatMonthTitle(year: number, month: number): string {
   return `${MONTH_NAMES[(month - 1 + 12) % 12]}/${year}`;
 }
 
-export function getHolidayLabel(dateIso: string): string | null {
-  const mmdd = dateIso.slice(5);
-  if (mmdd === "12-25") return "Natal";
-  if (mmdd === "01-01") return "Ano Novo";
-  return null;
-}
-
 export function getTodayIso(): string {
   const now = new Date();
   return formatIsoDate(now.getFullYear(), now.getMonth() + 1, now.getDate());
