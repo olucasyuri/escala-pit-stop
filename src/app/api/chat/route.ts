@@ -14,6 +14,7 @@ import type {
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const fetchCache = "force-no-store";
+export const preferredRegion = "gru1";
 
 const VALID_HOUSES: HogwartsHouse[] = [
   "gryffindor",

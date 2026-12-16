@@ -7,6 +7,7 @@ import type { ChatGroup } from "@/types/chat";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const fetchCache = "force-no-store";
+export const preferredRegion = "gru1";
 
 interface RawGroupRow {
   id: string;

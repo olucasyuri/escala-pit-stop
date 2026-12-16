@@ -5,12 +5,14 @@ import {
   ArrowLeft,
   Check,
   CheckCheck,
+  Clock,
   Loader2,
   MessageSquare,
   Pin,
   PinOff,
   Plus,
   RefreshCw,
+  RotateCcw,
   Send,
   Settings2,
   Sparkles,
@@ -36,6 +38,10 @@ interface ChatTabProps {
 }
 
 type FilterMode = "all" | "pinned" | ChatCategory;
+
+interface UiChatMessage extends ChatMessage {
+  clientStatus?: "sending" | "failed";
+}
 
 const GROUP_EMOJIS = ["⚡", "🦉", "🎯", "📘", "⚙️", "🏰", "🛡️", "🔥"];
 
@@ -73,7 +79,7 @@ export function ChatTab({
   const [contacts, setContacts] = useState<ChatContact[]>([]);
   const [groups, setGroups] = useState<ChatGroup[]>([]);
   const [inbox, setInbox] = useState<ChatChannelSummary[]>([]);
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [messages, setMessages] = useState<UiChatMessage[]>([]);
   const [activeChannel, setActiveChannel] = useState<string>("geral");
   const [mobileShowThread, setMobileShowThread] = useState(false);
 
@@ -81,7 +87,6 @@ export function ChatTab({
   const [filterMode, setFilterMode] = useState<FilterMode>("all");
   const [draft, setDraft] = useState("");
   const [loading, setLoading] = useState(true);
-  const [sending, setSending] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   // Modal Criar / Editar Grupo
@@ -97,7 +102,13 @@ export function ChatTab({
   const [groupFormError, setGroupFormError] = useState<string | null>(null);
 
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const prevMsgCountRef = useRef<number>(0);
+  const channelCacheRef = useRef<Map<string, UiChatMessage[]>>(new Map());
+  const pendingByChannelRef = useRef<Map<string, UiChatMessage[]>>(new Map());
+  const pollInFlightRef = useRef<boolean>(false);
+  const activeChannelRef = useRef<string>(activeChannel);
+  activeChannelRef.current = activeChannel;
 
   const inboxMap = useMemo(() => {
     const map = new Map<string, ChatChannelSummary>();
@@ -145,7 +156,18 @@ export function ChatTab({
 
   const fetchChatState = useCallback(
     async (channelKey: string, silent = false) => {
-      if (!silent) setLoading(true);
+      if (silent && pollInFlightRef.current) return;
+      if (silent && typeof document !== "undefined" && document.hidden) return;
+      if (silent) pollInFlightRef.current = true;
+      if (!silent) {
+        const cached = channelCacheRef.current.get(channelKey);
+        if (cached) {
+          setMessages(cached);
+          setLoading(false);
+        } else {
+          setLoading(true);
+        }
+      }
       try {
         const res = await fetch(
           `/api/chat?channel=${encodeURIComponent(channelKey)}&t=${Date.now()}`,
@@ -167,13 +189,23 @@ export function ChatTab({
         const nextContacts = json.contacts || [];
         const nextGroups = json.groups || [];
         const nextInbox = json.inbox || [];
-        const nextMessages = json.messages || [];
+        const serverMessages: UiChatMessage[] = json.messages || [];
+
+        const pendingList = pendingByChannelRef.current.get(channelKey) || [];
+        const mergedMessages: UiChatMessage[] =
+          pendingList.length > 0
+            ? [...serverMessages, ...pendingList]
+            : serverMessages;
+
+        channelCacheRef.current.set(channelKey, mergedMessages);
 
         setAllUsers(nextAll);
         setContacts(nextContacts);
         setGroups(nextGroups);
         setInbox(nextInbox);
-        setMessages(nextMessages);
+        if (activeChannelRef.current === channelKey) {
+          setMessages(mergedMessages);
+        }
         setErrorMsg(null);
 
         const activeSummary = nextInbox.find((i) => i.channelKey === channelKey);
@@ -197,6 +229,7 @@ export function ChatTab({
       } catch {
         if (!silent) setErrorMsg("Erro de conexão ao consultar mensagens.");
       } finally {
+        if (silent) pollInFlightRef.current = false;
         if (!silent) setLoading(false);
       }
     },
@@ -208,7 +241,7 @@ export function ChatTab({
     void fetchChatState(activeChannel, false);
     const timer = setInterval(() => {
       void fetchChatState(activeChannel, true);
-    }, 4000);
+    }, 2000);
     return () => clearInterval(timer);
   }, [activeChannel, fetchChatState]);
 
@@ -223,49 +256,177 @@ export function ChatTab({
     setActiveChannel(channelKey);
     setFilterMode("all");
     setMobileShowThread(true);
+    const cached = channelCacheRef.current.get(channelKey);
+    if (cached) {
+      setMessages(cached);
+    }
   };
 
-  const handleSend = async (e?: React.FormEvent) => {
+  const dispatchMessage = useCallback(
+    async (
+      tempId: string,
+      targetChannel: string,
+      recipientUsername: string | null,
+      msgCategory: ChatCategory,
+      text: string
+    ) => {
+      try {
+        const res = await fetch("/api/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            channelKey: targetChannel,
+            recipientUsername,
+            category: msgCategory,
+            body: text,
+          }),
+        });
+        const json = (await res.json()) as {
+          message?: ChatMessage;
+          error?: string;
+        };
+        if (!res.ok || !json.message) {
+          throw new Error(json.error || "Falha ao enviar");
+        }
+
+        const confirmed = json.message;
+        const restPending = (
+          pendingByChannelRef.current.get(targetChannel) || []
+        ).filter((m) => m.id !== tempId);
+        pendingByChannelRef.current.set(targetChannel, restPending);
+
+        const replaceInList = (list: UiChatMessage[]): UiChatMessage[] => {
+          const withoutDup = list.filter((m) => m.id !== confirmed.id);
+          const idx = withoutDup.findIndex((m) => m.id === tempId);
+          if (idx >= 0) {
+            const copy = [...withoutDup];
+            copy[idx] = confirmed;
+            return copy;
+          }
+          return [...withoutDup, confirmed];
+        };
+
+        const cached = channelCacheRef.current.get(targetChannel) || [];
+        channelCacheRef.current.set(targetChannel, replaceInList(cached));
+
+        if (activeChannelRef.current === targetChannel) {
+          setMessages((prev) => replaceInList(prev));
+        }
+      } catch {
+        const markFailed = (list: UiChatMessage[]): UiChatMessage[] =>
+          list.map((m) =>
+            m.id === tempId ? { ...m, clientStatus: "failed" as const } : m
+          );
+
+        const curPending = pendingByChannelRef.current.get(targetChannel) || [];
+        pendingByChannelRef.current.set(targetChannel, markFailed(curPending));
+
+        const cached = channelCacheRef.current.get(targetChannel) || [];
+        channelCacheRef.current.set(targetChannel, markFailed(cached));
+
+        if (activeChannelRef.current === targetChannel) {
+          setMessages((prev) => markFailed(prev));
+        }
+      }
+    },
+    []
+  );
+
+  const handleSend = (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     const text = draft.trim();
-    if (!text || sending) return;
+    if (!text) return;
 
-    setSending(true);
+    const targetChannel = activeChannel;
+    const recipientUsername = activeContact ? activeContact.username : null;
+    const msgCategory = category;
+    const tempId = `temp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const nowIso = new Date().toISOString();
+
+    const optimisticMsg: UiChatMessage = {
+      id: tempId,
+      channelKey: targetChannel,
+      senderUsername: currentUser.username.toLowerCase(),
+      senderName: currentUser.displayName,
+      senderHouse: currentUser.house,
+      recipientUsername,
+      category: msgCategory,
+      body: text,
+      pinned: false,
+      readBy: [currentUser.username.toLowerCase()],
+      createdAt: nowIso,
+      clientStatus: "sending",
+    };
+
+    // 1. Limpa o campo e mostra a mensagem IMEDIATAMENTE (0ms)
+    setDraft("");
     setErrorMsg(null);
-    try {
-      const res = await fetch("/api/chat", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          channelKey: activeChannel,
-          recipientUsername: activeContact ? activeContact.username : null,
-          category,
-          body: text,
-        }),
-      });
-      const json = (await res.json()) as {
-        message?: ChatMessage;
-        error?: string;
-      };
-      if (!res.ok || !json.message) {
-        setErrorMsg(json.error || "Não foi possível enviar a mensagem.");
-        return;
-      }
-
-      setDraft("");
-      setMessages((prev) => [...prev, json.message!]);
-      void fetchChatState(activeChannel, true);
-    } catch {
-      setErrorMsg("Erro de conexão ao enviar mensagem.");
-    } finally {
-      setSending(false);
+    if (filterMode !== "all" && filterMode !== msgCategory) {
+      setFilterMode("all");
     }
+
+    const curPending = pendingByChannelRef.current.get(targetChannel) || [];
+    pendingByChannelRef.current.set(targetChannel, [...curPending, optimisticMsg]);
+
+    setMessages((prev) => {
+      const next = [...prev, optimisticMsg];
+      channelCacheRef.current.set(targetChannel, next);
+      return next;
+    });
+
+    // Atualiza a prévia da conversa na barra lateral imediatamente
+    setInbox((prev) => {
+      const idx = prev.findIndex((i) => i.channelKey === targetChannel);
+      const updatedSummary: ChatChannelSummary = {
+        channelKey: targetChannel,
+        unreadCount: 0,
+        lastBody: text,
+        lastSenderName: currentUser.displayName,
+        lastCategory: msgCategory,
+        lastCreatedAt: nowIso,
+      };
+      if (idx >= 0) {
+        const copy = [...prev];
+        copy[idx] = updatedSummary;
+        return copy;
+      }
+      return [...prev, updatedSummary];
+    });
+
+    textareaRef.current?.focus();
+
+    // 2. Envia para o servidor em segundo plano sem travar o input
+    void dispatchMessage(
+      tempId,
+      targetChannel,
+      recipientUsername,
+      msgCategory,
+      text
+    );
+  };
+
+  const handleRetrySend = (msg: UiChatMessage) => {
+    const markSending = (list: UiChatMessage[]): UiChatMessage[] =>
+      list.map((m) =>
+        m.id === msg.id ? { ...m, clientStatus: "sending" as const } : m
+      );
+    const curPending = pendingByChannelRef.current.get(msg.channelKey) || [];
+    pendingByChannelRef.current.set(msg.channelKey, markSending(curPending));
+    setMessages((prev) => markSending(prev));
+
+    void dispatchMessage(
+      msg.id,
+      msg.channelKey,
+      msg.recipientUsername,
+      msg.category,
+      msg.body
+    );
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      void handleSend();
+      handleSend();
     }
   };
 
@@ -914,7 +1075,7 @@ export function ChatTab({
                             )}
                           </div>
 
-                          {canManage && (
+                          {canManage && !msg.clientStatus && (
                             <div className="flex items-center gap-1 opacity-70 transition group-hover:opacity-100">
                               <button
                                 type="button"
@@ -968,12 +1129,27 @@ export function ChatTab({
                             <span
                               className="inline-flex items-center gap-0.5"
                               title={
-                                othersReadNames.length > 0
-                                  ? `Lido por: ${othersReadNames.join(", ")}`
-                                  : "Enviada (aguardando leitura)"
+                                msg.clientStatus === "sending"
+                                  ? "Enviando..."
+                                  : msg.clientStatus === "failed"
+                                    ? "Falha ao enviar"
+                                    : othersReadNames.length > 0
+                                      ? `Lido por: ${othersReadNames.join(", ")}`
+                                      : "Enviada (aguardando leitura)"
                               }
                             >
-                              {othersReadNames.length > 0 ? (
+                              {msg.clientStatus === "sending" ? (
+                                <Clock className="h-3 w-3 animate-pulse text-amber-300/80" />
+                              ) : msg.clientStatus === "failed" ? (
+                                <button
+                                  type="button"
+                                  onClick={() => handleRetrySend(msg)}
+                                  className="inline-flex items-center gap-1 rounded bg-rose-500/20 px-1.5 py-0.5 font-semibold text-rose-200 hover:bg-rose-500/35"
+                                >
+                                  <RotateCcw className="h-3 w-3" />
+                                  Reenviar
+                                </button>
+                              ) : othersReadNames.length > 0 ? (
                                 <>
                                   <CheckCheck className="h-3.5 w-3.5 text-sky-300" />
                                   <span>
@@ -1031,6 +1207,7 @@ export function ChatTab({
 
             <div className="flex items-end gap-2">
               <textarea
+                ref={textareaRef}
                 rows={2}
                 value={draft}
                 onChange={(e) => setDraft(e.target.value)}
@@ -1046,14 +1223,10 @@ export function ChatTab({
               />
               <button
                 type="submit"
-                disabled={sending || !draft.trim()}
+                disabled={!draft.trim()}
                 className="inline-flex h-11 shrink-0 items-center justify-center gap-1.5 rounded-xl bg-gradient-to-r from-[#740001] via-[#9c1c1e] to-[#b8860b] px-4 text-xs font-bold text-amber-50 shadow-sm transition hover:brightness-110 disabled:opacity-50"
               >
-                {sending ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : (
-                  <Send className="h-4 w-4" />
-                )}
+                <Send className="h-4 w-4" />
                 <span className="hidden sm:inline">Enviar</span>
               </button>
             </div>
