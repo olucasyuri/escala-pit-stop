@@ -63,6 +63,7 @@ export function NotificationBell({
   const [deskPerm, setDeskPerm] = useState<DesktopPermissionState>("default");
   const [soundOn, setSoundOn] = useState<boolean>(true);
   const [testingDelay, setTestingDelay] = useState<boolean>(false);
+  const [testFeedback, setTestFeedback] = useState<string | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
 
   const storageKey = `hp_seen_reminders_${username.toLowerCase()}`;
@@ -115,15 +116,21 @@ export function NotificationBell({
 
   const handleTestOtherTab = () => {
     setTestingDelay(true);
-    setTimeout(() => {
+    setTestFeedback("Mude para outra aba agora — o pop-up sobe em 5s...");
+    setTimeout(async () => {
       playDiscordLikeChime();
-      void showDesktopPopup({
+      const sent = await showDesktopPopup({
         title: "🦉 Teste de Pop-up em Outra Aba!",
         body: "Perfeito! As notificações aparecem mesmo com você trabalhando em outra aba ou janela.",
         tag: `hp-bg-test-${Date.now()}`,
         targetTab: "chat",
       });
       setTestingDelay(false);
+      setTestFeedback(
+        sent
+          ? "Enviado ao Windows! Se o som tocou mas não subiu banner, ative o Chrome/Edge em Configurações do Windows → Sistema → Notificações e desligue Não Incomodar."
+          : "O navegador bloqueou o pop-up. Verifique a permissão de Notificações no cadeado ao lado da URL."
+      );
     }, 5000);
   };
 
@@ -412,8 +419,8 @@ export function NotificationBell({
             </div>
             {deskPerm === "granted" && (
               <p className="text-[10px] text-stone-500">
-                Mantenha esta aba aberta (mesmo em segundo plano). No Windows,
-                verifique se o <strong>Não Incomodar</strong> está desligado.
+                {testFeedback ||
+                  "Mantenha esta aba aberta (mesmo em segundo plano). No Windows, ative Chrome/Edge em Configurações → Sistema → Notificações."}
               </p>
             )}
           </div>

@@ -126,17 +126,36 @@ export async function showDesktopPopup(opts: {
     return false;
   }
 
-  // Usa tag única por disparo para o Windows SEMPRE subir o banner novo (nunca substituir silenciosamente)
   const uniqueTag = opts.tag || `hp-notif-${Date.now()}`;
+  const iconUrl = `${window.location.origin}/owl-icon.png`;
 
-  // 1. Tenta via Service Worker (mais confiável em abas em segundo plano no Chrome/Edge Windows)
+  // 1. Tenta via Notification API direta (mais imediata no Windows Chrome/Edge com ícone PNG real)
+  try {
+    const notif = new window.Notification(opts.title, {
+      body: opts.body,
+      icon: iconUrl,
+      tag: uniqueTag,
+      silent: false,
+    });
+    notif.onclick = () => {
+      window.focus();
+      notif.close();
+      opts.onClick?.();
+    };
+    setTimeout(() => notif.close(), 10000);
+    return true;
+  } catch {
+    // fallback para Service Worker (ex.: mobile / PWA)
+  }
+
+  // 2. Fallback via Service Worker
   try {
     const reg = await registerNotificationServiceWorker();
     if (reg && "showNotification" in reg) {
       await reg.showNotification(opts.title, {
         body: opts.body,
-        icon: "/owl-icon.svg",
-        badge: "/owl-icon.svg",
+        icon: iconUrl,
+        badge: iconUrl,
         tag: uniqueTag,
         silent: false,
         data: {
@@ -147,27 +166,10 @@ export async function showDesktopPopup(opts: {
       return true;
     }
   } catch {
-    // fallback para window.Notification
-  }
-
-  // 2. Fallback direto via Notification API
-  try {
-    const notif = new window.Notification(opts.title, {
-      body: opts.body,
-      icon: "/owl-icon.svg",
-      tag: uniqueTag,
-      silent: false,
-    });
-    notif.onclick = () => {
-      window.focus();
-      notif.close();
-      opts.onClick?.();
-    };
-    setTimeout(() => notif.close(), 9000);
-    return true;
-  } catch {
     return false;
   }
+
+  return false;
 }
 
 // Timer em Web Worker: NÃO sofre throttling do Chrome/Edge quando o usuário muda para outra aba!
