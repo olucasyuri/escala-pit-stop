@@ -10,6 +10,7 @@ import {
   Crown,
   Database,
   FileSpreadsheet,
+  Fingerprint,
   GraduationCap,
   Headphones,
   KeyRound,
@@ -45,6 +46,7 @@ import {
 } from "@/components/Modals";
 import { ChangePasswordModal } from "@/components/ChangePasswordModal";
 import { ChatTab } from "@/components/ChatTab";
+import { RhidAttendanceTab } from "@/components/RhidAttendanceTab";
 import { UserManagementTab } from "@/components/UserManagementTab";
 import { HOGWARTS_HOUSES, type AuthUser } from "@/lib/hogwartsTheme";
 import {
@@ -113,6 +115,10 @@ const SECTION_META: Record<
   controldesk: {
     title: "Control Desk — Torre de Sábados & Folgas",
     subtitle: "Escala 08h às 18h, revezamento de sábados e folgas compensatórias",
+  },
+  rhid: {
+    title: "Ponto & Banco de Horas (RHiD)",
+    subtitle: "Registros reais de batida de ponto, atrasos e saldo acumulado do Banco de Horas via Control iD",
   },
   vacations: {
     title: "Férias da Equipe — Expresso de Hogwarts",
@@ -944,6 +950,11 @@ export function EscalaApp({
           label: "Control Desk",
           icon: <ShieldCheck className="h-4 w-4" />,
         },
+        {
+          id: "rhid",
+          label: "Ponto & Banco (RHiD)",
+          icon: <Fingerprint className="h-4 w-4" />,
+        },
       ],
     },
     {
@@ -1427,6 +1438,13 @@ export function EscalaApp({
               onUpdateCompOffDate={handleUpdateCompOffDate}
               onAddMember={() => setShowNewCdModal(true)}
               onEditMember={(member) => setEditingCdMember(member)}
+            />
+          )}
+
+          {activeTab === "rhid" && (
+            <RhidAttendanceTab
+              agents={workspace.agents}
+              controlDeskMembers={workspace.controlDeskMembers}
             />
           )}
 
