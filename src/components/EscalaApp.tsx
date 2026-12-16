@@ -1227,6 +1227,10 @@ export function EscalaApp({
   ];
 
   const currentMeta = SECTION_META[activeTab];
+  const isScheduleTab =
+    activeTab === "callcenter" ||
+    activeTab === "hourly" ||
+    activeTab === "controldesk";
   const userHouse = HOGWARTS_HOUSES[currentUser.house];
 
   const handleLogoutClick = async () => {
@@ -1508,23 +1512,25 @@ export function EscalaApp({
                 )}
               </button>
 
-              <button
-                type="button"
-                disabled={downloadingExcel}
-                onClick={() => void handleDownloadExcel()}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#1a472a] to-[#236139] px-3 py-2 text-xs font-semibold text-amber-50 shadow-sm ring-1 ring-amber-400/35 transition hover:brightness-110 disabled:opacity-60"
-                title="Baixar planilha Excel (.xlsx) formatada com Escala, Operação Sábado, Pausas Seg–Sex e Control Desk"
-              >
-                {downloadingExcel ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <FileSpreadsheet className="h-3.5 w-3.5 text-amber-200" />
-                )}
-                <span className="hidden sm:inline">
-                  {downloadingExcel ? "Gerando Excel..." : "Baixar Excel (.xlsx)"}
-                </span>
-                <span className="sm:hidden">Excel</span>
-              </button>
+              {isScheduleTab && (
+                <button
+                  type="button"
+                  disabled={downloadingExcel}
+                  onClick={() => void handleDownloadExcel()}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#1a472a] to-[#236139] px-3 py-2 text-xs font-semibold text-amber-50 shadow-sm ring-1 ring-amber-400/35 transition hover:brightness-110 disabled:opacity-60"
+                  title="Baixar planilha Excel (.xlsx) formatada com Escala, Operação Sábado, Pausas Seg–Sex e Control Desk"
+                >
+                  {downloadingExcel ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <FileSpreadsheet className="h-3.5 w-3.5 text-amber-200" />
+                  )}
+                  <span className="hidden sm:inline">
+                    {downloadingExcel ? "Gerando Excel..." : "Baixar Excel (.xlsx)"}
+                  </span>
+                  <span className="sm:hidden">Excel</span>
+                </button>
+              )}
 
               {mode === "supabase" && (
                 <button
