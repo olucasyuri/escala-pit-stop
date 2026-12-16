@@ -37,7 +37,8 @@ export type AppSectionId =
   | "vacations"
   | "absences"
   | "people"
-  | "announcements";
+  | "announcements"
+  | "users";
 
 interface OverviewAnalyticsTabProps {
   weekSummary: WeekAnalyticsSummary;

@@ -7,6 +7,7 @@ import {
   Clock,
   Cloud,
   CloudOff,
+  Crown,
   Database,
   FileSpreadsheet,
   GraduationCap,
@@ -42,6 +43,7 @@ import {
   type ShiftApplyScope,
 } from "@/components/Modals";
 import { ChangePasswordModal } from "@/components/ChangePasswordModal";
+import { UserManagementTab } from "@/components/UserManagementTab";
 import { HOGWARTS_HOUSES, type AuthUser } from "@/lib/hogwartsTheme";
 import {
   deleteCallCenterAgent,
@@ -125,6 +127,10 @@ const SECTION_META: Record<
   announcements: {
     title: "Profeta Diário — Mural de Avisos",
     subtitle: "Avisos fixados e cópia formatada em 1 clique para o WhatsApp da equipe",
+  },
+  users: {
+    title: "Livro de Admissões — Acessos & Usuários",
+    subtitle: "Área do gerente para criar novos logins, resetar senhas e gerenciar permissões",
   },
 };
 
@@ -945,6 +951,16 @@ export function EscalaApp({
               ? { text: String(workspace.announcements.length), tone: "slate" }
               : undefined,
         },
+        ...(currentUser.isAdmin
+          ? [
+              {
+                id: "users" as AppSectionId,
+                label: "Acessos & Usuários",
+                icon: <Crown className="h-4 w-4" />,
+                badge: { text: "Gerente", tone: "navy" as const },
+              },
+            ]
+          : []),
       ],
     },
   ];
@@ -1401,6 +1417,12 @@ export function EscalaApp({
                 setVacationPreselectId(personId);
                 setActiveTab("vacations");
               }}
+            />
+          )}
+          {activeTab === "users" && currentUser.isAdmin && (
+            <UserManagementTab
+              currentUser={currentUser}
+              onNotify={showToast}
             />
           )}
         </main>

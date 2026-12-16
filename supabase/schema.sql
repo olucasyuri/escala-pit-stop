@@ -208,6 +208,7 @@ create table if not exists public.app_users (
   password_hash text not null,
   house text not null default 'gryffindor' check (house in ('gryffindor', 'slytherin', 'ravenclaw', 'hufflepuff')),
   role_title text not null default 'Gestor de Operações',
+  is_admin boolean not null default false,
   must_change_password boolean not null default true,
   active boolean not null default true,
   last_login_at timestamptz,

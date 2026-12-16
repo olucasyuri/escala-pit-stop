@@ -17,6 +17,7 @@ interface LoginRpcRow {
   display_name: string;
   house: string;
   role_title: string;
+  is_admin: boolean;
   must_change_password: boolean;
 }
 
@@ -46,7 +47,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const { data, error } = await supabase.rpc("app_login", {
+    const { data, error } = await supabase.rpc("app_login_v2", {
       p_username: username,
       p_password: password,
     });
@@ -87,6 +88,7 @@ export async function POST(request: NextRequest) {
       displayName: String(row.display_name),
       house,
       roleTitle: String(row.role_title || "Gestor de Operações"),
+      isAdmin: Boolean(row.is_admin),
       mustChangePassword: Boolean(row.must_change_password),
     };
 

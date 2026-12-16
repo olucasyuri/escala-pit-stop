@@ -87,6 +87,7 @@ export function verifySessionToken(token: string | undefined | null): AuthUser |
       displayName: String(parsed.displayName),
       house,
       roleTitle: String(parsed.roleTitle || "Gestor de Operações"),
+      isAdmin: Boolean(parsed.isAdmin),
       mustChangePassword: Boolean(parsed.mustChangePassword),
     };
   } catch {

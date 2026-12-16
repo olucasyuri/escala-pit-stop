@@ -19,6 +19,7 @@ import {
   WIZARDING_QUOTES,
   type AuthUser,
   type HogwartsHouse,
+  type PublicWizardItem,
 } from "@/lib/hogwartsTheme";
 
 interface LoginScreenProps {
@@ -62,6 +63,14 @@ const STARS = [
 ];
 
 export function LoginScreen({ onAuthenticated }: LoginScreenProps) {
+  const [wizards, setWizards] = useState<PublicWizardItem[]>(() =>
+    AUTHORIZED_WIZARDS.map((w) => ({
+      username: w.username,
+      displayName: w.displayName,
+      house: w.defaultHouse,
+      roleTitle: w.roleTitle,
+    }))
+  );
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
@@ -75,10 +84,27 @@ export function LoginScreen({ onAuthenticated }: LoginScreenProps) {
 
   const passwordInputRef = useRef<HTMLInputElement | null>(null);
 
-  const matchedWizard = AUTHORIZED_WIZARDS.find(
-    (w) => w.username === username.trim().toLowerCase()
+  useEffect(() => {
+    let active = true;
+    fetch("/api/auth/wizards", { cache: "no-store" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((json: { wizards?: PublicWizardItem[] } | null) => {
+        if (active && json?.wizards && json.wizards.length > 0) {
+          setWizards(json.wizards);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const matchedWizard = wizards.find(
+    (w) =>
+      w.username === username.trim().toLowerCase() ||
+      w.displayName.toLowerCase() === username.trim().toLowerCase()
   );
-  const activeHouse: HogwartsHouse = matchedWizard?.defaultHouse || "gryffindor";
+  const activeHouse: HogwartsHouse = matchedWizard?.house || "gryffindor";
   const houseMeta = HOGWARTS_HOUSES[activeHouse];
   const currentQuote = WIZARDING_QUOTES[quoteIdx % WIZARDING_QUOTES.length];
 
@@ -309,15 +335,17 @@ export function LoginScreen({ onAuthenticated }: LoginScreenProps) {
             </div>
 
             <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-              {AUTHORIZED_WIZARDS.map((wiz) => {
-                const h = HOGWARTS_HOUSES[wiz.defaultHouse];
+              {wizards.map((wiz) => {
+                const h = HOGWARTS_HOUSES[wiz.house];
                 const isSelected =
-                  username.trim().toLowerCase() === wiz.username;
+                  username.trim().toLowerCase() === wiz.username ||
+                  username.trim().toLowerCase() ===
+                    wiz.displayName.toLowerCase();
                 return (
                   <button
                     key={wiz.username}
                     type="button"
-                    onClick={() => handleQuickSelect(wiz.displayName)}
+                    onClick={() => handleQuickSelect(wiz.username)}
                     className={`group flex flex-col items-center rounded-xl border px-2 py-2.5 text-center transition ${
                       isSelected
                         ? "border-amber-300 bg-amber-400/15 shadow-md shadow-amber-500/10 ring-1 ring-amber-300/60"
@@ -327,7 +355,7 @@ export function LoginScreen({ onAuthenticated }: LoginScreenProps) {
                     <span className="text-lg transition-transform group-hover:scale-110">
                       {h.emoji}
                     </span>
-                    <span className="mt-1 text-xs font-bold text-amber-50">
+                    <span className="mt-1 truncate max-w-full text-xs font-bold text-amber-50">
                       {wiz.displayName}
                     </span>
                     <span className="text-[9px] font-medium text-amber-200/65">

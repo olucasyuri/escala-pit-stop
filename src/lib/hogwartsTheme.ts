@@ -6,7 +6,21 @@ export interface AuthUser {
   displayName: string;
   house: HogwartsHouse;
   roleTitle: string;
+  isAdmin: boolean;
   mustChangePassword: boolean;
+}
+
+export interface ManagedUser extends AuthUser {
+  active: boolean;
+  lastLoginAt: string | null;
+  createdAt: string;
+}
+
+export interface PublicWizardItem {
+  username: string;
+  displayName: string;
+  house: HogwartsHouse;
+  roleTitle: string;
 }
 
 export interface HouseMeta {

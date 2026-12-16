@@ -1,6 +1,10 @@
 import { NextResponse } from "next/server";
 import { unstable_noStore as noStore } from "next/cache";
-import { getServerSessionUser } from "@/lib/authSession";
+import {
+  createSessionToken,
+  getServerSessionUser,
+  getSessionCookieOptions,
+} from "@/lib/authSession";
 import { createNoStoreSupabaseClient } from "@/lib/supabase";
 import type { AuthUser, HogwartsHouse } from "@/lib/hogwartsTheme";
 
@@ -14,6 +18,7 @@ interface UserRpcRow {
   display_name: string;
   house: string;
   role_title: string;
+  is_admin: boolean;
   must_change_password: boolean;
 }
 
@@ -35,7 +40,7 @@ export async function GET() {
     );
   }
 
-  const { data } = await supabase.rpc("app_get_user", {
+  const { data } = await supabase.rpc("app_get_user_v2", {
     p_username: sessionUser.username,
   });
   const rows = Array.isArray(data) ? (data as UserRpcRow[]) : [];
@@ -64,11 +69,25 @@ export async function GET() {
     displayName: String(row.display_name),
     house,
     roleTitle: String(row.role_title || sessionUser.roleTitle),
+    isAdmin: Boolean(row.is_admin),
     mustChangePassword: Boolean(row.must_change_password),
   };
 
-  return NextResponse.json(
+  const response = NextResponse.json(
     { user: freshUser },
     { status: 200, headers: { "Cache-Control": "no-store" } }
   );
+
+  if (
+    freshUser.isAdmin !== sessionUser.isAdmin ||
+    freshUser.house !== sessionUser.house ||
+    freshUser.mustChangePassword !== sessionUser.mustChangePassword ||
+    freshUser.roleTitle !== sessionUser.roleTitle
+  ) {
+    const token = createSessionToken(freshUser);
+    const cookieOpts = getSessionCookieOptions();
+    response.cookies.set(cookieOpts.name, token, cookieOpts);
+  }
+
+  return response;
 }
