@@ -3,7 +3,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   BarChart3,
-  CalendarRange,
   CheckCircle2,
   Clock,
   Cloud,
@@ -12,12 +11,15 @@ import {
   FileSpreadsheet,
   GraduationCap,
   Headphones,
+  KeyRound,
   Loader2,
+  LogOut,
   Megaphone,
   Menu,
   Palmtree,
   RefreshCw,
   ShieldCheck,
+  Sparkles,
   UserMinus,
   X,
 } from "lucide-react";
@@ -39,6 +41,8 @@ import {
   SupabaseSetupModal,
   type ShiftApplyScope,
 } from "@/components/Modals";
+import { ChangePasswordModal } from "@/components/ChangePasswordModal";
+import { HOGWARTS_HOUSES, type AuthUser } from "@/lib/hogwartsTheme";
 import {
   deleteCallCenterAgent,
   deleteControlDeskMember,
@@ -91,11 +95,11 @@ const SECTION_META: Record<
   { title: string; subtitle: string }
 > = {
   overview: {
-    title: "Painel Geral — Capacidade",
+    title: "Mapa do Maroto — Capacidade Geral",
     subtitle: "Quantas ligações comportamos por hora, dia, semana e mês",
   },
   callcenter: {
-    title: "Escala Call Center (5×2)",
+    title: "Escala Call Center (5×2 · Vira-Tempo)",
     subtitle: "Grade semanal interativa, folgas 5×2, alertas OFF e edição de operadores",
   },
   hourly: {
@@ -103,28 +107,38 @@ const SECTION_META: Record<
     subtitle: "Linha do tempo em cascata, ajuste rápido de horários/pausas e sobra/falta",
   },
   controldesk: {
-    title: "Control Desk — Sábados & Folgas",
+    title: "Control Desk — Torre de Sábados & Folgas",
     subtitle: "Escala 08h às 18h, revezamento de sábados e folgas compensatórias",
   },
   vacations: {
-    title: "Férias da Equipe",
+    title: "Férias da Equipe — Expresso de Hogwarts",
     subtitle: "Períodos de férias, previsão de retorno, alerta de sobreposições e integração na escala",
   },
   absences: {
-    title: "Quem está OFF (Ausências)",
+    title: "Quem está OFF — Ala Hospitalar",
     subtitle: "Atestados, licenças, folgas extras, faltas, contagem de dias e impacto no TMA",
   },
   people: {
-    title: "Equipe, Feedbacks & Treinamentos",
+    title: "Armada & Treinamentos — Equipe",
     subtitle: "Equipe completa com lançamento de feedbacks, avaliações e treinamentos específicos",
   },
   announcements: {
-    title: "Mural de Avisos & Comunicados",
+    title: "Profeta Diário — Mural de Avisos",
     subtitle: "Avisos fixados e cópia formatada em 1 clique para o WhatsApp da equipe",
   },
 };
 
-export function EscalaApp() {
+interface EscalaAppProps {
+  currentUser: AuthUser;
+  onUserChange: (user: AuthUser) => void;
+  onLogout: () => Promise<void>;
+}
+
+export function EscalaApp({
+  currentUser,
+  onUserChange,
+  onLogout,
+}: EscalaAppProps) {
   const [workspace, setWorkspace] = useState<WorkspaceState>(() =>
     createSeedWorkspaceState()
   );
@@ -154,6 +168,8 @@ export function EscalaApp() {
   const [editingCdMember, setEditingCdMember] = useState<ControlDeskMember | null>(null);
   const [showNewCdModal, setShowNewCdModal] = useState(false);
   const [showSupabaseModal, setShowSupabaseModal] = useState(false);
+  const [showPasswordModal, setShowPasswordModal] = useState(false);
+  const [loggingOut, setLoggingOut] = useState(false);
 
   const settingsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -934,20 +950,43 @@ export function EscalaApp() {
   ];
 
   const currentMeta = SECTION_META[activeTab];
+  const userHouse = HOGWARTS_HOUSES[currentUser.house];
+
+  const handleLogoutClick = async () => {
+    setLoggingOut(true);
+    try {
+      await onLogout();
+    } finally {
+      setLoggingOut(false);
+    }
+  };
 
   const renderSidebarContent = () => (
-    <div className="flex h-full flex-col bg-navy-950 text-slate-200">
+    <div className="flex h-full flex-col border-r border-amber-400/20 bg-gradient-to-b from-[#140e24] via-[#18112b] to-[#110c1e] text-amber-50">
       {/* Brand */}
-      <div className="flex h-16 items-center justify-between border-b border-white/10 px-4">
+      <div className="flex h-16 items-center justify-between border-b border-amber-400/20 px-4">
         <div className="flex items-center gap-2.5">
-          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-sky-500/20 text-sky-300 ring-1 ring-sky-400/30">
-            <CalendarRange className="h-5 w-5" />
+          <div className="flex h-9 w-9 items-center justify-center rounded-xl border border-amber-400/45 bg-gradient-to-br from-[#740001] to-[#2a1230] text-amber-300 shadow-sm">
+            <svg
+              viewBox="0 0 64 64"
+              className="h-5 w-5"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="3.2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <polygon points="32,8 56,52 8,52" />
+              <circle cx="32" cy="37" r="13.5" />
+              <line x1="32" y1="8" x2="32" y2="52" />
+            </svg>
           </div>
           <div>
-            <p className="text-sm font-extrabold tracking-tight text-white">
-              Central de Gestão
+            <p className="font-display text-sm font-bold tracking-wide text-amber-100">
+              Mapa do Maroto
             </p>
-            <p className="text-[10px] font-medium text-slate-400">
+            <p className="text-[10px] font-medium text-amber-300/70">
               Call Center &amp; Control Desk
             </p>
           </div>
@@ -955,17 +994,50 @@ export function EscalaApp() {
         <button
           type="button"
           onClick={() => setMobileMenuOpen(false)}
-          className="rounded-lg p-1.5 text-slate-400 hover:bg-white/10 hover:text-white lg:hidden"
+          className="rounded-lg p-1.5 text-amber-200/70 hover:bg-white/10 hover:text-white lg:hidden"
         >
           <X className="h-4 w-4" />
         </button>
       </div>
 
+      {/* Logged-in Wizard Card */}
+      <div className="border-b border-amber-400/15 px-3.5 py-3">
+        <div className="flex items-center justify-between gap-2 rounded-xl border border-amber-400/25 bg-white/[0.04] px-3 py-2.5">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-amber-400/35 bg-[#241638] text-base">
+              {userHouse.emoji}
+            </span>
+            <div className="min-w-0">
+              <p className="truncate text-xs font-bold text-amber-50">
+                {currentUser.displayName}
+              </p>
+              <p className="truncate text-[10px] font-medium text-amber-300/75">
+                {userHouse.name}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setMobileMenuOpen(false);
+              setShowPasswordModal(true);
+            }}
+            className="relative rounded-lg border border-amber-400/30 bg-amber-400/10 p-1.5 text-amber-200 transition hover:bg-amber-400/25"
+            title="Alterar minha senha e Casa de Hogwarts"
+          >
+            <KeyRound className="h-3.5 w-3.5" />
+            {currentUser.mustChangePassword && (
+              <span className="absolute -right-1 -top-1 h-2.5 w-2.5 rounded-full bg-amber-400 ring-2 ring-[#18112b]" />
+            )}
+          </button>
+        </div>
+      </div>
+
       {/* Navigation groups */}
-      <nav className="flex-1 space-y-6 overflow-y-auto px-3 py-5">
+      <nav className="flex-1 space-y-5 overflow-y-auto px-3 py-4">
         {navGroups.map((group) => (
           <div key={group.groupLabel}>
-            <p className="mb-2 px-3 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+            <p className="mb-2 px-3 text-[10px] font-bold uppercase tracking-[0.14em] text-amber-300/65">
               {group.groupLabel}
             </p>
             <div className="space-y-1">
@@ -978,8 +1050,8 @@ export function EscalaApp() {
                     onClick={() => navigateTo(item.id)}
                     className={`flex w-full items-center justify-between rounded-xl px-3 py-2.5 text-xs font-semibold transition ${
                       active
-                        ? "bg-white text-navy-950 shadow-sm"
-                        : "text-slate-300 hover:bg-white/10 hover:text-white"
+                        ? "border border-amber-300/70 bg-gradient-to-r from-[#f8eed6] to-[#f1dfba] text-[#1c1328] shadow-md shadow-amber-950/30"
+                        : "text-amber-100/80 hover:bg-amber-400/10 hover:text-amber-50"
                     }`}
                   >
                     <span className="flex items-center gap-2.5">
@@ -990,10 +1062,10 @@ export function EscalaApp() {
                       <span
                         className={`rounded-full px-2 py-0.5 font-mono text-[10px] font-bold ${
                           item.badge.tone === "rose"
-                            ? "bg-rose-500 text-white"
+                            ? "bg-rose-600 text-white"
                             : active
-                              ? "bg-navy-100 text-navy-900"
-                              : "bg-white/15 text-slate-200"
+                              ? "bg-[#740001] text-amber-100"
+                              : "bg-amber-400/20 text-amber-200"
                         }`}
                       >
                         {item.badge.text}
@@ -1007,18 +1079,18 @@ export function EscalaApp() {
         ))}
       </nav>
 
-      {/* Footer status card */}
-      <div className="space-y-2.5 border-t border-white/10 p-3.5 text-[11px]">
-        <div className="grid grid-cols-2 gap-2 rounded-xl bg-white/5 p-2.5">
+      {/* Footer status & controls */}
+      <div className="space-y-2 border-t border-amber-400/20 p-3.5 text-[11px]">
+        <div className="grid grid-cols-2 gap-2 rounded-xl border border-amber-400/15 bg-white/[0.04] p-2.5">
           <div>
-            <span className="block text-[10px] text-slate-400">Setor Ativo</span>
-            <strong className="font-mono text-xs text-white">
-              {totalStaffCount} pessoas
+            <span className="block text-[10px] text-amber-200/60">Setor Ativo</span>
+            <strong className="font-mono text-xs text-amber-50">
+              {totalStaffCount} bruxos
             </strong>
           </div>
           <div>
-            <span className="block text-[10px] text-slate-400">TMA Atual</span>
-            <strong className="font-mono text-xs text-sky-300">
+            <span className="block text-[10px] text-amber-200/60">TMA Atual</span>
+            <strong className="font-mono text-xs text-amber-300">
               {workspace.settings.tmaMinutes} min
             </strong>
           </div>
@@ -1048,12 +1120,36 @@ export function EscalaApp() {
             </>
           )}
         </button>
+
+        <div className="grid grid-cols-2 gap-1.5">
+          <button
+            type="button"
+            onClick={() => {
+              setMobileMenuOpen(false);
+              setShowPasswordModal(true);
+            }}
+            className="flex items-center justify-center gap-1.5 rounded-xl border border-amber-400/25 bg-white/[0.04] px-2.5 py-2 text-[11px] font-semibold text-amber-200 transition hover:border-amber-300/50 hover:bg-amber-400/15"
+          >
+            <KeyRound className="h-3.5 w-3.5" />
+            Senha
+          </button>
+          <button
+            type="button"
+            disabled={loggingOut}
+            onClick={() => void handleLogoutClick()}
+            className="flex items-center justify-center gap-1.5 rounded-xl border border-rose-400/25 bg-rose-500/10 px-2.5 py-2 text-[11px] font-semibold text-rose-200 transition hover:bg-rose-500/20 disabled:opacity-60"
+            title="Malfeito Feito! Encerrar sessão"
+          >
+            <LogOut className="h-3.5 w-3.5" />
+            Sair
+          </button>
+        </div>
       </div>
     </div>
   );
 
   return (
-    <div className="flex min-h-screen bg-slate-50">
+    <div className="flex min-h-screen bg-[#f6f1e6]">
       {/* Desktop Sidebar */}
       <aside className="hidden w-64 shrink-0 lg:sticky lg:top-0 lg:block lg:h-screen">
         {renderSidebarContent()}
@@ -1064,7 +1160,7 @@ export function EscalaApp() {
         <div className="fixed inset-0 z-50 flex lg:hidden">
           <div className="w-72 max-w-[82vw] shadow-2xl">{renderSidebarContent()}</div>
           <div
-            className="flex-1 bg-slate-900/50 backdrop-blur-[2px]"
+            className="flex-1 bg-[#0c0916]/60 backdrop-blur-[2px]"
             onClick={() => setMobileMenuOpen(false)}
           />
         </div>
@@ -1073,22 +1169,22 @@ export function EscalaApp() {
       {/* Main Content Area */}
       <div className="flex min-w-0 flex-1 flex-col">
         {/* Top Command Header */}
-        <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur-sm">
+        <header className="sticky top-0 z-30 border-b border-amber-300/60 bg-[#fffdf8]/95 backdrop-blur-sm">
           <div className="flex h-16 items-center justify-between gap-3 px-4 sm:px-6">
             <div className="flex min-w-0 items-center gap-3">
               <button
                 type="button"
                 onClick={() => setMobileMenuOpen(true)}
-                className="rounded-xl border border-slate-200 p-2 text-slate-600 hover:bg-slate-50 lg:hidden"
+                className="rounded-xl border border-amber-300/70 bg-amber-50/70 p-2 text-stone-700 hover:bg-amber-100/70 lg:hidden"
                 aria-label="Abrir menu"
               >
                 <Menu className="h-4 w-4" />
               </button>
               <div className="min-w-0">
-                <h1 className="truncate text-sm font-extrabold tracking-tight text-slate-900 sm:text-base">
+                <h1 className="font-display truncate text-sm font-bold tracking-wide text-[#1f1630] sm:text-base">
                   {currentMeta.title}
                 </h1>
-                <p className="hidden truncate text-[11px] text-slate-500 sm:block">
+                <p className="hidden truncate text-[11px] text-stone-500 sm:block">
                   {currentMeta.subtitle}
                 </p>
               </div>
@@ -1097,15 +1193,28 @@ export function EscalaApp() {
             <div className="flex shrink-0 items-center gap-2">
               <button
                 type="button"
+                onClick={() => setShowPasswordModal(true)}
+                className={`hidden items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-semibold transition md:inline-flex ${userHouse.badgeClass} hover:brightness-95`}
+                title="Perfil do bruxo, Casa de Hogwarts e troca de senha"
+              >
+                <span>{userHouse.emoji}</span>
+                <span>{currentUser.displayName}</span>
+                {currentUser.mustChangePassword && (
+                  <span className="h-2 w-2 rounded-full bg-amber-500" />
+                )}
+              </button>
+
+              <button
+                type="button"
                 disabled={downloadingExcel}
                 onClick={() => void handleDownloadExcel()}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-emerald-700 disabled:opacity-60"
+                className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#1a472a] to-[#236139] px-3 py-2 text-xs font-semibold text-amber-50 shadow-sm ring-1 ring-amber-400/35 transition hover:brightness-110 disabled:opacity-60"
                 title="Baixar planilha Excel (.xlsx) formatada com Escala, Operação Sábado, Pausas Seg–Sex e Control Desk"
               >
                 {downloadingExcel ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 ) : (
-                  <FileSpreadsheet className="h-3.5 w-3.5" />
+                  <FileSpreadsheet className="h-3.5 w-3.5 text-amber-200" />
                 )}
                 <span className="hidden sm:inline">
                   {downloadingExcel ? "Gerando Excel..." : "Baixar Excel (.xlsx)"}
@@ -1118,7 +1227,7 @@ export function EscalaApp() {
                   type="button"
                   onClick={() => void refreshFromBackend()}
                   title="Sincronizar com Supabase"
-                  className="rounded-xl border border-slate-200 bg-white p-2 text-slate-600 transition hover:bg-slate-50 hover:text-slate-900"
+                  className="rounded-xl border border-amber-300/70 bg-white p-2 text-stone-600 transition hover:bg-amber-50 hover:text-stone-900"
                 >
                   <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
                 </button>
@@ -1129,6 +1238,25 @@ export function EscalaApp() {
 
         {/* Page Body */}
         <main className="mx-auto w-full max-w-7xl flex-1 px-4 py-6 sm:px-6">
+          {currentUser.mustChangePassword && (
+            <div className="mb-5 flex flex-col items-start justify-between gap-2.5 rounded-2xl border border-amber-300 bg-gradient-to-r from-amber-50 via-[#fff9eb] to-amber-50/80 px-4 py-3 text-xs text-amber-950 shadow-sm sm:flex-row sm:items-center">
+              <div className="flex items-center gap-2.5">
+                <Sparkles className="h-4 w-4 shrink-0 text-amber-600" />
+                <span>
+                  <strong>Bem-vindo(a), {currentUser.displayName}!</strong> Você
+                  ainda está com a senha padrão. Defina sua senha secreta pessoal
+                  quando quiser.
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowPasswordModal(true)}
+                className="shrink-0 rounded-xl bg-gradient-to-r from-[#740001] to-[#b8860b] px-3.5 py-1.5 text-xs font-bold text-amber-50 shadow-sm transition hover:brightness-110"
+              >
+                Atualizar Minha Senha
+              </button>
+            </div>
+          )}
           {needsSeedInSupabase && mode === "supabase" && (
             <div className="mb-5 flex flex-col items-start justify-between gap-3 rounded-2xl border border-emerald-200 bg-emerald-50 p-4 text-xs text-emerald-950 sm:flex-row sm:items-center">
               <div className="flex items-center gap-2.5">
@@ -1369,10 +1497,21 @@ export function EscalaApp() {
         />
       )}
 
+      {showPasswordModal && (
+        <ChangePasswordModal
+          user={currentUser}
+          onClose={() => setShowPasswordModal(false)}
+          onUserUpdated={(updated) => {
+            onUserChange(updated);
+            showToast("Perfil / senha atualizados com sucesso!");
+          }}
+        />
+      )}
+
       {/* Toast flutuante */}
       {toast && (
-        <div className="fixed bottom-5 right-5 z-50 flex items-center gap-2 rounded-xl bg-navy-900 px-4 py-2.5 text-xs font-semibold text-white shadow-lg">
-          <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+        <div className="fixed bottom-5 right-5 z-50 flex items-center gap-2 rounded-xl border border-amber-400/45 bg-[#1a132b] px-4 py-2.5 text-xs font-semibold text-amber-50 shadow-xl">
+          <CheckCircle2 className="h-4 w-4 text-amber-300" />
           {toast}
         </div>
       )}

@@ -198,3 +198,28 @@ alter table public.employee_trainings enable row level security;
 
 create policy "public_all_employee_trainings" on public.employee_trainings
   for all to anon, authenticated using (true) with check (true);
+
+
+-- 10. Usuários de acesso e autenticação (Tema Harry Potter / Mapa do Maroto)
+create table if not exists public.app_users (
+  id text primary key,
+  username text not null unique,
+  display_name text not null,
+  password_hash text not null,
+  house text not null default 'gryffindor' check (house in ('gryffindor', 'slytherin', 'ravenclaw', 'hufflepuff')),
+  role_title text not null default 'Gestor de Operações',
+  must_change_password boolean not null default true,
+  active boolean not null default true,
+  last_login_at timestamptz,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+alter table public.app_users enable row level security;
+
+create policy "app_users_no_direct_access"
+  on public.app_users
+  for all
+  to anon, authenticated
+  using (false)
+  with check (false);

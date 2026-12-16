@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { unstable_noStore as noStore } from "next/cache";
 import ExcelJS from "exceljs";
 import { createNoStoreSupabaseClient } from "@/lib/supabase";
+import { getServerSessionUser } from "@/lib/authSession";
 import { createSeedWorkspaceState, INITIAL_WEEK_MONDAY } from "@/lib/seedData";
 import {
   ABSENCE_REASON_META,
@@ -264,6 +265,13 @@ async function fetchLiveData(): Promise<{
 
 export async function GET(request: NextRequest) {
   noStore();
+  const sessionUser = getServerSessionUser();
+  if (!sessionUser) {
+    return NextResponse.json(
+      { error: "Autenticação necessária para baixar a escala." },
+      { status: 401 }
+    );
+  }
   try {
     const weekParam = request.nextUrl.searchParams.get("week");
     const weekMonday =

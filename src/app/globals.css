@@ -5,21 +5,101 @@
 @layer base {
   body {
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    background-color: #f6f1e6;
+    background-image: radial-gradient(
+      rgba(184, 134, 11, 0.06) 1px,
+      transparent 0
+    );
+    background-size: 28px 28px;
   }
 }
 
-/* Scrollbar discreta para tabelas horizontais */
+/* Animações temáticas Harry Potter */
+@keyframes hpFloatCandle {
+  0%,
+  100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-14px);
+  }
+}
+
+@keyframes hpFlicker {
+  0%,
+  100% {
+    transform: scale(1) rotate(-1deg);
+    opacity: 0.95;
+  }
+  35% {
+    transform: scale(1.08, 0.94) rotate(2deg);
+    opacity: 1;
+  }
+  70% {
+    transform: scale(0.95, 1.06) rotate(-2deg);
+    opacity: 0.85;
+  }
+}
+
+@keyframes hpTwinkle {
+  0%,
+  100% {
+    opacity: 0.25;
+    transform: scale(0.85);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.3);
+  }
+}
+
+@keyframes hpShake {
+  0%,
+  100% {
+    transform: translateX(0);
+  }
+  20% {
+    transform: translateX(-7px);
+  }
+  40% {
+    transform: translateX(7px);
+  }
+  60% {
+    transform: translateX(-5px);
+  }
+  80% {
+    transform: translateX(5px);
+  }
+}
+
+.hp-float-candle {
+  animation: hpFloatCandle 5.5s ease-in-out infinite;
+}
+
+.hp-flicker {
+  animation: hpFlicker 1.9s ease-in-out infinite;
+}
+
+.hp-twinkle {
+  animation: hpTwinkle 3.4s ease-in-out infinite;
+}
+
+.hp-shake {
+  animation: hpShake 0.42s ease-in-out;
+}
+
+/* Scrollbar dourada discreta */
 ::-webkit-scrollbar {
   width: 7px;
   height: 7px;
 }
 ::-webkit-scrollbar-track {
-  background: #f1f5f9;
+  background: #efe7d6;
 }
 ::-webkit-scrollbar-thumb {
-  background: #cbd5e1;
+  background: #cbb68a;
   border-radius: 9999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #94a3b8;
+  background: #a58a54;
 }
