@@ -190,7 +190,7 @@ function extractStreamsFromPdf(pdfBuf: Buffer): Buffer[] {
     let dataEnd = eIdx;
     if (dataEnd > dataStart && pdfBuf[dataEnd - 1] === 10) dataEnd--;
     if (dataEnd > dataStart && pdfBuf[dataEnd - 1] === 13) dataEnd--;
-    streams.push(pdfBuf.subarray(dataStart, dataEnd));
+    streams.push(Buffer.from(pdfBuf.subarray(dataStart, dataEnd)));
     pos = eIdx + endMarker.length;
   }
   return streams;
@@ -518,8 +518,7 @@ export async function parseExcelTelephony(
   overrideCallType?: TelephonyCallType | "auto"
 ): Promise<ParsedTelephonyFileResult> {
   const wb = new ExcelJS.Workbook();
-  const arrayBuf = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) as ArrayBuffer;
-  await wb.xlsx.load(arrayBuf);
+  await wb.xlsx.load(buf as unknown as Parameters<typeof wb.xlsx.load>[0]);
   const ws = wb.worksheets[0];
   if (!ws) {
     throw new Error("A planilha Excel está vazia.");
@@ -530,7 +529,8 @@ export async function parseExcelTelephony(
 
   ws.eachRow((row, rowNumber) => {
     if (headerRowIdx !== -1) return;
-    const vals = (row.values as unknown[]).slice(1).map((v) => String(v ?? "").trim());
+    const rawVals = Array.isArray(row.values) ? row.values.slice(1) : [];
+    const vals = rawVals.map((v) => String(v ?? "").trim());
     const joined = normalizeHeader(vals.join(" "));
     if (
       (joined.includes("hora") || joined.includes("data")) &&
@@ -550,7 +550,8 @@ export async function parseExcelTelephony(
   const rawRows: unknown[][] = [];
   ws.eachRow((row, rowNumber) => {
     if (rowNumber <= headerRowIdx) return;
-    const vals = (row.values as unknown[]).slice(1).map((cell) => {
+    const rawVals = Array.isArray(row.values) ? row.values.slice(1) : [];
+    const vals = rawVals.map((cell) => {
       if (cell && typeof cell === "object" && "result" in (cell as Record<string, unknown>)) {
         return (cell as { result: unknown }).result;
       }
