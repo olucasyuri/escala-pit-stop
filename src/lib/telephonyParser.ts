@@ -1,4 +1,4 @@
-import zlib from "node:zlib";
+import zlib from "zlib";
 import ExcelJS from "exceljs";
 import type {
   TelephonyAgentCategory,

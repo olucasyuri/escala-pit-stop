@@ -1855,7 +1855,7 @@ export function EscalaApp({
 
           {activeTab === "telephony" && (
             <TelephonyMonitorTab
-              isManager={currentUser.isManager}
+              isManager={currentUser.isAdmin}
               settings={workspace.settings}
               onApplyRealDemandToSchedule={(wdDemand, satDemand) => {
                 handleChangeSettings({

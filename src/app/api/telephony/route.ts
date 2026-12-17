@@ -50,7 +50,7 @@ interface RawImportDbRow {
 
 export async function GET(request: NextRequest) {
   noStore();
-  const user = await getServerSessionUser();
+  const user = getServerSessionUser();
   if (!user) {
     return NextResponse.json({ error: "Não autenticado." }, { status: 401 });
   }
@@ -197,11 +197,11 @@ export async function GET(request: NextRequest) {
 
 export async function DELETE(request: NextRequest) {
   noStore();
-  const user = await getServerSessionUser();
+  const user = getServerSessionUser();
   if (!user) {
     return NextResponse.json({ error: "Não autenticado." }, { status: 401 });
   }
-  if (!user.isManager) {
+  if (!user.isAdmin) {
     return NextResponse.json(
       { error: "Apenas a gerência pode remover importações de telefonia." },
       { status: 403 }

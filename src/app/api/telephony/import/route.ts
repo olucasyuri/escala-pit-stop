@@ -14,7 +14,7 @@ const MAX_FILE_BYTES = 15 * 1024 * 1024; // 15 MB por arquivo
 
 export async function POST(request: NextRequest) {
   noStore();
-  const user = await getServerSessionUser();
+  const user = getServerSessionUser();
   if (!user) {
     return NextResponse.json({ error: "Não autenticado." }, { status: 401 });
   }

@@ -409,7 +409,7 @@ export function computeTelephonyAnalytics(params: {
     }
   }
   let recontactExtraCalls = 0;
-  for (const cnt of phoneDayCounts.values()) {
+  for (const cnt of Array.from(phoneDayCounts.values())) {
     if (cnt >= 2) recontactExtraCalls += cnt - 1;
   }
   const recontactRatePct =
@@ -422,7 +422,7 @@ export function computeTelephonyAnalytics(params: {
     }
   }
   let trulyLostCount = 0;
-  for (const k of abdPhoneDaySet) {
+  for (const k of Array.from(abdPhoneDaySet)) {
     if (!answeredPhoneDaySet.has(k)) trulyLostCount++;
   }
   const trulyLostClientsPerDay =
