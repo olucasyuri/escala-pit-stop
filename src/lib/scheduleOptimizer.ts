@@ -26,6 +26,7 @@ export interface ShiftSuggestionItem {
   changedWeekday: boolean;
   changedSaturday: boolean;
   reason: string;
+  constraintTag?: string;
   currentPauses: PauseBlock[];
   suggestedPausesForCurrentShift: PauseBlock[];
   suggestedPausesForNewShift: PauseBlock[];
@@ -66,6 +67,11 @@ export interface ScheduleOptimizationPlan {
     suggestedPeakMaxSimultaneousPauses: number;
     currentPeakPauseMinutes: number;
     suggestedPeakPauseMinutes: number;
+    currentOverlapMinutesAllDay: number;
+    suggestedOverlapMinutesAllDay: number;
+    currentMaxSimultaneousAllDay: number;
+    suggestedMaxSimultaneousAllDay: number;
+    nr17Compliant: boolean;
   };
   lunchSuggestion: ManagementLunchSuggestion;
 }
@@ -84,8 +90,14 @@ export interface AgentCoachingInsight {
 }
 
 const MORNING_CANDIDATES = ["07:00", "07:30", "08:00", "08:30", "09:00"];
-const AFTERNOON_CANDIDATES = ["09:48", "10:00", "10:30", "10:48", "11:08", "11:48"];
+const AFTERNOON_MID_CANDIDATES = ["09:48", "10:00", "10:30", "10:48", "11:08"];
 const INTERN_CANDIDATES = ["07:00", "07:30", "08:00"];
+
+// Restrições operacionais da gestão:
+// - Fechamento 19:00 (11:48-19:00): apenas Fábio, Nanda e Marlisson
+// - Maria Fernanda: faculdade à noite (saída máxima 18:20)
+const FIXED_CLOSERS_19 = new Set(["fabio", "nanda", "marlisson"]);
+const COLLEGE_MAX_1820 = new Set(["mariafernanda"]);
 
 function normalizeKey(name: string): string {
   return name
@@ -161,7 +173,11 @@ function buildOptimizedPausesForAgents(
   hourlyWeights: Record<number, number>,
   peakHours: Set<number>
 ): Map<string, PauseBlock[]> {
-  // Ordena por início de turno para escalonamento em cascata limpo
+  // NR-17 Anexo II (Teleatendimento):
+  // - 2 pausas de 10 min contínuos + 1 intervalo de 20 min contínuos (ou 15 min estagiário 6h)
+  // - TODA pausa deve iniciar após os primeiros 60 min e encerrar antes dos últimos 60 min da jornada
+  // - Espaçamento mínimo de trabalho entre pausas consecutivas (>= 35 min)
+  // - Objetivo: ZERO choque de pausas no mesmo minuto ao longo de todo o expediente
   const sorted = [...entries].sort((a, b) => {
     const da = timeToMinutes(a.start);
     const db = timeToMinutes(b.start);
@@ -169,98 +185,293 @@ function buildOptimizedPausesForAgents(
     return a.agentId.localeCompare(b.agentId);
   });
 
-  // Mapa de quantos operadores estão em pausa em cada minuto do dia (0..1439)
-  const pauseLoad = new Array<number>(1440).fill(0);
-  const result = new Map<string, PauseBlock[]>();
+  type BlockKind = "intern" | "p1" | "lanche" | "p2";
+  interface SolverBlock {
+    agentId: string;
+    kind: BlockKind;
+    dur: number;
+    start: number;
+  }
 
-  const pickBestSlot = (
-    minStart: number,
-    maxStart: number,
-    duration: number
-  ): number => {
-    let bestStart = minStart;
-    let bestScore = Number.POSITIVE_INFINITY;
+  const MIN_GAP = 35;
+  const info = new Map<
+    string,
+    { sMin: number; eMin: number; period: CallCenterAgent["period"]; daily: number }
+  >();
+  const blocks: SolverBlock[] = [];
+  const idxByAgent = new Map<string, number[]>();
 
-    const clampedMin = Math.max(0, Math.round(minStart / 5) * 5);
-    const clampedMax = Math.max(clampedMin, Math.floor(maxStart / 5) * 5);
+  for (const e of sorted) {
+    const sMin = timeToMinutes(e.start);
+    const eMin = Math.max(sMin + 180, timeToMinutes(e.end));
+    info.set(e.agentId, { sMin, eMin, period: e.period, daily: e.dailyMinutes });
 
-    for (let s = clampedMin; s <= clampedMax; s += 5) {
-      let score = 0;
-      for (let m = s; m < s + duration && m < 1440; m++) {
-        const hour = Math.floor(m / 60);
-        const w = hourlyWeights[hour] ?? 5;
-        const load = pauseLoad[m];
-        const isPeak = peakHours.has(hour);
-        // Penalização severa contra colisões simultâneas nos horários de pico
-        const collisionPenalty =
-          load === 0 ? 0 : load === 1 ? (isPeak ? 180 : 50) : 400 * load;
-        score += w + collisionPenalty;
+    if (e.period === "estagiário" || e.dailyMinutes <= 360) {
+      const idx = blocks.length;
+      idxByAgent.set(e.agentId, [idx]);
+      blocks.push({ agentId: e.agentId, kind: "intern", dur: 15, start: sMin + 60 });
+    } else {
+      const i0 = blocks.length;
+      idxByAgent.set(e.agentId, [i0, i0 + 1, i0 + 2]);
+      blocks.push({ agentId: e.agentId, kind: "p1", dur: 10, start: sMin + 60 });
+      blocks.push({ agentId: e.agentId, kind: "lanche", dur: 20, start: sMin + 120 });
+      blocks.push({ agentId: e.agentId, kind: "p2", dur: 10, start: Math.max(sMin + 180, eMin - 70) });
+    }
+  }
+
+  const occ: Set<number>[] = Array.from({ length: 1440 }, () => new Set<number>());
+
+  const place = (bi: number, s: number) => {
+    blocks[bi].start = s;
+    const end = Math.min(1440, s + blocks[bi].dur);
+    for (let m = s; m < end; m++) {
+      occ[m].add(bi);
+    }
+  };
+
+  const unplace = (bi: number) => {
+    const s = blocks[bi].start;
+    const end = Math.min(1440, s + blocks[bi].dur);
+    for (let m = s; m < end; m++) {
+      occ[m].delete(bi);
+    }
+  };
+
+  const getBounds = (bi: number): [number, number] => {
+    const blk = blocks[bi];
+    const ag = info.get(blk.agentId)!;
+    const inds = idxByAgent.get(blk.agentId)!;
+    if (blk.kind === "intern") {
+      return [ag.sMin + 60, Math.max(ag.sMin + 60, ag.eMin - 60 - blk.dur)];
+    }
+    const p1Start = blocks[inds[0]].start;
+    const lsStart = blocks[inds[1]].start;
+    const p2Start = blocks[inds[2]].start;
+    if (blk.kind === "p1") {
+      const mn = ag.sMin + 60;
+      const mx = Math.max(mn, Math.min(ag.eMin - 60 - blk.dur, lsStart - MIN_GAP - blk.dur));
+      return [mn, mx];
+    }
+    if (blk.kind === "lanche") {
+      const mn = Math.max(ag.sMin + 60, p1Start + 10 + MIN_GAP);
+      const mx = Math.max(mn, Math.min(ag.eMin - 60 - blk.dur, p2Start - MIN_GAP - blk.dur));
+      return [mn, mx];
+    }
+    const mn = Math.max(ag.sMin + 60, lsStart + 20 + MIN_GAP);
+    const mx = Math.max(mn, ag.eMin - 60 - blk.dur);
+    return [mn, mx];
+  };
+
+  const slotCost = (s: number, dur: number): number => {
+    let cost = 0;
+    const end = Math.min(1440, s + dur);
+    for (let m = s; m < end; m++) {
+      const n = occ[m].size;
+      const hr = Math.floor(m / 60);
+      const w = hourlyWeights[hr] ?? 5;
+      if (n === 0) {
+        cost += w;
+      } else if (n === 1) {
+        cost += (peakHours.has(hr) ? 12000 : 6000) + w;
+      } else {
+        cost += 50000 * n + w;
       }
-      if (score < bestScore) {
-        bestScore = score;
+    }
+    return cost;
+  };
+
+  const bestSlotForRange = (mn: number, mx: number, dur: number): { start: number; cost: number } => {
+    let cmin = Math.ceil(mn / 5) * 5;
+    let cmax = Math.floor(mx / 5) * 5;
+    if (cmax < cmin) {
+      cmin = mn;
+      cmax = mx;
+    }
+    let bestStart = cmin;
+    let bestCost = Number.POSITIVE_INFINITY;
+    for (let s = cmin; s <= cmax; s += 5) {
+      const sc = slotCost(s, dur);
+      if (sc < bestCost) {
+        bestCost = sc;
         bestStart = s;
       }
     }
-
-    for (let m = bestStart; m < bestStart + duration && m < 1440; m++) {
-      pauseLoad[m] += 1;
-    }
-    return bestStart;
+    return { start: bestStart, cost: bestCost };
   };
 
-  for (const entry of sorted) {
-    const startMin = timeToMinutes(entry.start);
-    const endMin = timeToMinutes(entry.end);
-    const span = Math.max(120, endMin - startMin);
+  // Fase 1: Alocação inicial (maiores blocos primeiro: Estágio 15m e Lanche 20m, depois P1 e P2)
+  const kindOrder: BlockKind[] = ["intern", "lanche", "p1", "p2"];
+  for (const kind of kindOrder) {
+    for (let bi = 0; bi < blocks.length; bi++) {
+      if (blocks[bi].kind !== kind) continue;
+      const blk = blocks[bi];
+      const ag = info.get(blk.agentId)!;
+      const inds = idxByAgent.get(blk.agentId)!;
+      let mn = ag.sMin + 60;
+      let mx = ag.eMin - 60 - blk.dur;
+      if (kind === "lanche") {
+        mn = ag.sMin + 60 + 10 + MIN_GAP;
+        mx = Math.max(mn, ag.eMin - 60 - 10 - MIN_GAP - 20);
+      } else if (kind === "p1") {
+        mx = Math.max(mn, blocks[inds[1]].start - MIN_GAP - 10);
+      } else if (kind === "p2") {
+        mn = blocks[inds[1]].start + 20 + MIN_GAP;
+        mx = Math.max(mn, ag.eMin - 70);
+      }
+      const best = bestSlotForRange(mn, mx, blk.dur);
+      place(bi, best.start);
+    }
+  }
 
-    if (entry.period === "estagiário" || entry.dailyMinutes <= 360) {
-      const pStart = pickBestSlot(startMin + 120, endMin - 80, 15);
-      result.set(entry.agentId, [
-        {
-          label: "Pausa Estágio (15m)",
-          startMinuteOffset: Math.max(30, pStart - startMin),
-          durationMinutes: 15,
-        },
-      ]);
-      continue;
+  // Fase 2: Refinamento coordenado individual
+  for (let pass = 0; pass < 8; pass++) {
+    let changed = false;
+    for (let bi = 0; bi < blocks.length; bi++) {
+      const oldS = blocks[bi].start;
+      unplace(bi);
+      const [mn, mx] = getBounds(bi);
+      const best = bestSlotForRange(mn, mx, blocks[bi].dur);
+      place(bi, best.start);
+      if (best.start !== oldS) changed = true;
+    }
+    if (!changed) break;
+  }
+
+  // Fase 3: Cadeia de realocação (profundidade <= 7, orçamento limitado) para ZERAR qualquer choque restante
+  const hasCollision = (bi: number): boolean => {
+    const s = blocks[bi].start;
+    const end = Math.min(1440, s + blocks[bi].dur);
+    for (let m = s; m < end; m++) {
+      if (occ[m].size > 1) return true;
+    }
+    return false;
+  };
+
+  const tryPlaceZeroCollision = (
+    bi: number,
+    depth: number,
+    visited: Set<number>,
+    budget: { left: number }
+  ): boolean => {
+    if (budget.left <= 0) return false;
+    budget.left -= 1;
+
+    const [mn, mx] = getBounds(bi);
+    const dur = blocks[bi].dur;
+    let cmin = Math.ceil(mn / 5) * 5;
+    let cmax = Math.floor(mx / 5) * 5;
+    if (cmax < cmin) {
+      cmin = mn;
+      cmax = mx;
     }
 
-    // NR-17 (10-20-10) com prioridade para alocar Lanche (20m) nas janelas calmas (12h-13h)
-    const lancheStart = pickBestSlot(
-      startMin + Math.round(span * 0.38),
-      Math.min(endMin - 115, startMin + Math.round(span * 0.68)),
-      20
-    );
-    const p1Start = pickBestSlot(
-      startMin + 60,
-      Math.max(startMin + 65, Math.min(startMin + 165, lancheStart - 45)),
-      10
-    );
-    const p2Start = pickBestSlot(
-      Math.max(lancheStart + 55, startMin + 275),
-      Math.max(lancheStart + 60, endMin - 40),
-      10
-    );
+    const candidates: Array<{ nb: number; wsum: number; s: number; blocker: number }> = [];
+    for (let s = cmin; s <= cmax; s += 5) {
+      const blockers = new Set<number>();
+      let wsum = 0;
+      const end = Math.min(1440, s + dur);
+      for (let m = s; m < end; m++) {
+        for (const other of Array.from(occ[m])) {
+          blockers.add(other);
+        }
+        wsum += hourlyWeights[Math.floor(m / 60)] ?? 5;
+      }
+      if (blockers.size === 0) {
+        candidates.push({ nb: 0, wsum, s, blocker: -1 });
+      } else if (depth > 0 && blockers.size === 1) {
+        const bj = Array.from(blockers)[0];
+        if (!visited.has(bj)) {
+          candidates.push({ nb: 1, wsum, s, blocker: bj });
+        }
+      }
+    }
 
-    const blocks: PauseBlock[] = [
-      {
-        label: "Pausa 1 (10m)",
-        startMinuteOffset: Math.max(40, p1Start - startMin),
-        durationMinutes: 10,
-      },
-      {
-        label: "Lanche (20m)",
-        startMinuteOffset: Math.max(120, lancheStart - startMin),
-        durationMinutes: 20,
-      },
-      {
-        label: "Pausa 2 (10m)",
-        startMinuteOffset: Math.max(220, p2Start - startMin),
-        durationMinutes: 10,
-      },
-    ].sort((a, b) => a.startMinuteOffset - b.startMinuteOffset);
+    candidates.sort((a, b) => (a.nb !== b.nb ? a.nb - b.nb : a.wsum - b.wsum));
 
-    result.set(entry.agentId, blocks);
+    for (const cand of candidates) {
+      if (cand.nb === 0) {
+        place(bi, cand.s);
+        return true;
+      }
+      const bj = cand.blocker;
+      const oldSj = blocks[bj].start;
+      unplace(bj);
+      place(bi, cand.s);
+      visited.add(bj);
+      if (tryPlaceZeroCollision(bj, depth - 1, visited, budget)) {
+        return true;
+      }
+      visited.delete(bj);
+      unplace(bi);
+      place(bj, oldSj);
+    }
+
+    return false;
+  };
+
+  for (let round = 0; round < 15; round++) {
+    const colliding: number[] = [];
+    for (let bi = 0; bi < blocks.length; bi++) {
+      if (hasCollision(bi)) colliding.push(bi);
+    }
+    if (colliding.length === 0) break;
+
+    let anyFixed = false;
+    for (const bi of colliding) {
+      if (!hasCollision(bi)) continue;
+      const oldS = blocks[bi].start;
+      unplace(bi);
+      const ok = tryPlaceZeroCollision(bi, 7, new Set([bi]), { left: 2500 });
+      if (ok) {
+        anyFixed = true;
+      } else {
+        place(bi, oldS);
+      }
+    }
+    if (!anyFixed) break;
+  }
+
+  // Fase 4: Polimento de peso de pico SEM introduzir nenhum choque
+  for (let pass = 0; pass < 4; pass++) {
+    let changed = false;
+    for (let bi = 0; bi < blocks.length; bi++) {
+      const oldS = blocks[bi].start;
+      unplace(bi);
+      const [mn, mx] = getBounds(bi);
+      const best = bestSlotForRange(mn, mx, blocks[bi].dur);
+      if (best.cost < 5000) {
+        place(bi, best.start);
+        if (best.start !== oldS) changed = true;
+      } else {
+        place(bi, oldS);
+      }
+    }
+    if (!changed) break;
+  }
+
+  const result = new Map<string, PauseBlock[]>();
+  for (const e of sorted) {
+    const ag = info.get(e.agentId)!;
+    const inds = idxByAgent.get(e.agentId)!;
+    const agentBlocks: PauseBlock[] = inds
+      .map((bi) => {
+        const blk = blocks[bi];
+        const label =
+          blk.kind === "intern"
+            ? "Pausa Estágio (15m)"
+            : blk.kind === "p1"
+              ? "Pausa 1 (10m)"
+              : blk.kind === "lanche"
+                ? "Lanche (20m)"
+                : "Pausa 2 (10m)";
+        return {
+          label,
+          startMinuteOffset: Math.max(60, blk.start - ag.sMin),
+          durationMinutes: blk.dur,
+        };
+      })
+      .sort((a, b) => a.startMinuteOffset - b.startMinuteOffset);
+    result.set(e.agentId, agentBlocks);
   }
 
   return result;
@@ -273,17 +484,33 @@ function measurePauseStats(
   perHourPauses: Record<number, number>;
   maxSimultaneousPeak: number;
   totalPeakPauseMinutes: number;
+  overlapMinutesAllDay: number;
+  maxSimultaneousAllDay: number;
+  nr17Compliant: boolean;
 } {
   const perMinute = new Array<number>(1440).fill(0);
   const perHourPauses: Record<number, number> = {};
   for (const h of OPERATING_HOURS) perHourPauses[h] = 0;
+  let nr17Compliant = true;
 
   for (const e of entries) {
     const sMin = timeToMinutes(e.start);
     const eMin = timeToMinutes(e.end);
-    for (const p of e.pauses) {
+    let prevEnd = -1;
+    const sortedPauses = [...e.pauses].sort(
+      (a, b) => a.startMinuteOffset - b.startMinuteOffset
+    );
+    for (const p of sortedPauses) {
       const ps = Math.max(sMin, sMin + p.startMinuteOffset);
       const pe = Math.min(eMin, ps + p.durationMinutes);
+      if (ps - sMin < 60 || eMin - pe < 60) {
+        nr17Compliant = false;
+      }
+      if (prevEnd >= 0 && ps - prevEnd < 30) {
+        nr17Compliant = false;
+      }
+      prevEnd = pe;
+
       const touchedHours = new Set<number>();
       for (let m = ps; m < pe && m < 1440; m++) {
         perMinute[m] += 1;
@@ -304,7 +531,21 @@ function measurePauseStats(
     }
   }
 
-  return { perHourPauses, maxSimultaneousPeak, totalPeakPauseMinutes };
+  let overlapMinutesAllDay = 0;
+  let maxSimultaneousAllDay = 0;
+  for (let m = 0; m < 1440; m++) {
+    if (perMinute[m] > maxSimultaneousAllDay) maxSimultaneousAllDay = perMinute[m];
+    if (perMinute[m] > 1) overlapMinutesAllDay += 1;
+  }
+
+  return {
+    perHourPauses,
+    maxSimultaneousPeak,
+    totalPeakPauseMinutes,
+    overlapMinutesAllDay,
+    maxSimultaneousAllDay,
+    nr17Compliant,
+  };
 }
 
 function computeLunchSuggestion(hourly: TelephonyHourlyStat[]): ManagementLunchSuggestion {
@@ -417,29 +658,37 @@ export function buildScheduleOptimizationPlan(
   };
 
   // Otimização global iterativa (coordinate descent) partindo da escala atual:
-  // enxerga manhã + tarde simultaneamente e só move quem realmente melhora a curva global
+  // - Mantém Fábio, Nanda e Marlisson fixos no fechamento 11:48–19:00 (3 fechadores)
+  // - Bloqueia Maria Fernanda (faculdade) e demais da tarde intermediária para sair até no máximo 18:20
   const assignedStart = new Map<string, string>(
-    voiceAgents.map((a) => [a.id, a.defaultStart])
+    voiceAgents.map((a) => {
+      const nk = normalizeKey(a.name);
+      if (FIXED_CLOSERS_19.has(nk)) return [a.id, "11:48"];
+      if (COLLEGE_MAX_1820.has(nk) && timeToMinutes(a.defaultStart) + a.dailyMinutes > 18 * 60 + 20) {
+        return [a.id, "11:08"];
+      }
+      return [a.id, a.defaultStart];
+    })
   );
 
   const minOpenersRequired = Math.min(
     2,
     voiceAgents.filter((a) => a.period !== "tarde").length
   );
-  const minClosersRequired = Math.min(
-    2,
-    voiceAgents.filter((a) => a.period === "tarde").length
-  );
 
   for (let pass = 0; pass < 4; pass++) {
     let improvedAny = false;
     for (const ag of voiceAgents) {
+      const nk = normalizeKey(ag.name);
+      // Os 3 fechadores fixos (Fábio, Nanda, Marlisson) ficam travados em 11:48–19:00
+      if (FIXED_CLOSERS_19.has(nk)) continue;
+
       const candidates =
         ag.period === "estagiário"
           ? INTERN_CANDIDATES
           : ag.period === "manhã"
             ? MORNING_CANDIDATES
-            : AFTERNOON_CANDIDATES;
+            : AFTERNOON_MID_CANDIDATES;
 
       const currentC = assignedStart.get(ag.id) ?? ag.defaultStart;
       let bestC = currentC;
@@ -447,17 +696,19 @@ export function buildScheduleOptimizationPlan(
 
       for (const c of candidates) {
         if (c === currentC) continue;
+        // Garantia explícita: Maria Fernanda nunca ultrapassa 18:20 (faculdade)
+        if (COLLEGE_MAX_1820.has(nk) && timeToMinutes(c) + ag.dailyMinutes > 18 * 60 + 20) {
+          continue;
+        }
         assignedStart.set(ag.id, c);
 
         let openers07 = 0;
-        let closers19 = 0;
         for (const a of voiceAgents) {
           const st = assignedStart.get(a.id) ?? a.defaultStart;
           if (st === "07:00") openers07 += 1;
-          if (timeToMinutes(st) + a.dailyMinutes >= 19 * 60) closers19 += 1;
         }
 
-        if (openers07 >= minOpenersRequired && closers19 >= minClosersRequired) {
+        if (openers07 >= minOpenersRequired) {
           const sc = scoreSchedule(assignedStart);
           if (sc < bestScore - 1e-6) {
             bestScore = sc;
@@ -595,17 +846,26 @@ export function buildScheduleOptimizationPlan(
       hourlyWd.find((x) => x.hour === 11)?.abandonRate ?? 0
     );
 
-    let reason = "Horário já bem posicionado nos picos da Central; apenas escalonamento fino das pausas 10-20-10.";
+    const nk = normalizeKey(ag.name);
+    const constraintTag = FIXED_CLOSERS_19.has(nk)
+      ? "Fechamento 19h"
+      : COLLEGE_MAX_1820.has(nk)
+        ? "Faculdade ≤18:20"
+        : undefined;
+
+    let reason = FIXED_CLOSERS_19.has(nk)
+      ? "Mantido no trio de fechamento até 19:00 (Fábio, Nanda e Marlisson) com pausas NR-17 sem choque."
+      : "Horário já bem posicionado nos picos da Central; apenas escalonamento NR-17 sem choque de pausas.";
     if (changedWeekday) {
       const diffMin = timeToMinutes(sugStart) - timeToMinutes(ag.defaultStart);
-      if (ag.period === "tarde" && diffMin < 0) {
+      if (COLLEGE_MAX_1820.has(nk)) {
+        reason = `Antecipa para ${sugStart}–${sugEnd} (respeita aula na faculdade saindo antes das 18:20) e reforça o pico das 10h–11h (${peakMorningAbd.toFixed(0)}% abandono).`;
+      } else if (ag.period === "tarde" && diffMin < 0) {
         reason = `Antecipa entrada para ${sugStart}–${sugEnd} para reforçar o pico crítico das 10h–11h (${peakMorningAbd.toFixed(0)}% abandono).`;
       } else if (ag.period === "manhã" && diffMin > 0) {
         reason = `Desloca início para ${sugStart}–${sugEnd} (07h tem só ~${h7Demand.toFixed(1)} lig./h) e segura o pico da tarde às 15h.`;
       } else if (ag.period === "manhã" && diffMin < 0) {
         reason = `Cobre abertura 07h–08h e pico 09h–11h mantendo 2 operadores fixos na abertura.`;
-      } else if (ag.period === "tarde" && diffMin > 0) {
-        reason = `Garante fechamento da operação até ${sugEnd} sem queda de cobertura às 17h–18h.`;
       } else {
         reason = `Ajuste de janela (${sugStart}–${sugEnd}) alinhado à curva real de demanda (≥10s).`;
       }
@@ -626,6 +886,7 @@ export function buildScheduleOptimizationPlan(
       changedWeekday,
       changedSaturday,
       reason,
+      constraintTag,
       currentPauses: ag.pauses,
       suggestedPausesForCurrentShift: pausesForCurrent.get(ag.id) ?? ag.pauses,
       suggestedPausesForNewShift: pausesForNew.get(ag.id) ?? ag.pauses,
@@ -649,6 +910,11 @@ export function buildScheduleOptimizationPlan(
       suggestedPeakMaxSimultaneousPauses: suggestedPauseMetrics.maxSimultaneousPeak,
       currentPeakPauseMinutes: currentPauseMetrics.totalPeakPauseMinutes,
       suggestedPeakPauseMinutes: suggestedPauseMetrics.totalPeakPauseMinutes,
+      currentOverlapMinutesAllDay: currentPauseMetrics.overlapMinutesAllDay,
+      suggestedOverlapMinutesAllDay: suggestedPauseMetrics.overlapMinutesAllDay,
+      currentMaxSimultaneousAllDay: currentPauseMetrics.maxSimultaneousAllDay,
+      suggestedMaxSimultaneousAllDay: suggestedPauseMetrics.maxSimultaneousAllDay,
+      nr17Compliant: suggestedPauseMetrics.nr17Compliant,
     },
     lunchSuggestion: computeLunchSuggestion(hourlyWd),
   };

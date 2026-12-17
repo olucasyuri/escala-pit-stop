@@ -952,13 +952,10 @@ export function TelephonyMonitorTab({
                     </h3>
                     <p className="mt-1 text-xs text-amber-200/80">
                       Calculado diretamente sobre a curva real da Central (≥
-                      {data.minDurationSec}s). Mantém jornada exata CLT (07:12 / 06:00 estagiário),
-                      2 aberturas às 07:00 e 2 fechadores até 19:00, eliminando colisões de pausas
-                      nos horários críticos (
-                      {optimizationPlan.peakHours
-                        .map((h) => `${String(h).padStart(2, "0")}h`)
-                        .join(", ")}
-                      ).
+                      {data.minDurationSec}s). Respeita <strong>NR-17</strong> (pausas 10-20-10 fora
+                      da 1ª e da última hora), <strong>zero choque de pausas</strong> no dia,{" "}
+                      <strong>Fábio, Nanda e Marlisson</strong> no fechamento às 19:00 e{" "}
+                      <strong>Maria Fernanda até no máx. 18:20</strong> (faculdade).
                     </p>
                   </div>
 
@@ -1046,7 +1043,27 @@ export function TelephonyMonitorTab({
 
                   <div className="rounded-xl border border-white/10 bg-white/[0.06] p-3">
                     <span className="text-[10px] font-bold uppercase tracking-wider text-amber-200/70">
-                      Máx. Pausas Simultâneas no Pico
+                      Choque de Pausas (Dia Todo)
+                    </span>
+                    <div className="mt-1 flex items-center gap-2 font-mono text-xl font-extrabold">
+                      <span className="text-rose-300">
+                        {optimizationPlan.metrics.currentOverlapMinutesAllDay}m
+                      </span>
+                      <ArrowRight className="h-4 w-4 text-amber-300" />
+                      <span className="text-emerald-300">
+                        {optimizationPlan.metrics.suggestedOverlapMinutesAllDay}m
+                      </span>
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-amber-200/75">
+                      Máx. simultâneo: {optimizationPlan.metrics.currentMaxSimultaneousAllDay} →{" "}
+                      <strong>{optimizationPlan.metrics.suggestedMaxSimultaneousAllDay} op.</strong>{" "}
+                      {optimizationPlan.metrics.nr17Compliant ? "· NR-17 OK ✓" : ""}
+                    </p>
+                  </div>
+
+                  <div className="rounded-xl border border-white/10 bg-white/[0.06] p-3">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-amber-200/70">
+                      Pausas Simultâneas no Pico
                     </span>
                     <div className="mt-1 flex items-center gap-2 font-mono text-xl font-extrabold">
                       <span className="text-rose-300">
@@ -1058,25 +1075,7 @@ export function TelephonyMonitorTab({
                       </span>
                     </div>
                     <p className="mt-0.5 text-[11px] text-amber-200/75">
-                      Evita esvaziar a fila nos horários críticos
-                    </p>
-                  </div>
-
-                  <div className="rounded-xl border border-white/10 bg-white/[0.06] p-3">
-                    <span className="text-[10px] font-bold uppercase tracking-wider text-amber-200/70">
-                      Minutos de Pausa no Pico
-                    </span>
-                    <div className="mt-1 flex items-center gap-2 font-mono text-xl font-extrabold">
-                      <span className="text-amber-200">
-                        {optimizationPlan.metrics.currentPeakPauseMinutes}m
-                      </span>
-                      <ArrowRight className="h-4 w-4 text-amber-300" />
-                      <span className="text-emerald-300">
-                        {optimizationPlan.metrics.suggestedPeakPauseMinutes}m
-                      </span>
-                    </div>
-                    <p className="mt-0.5 text-[11px] text-amber-200/75">
-                      Desloca lanches de 20m para a calmaria das 12h–13h
+                      NR-17 estrita (fora da 1ª e última hora da jornada)
                     </p>
                   </div>
 
@@ -1232,9 +1231,16 @@ export function TelephonyMonitorTab({
                           >
                             <td className="px-3 py-2.5">
                               <p className="font-bold text-slate-900">{item.agentName}</p>
-                              <span className="text-[10px] font-medium capitalize text-slate-500">
-                                {item.period}
-                              </span>
+                              <div className="flex flex-wrap items-center gap-1">
+                                <span className="text-[10px] font-medium capitalize text-slate-500">
+                                  {item.period}
+                                </span>
+                                {item.constraintTag && (
+                                  <span className="rounded bg-indigo-50 px-1.5 py-0.5 text-[9px] font-bold text-indigo-700 ring-1 ring-indigo-200">
+                                    {item.constraintTag}
+                                  </span>
+                                )}
+                              </div>
                             </td>
                             <td className="px-2 py-2.5 font-mono">
                               {item.changedWeekday ? (

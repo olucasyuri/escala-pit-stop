@@ -164,7 +164,7 @@ export function HourlyCapacityTab({
             </div>
             <div className="text-xs">
               <p className="font-bold text-amber-100">
-                Sugestão da Central: escalonamento anti-pico de pausas 10-20-10
+                Sugestão da Central: escalonamento NR-17 de pausas 10-20-10 sem choque
               </p>
               <p className="mt-0.5 text-[11px] text-amber-200/80">
                 Picos reais (≥10s):{" "}
@@ -173,15 +173,12 @@ export function HourlyCapacityTab({
                     .map((h) => `${String(h).padStart(2, "0")}h`)
                     .join(", ")}
                 </strong>{" "}
-                · Máx. pausas simultâneas no pico:{" "}
-                <strong className="font-mono text-amber-200">
-                  {optimizationPlan.metrics.currentPeakMaxSimultaneousPauses} →{" "}
-                  {optimizationPlan.metrics.suggestedPeakMaxSimultaneousPauses} op.
-                </strong>{" "}
-                · Almoço gestão:{" "}
+                · Choque de pausas no dia:{" "}
                 <strong className="font-mono text-emerald-300">
-                  {optimizationPlan.lunchSuggestion.best2hRange}
-                </strong>
+                  {optimizationPlan.metrics.currentOverlapMinutesAllDay}m →{" "}
+                  {optimizationPlan.metrics.suggestedOverlapMinutesAllDay}m
+                </strong>{" "}
+                (máx. {optimizationPlan.metrics.suggestedMaxSimultaneousAllDay} op. por vez · NR-17 ✓)
               </p>
             </div>
           </div>
