@@ -13,8 +13,10 @@ import {
   PhoneCall,
   RotateCcw,
   Sliders,
+  Sparkles,
   TrendingUp,
   UserMinus,
+  Utensils,
 } from "lucide-react";
 import {
   getAbsencePhase,
@@ -29,6 +31,9 @@ import type {
   TeamAnnouncement,
 } from "@/types/schedule";
 import { SEED_SETTINGS } from "@/lib/seedData";
+import { formatSecAsMmSs } from "@/lib/telephonyAnalytics";
+import type { ScheduleOptimizationPlan } from "@/lib/scheduleOptimizer";
+import type { TelephonyAnalyticsResponse } from "@/types/telephony";
 
 export type AppSectionId =
   | "overview"
@@ -51,8 +56,11 @@ interface OverviewAnalyticsTabProps {
   absences: TeamAbsence[];
   announcements: TeamAnnouncement[];
   trainings: EmployeeTraining[];
+  telephonyData?: TelephonyAnalyticsResponse | null;
+  optimizationPlan?: ScheduleOptimizationPlan | null;
   onChangeSettings: (next: AnalyticsSettings) => void;
   onNavigateTab: (tab: AppSectionId) => void;
+  onOpenOptimizer?: () => void;
   onSelectHourlyDay: (dayIndex: number) => void;
 }
 
@@ -62,8 +70,11 @@ export function OverviewAnalyticsTab({
   absences,
   announcements,
   trainings,
+  telephonyData,
+  optimizationPlan,
   onChangeSettings,
   onNavigateTab,
+  onOpenOptimizer,
   onSelectHourlyDay,
 }: OverviewAnalyticsTabProps) {
   const [todayIso, setTodayIso] = useState<string>(() => getTodayIso());
@@ -130,6 +141,18 @@ export function OverviewAnalyticsTab({
   }, [selectedDay]);
 
   const callsPerAgentHour = (60 / Math.max(1, settings.tmaMinutes)) * settings.occupancyRate;
+
+  const realHourlyMap = useMemo(() => {
+    const map = new Map<number, { totalAvg: number; abandonRate: number }>();
+    if (!telephonyData) return map;
+    const list = selectedDay.isSaturday
+      ? telephonyData.hourlySaturdays
+      : telephonyData.hourlyWeekdays;
+    for (const h of list) {
+      map.set(h.hour, { totalAvg: h.totalAvg, abandonRate: h.abandonRate });
+    }
+    return map;
+  }, [telephonyData, selectedDay.isSaturday]);
 
   // Contadores compactos para atalhos no rodapé
   const activeVacations = useMemo(
@@ -251,6 +274,113 @@ export function OverviewAnalyticsTab({
           </button>
         </div>
       </section>
+
+      {/* Faixa Central Telefônica — Dados Reais (≥10s) & Atalho de Otimização */}
+      {telephonyData && telephonyData.kpis.totalCalls > 0 && (
+        <section className="rounded-2xl border border-amber-300/70 bg-gradient-to-r from-[#171127] via-[#1f1635] to-[#171127] p-4 text-amber-50 shadow-sm">
+          <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+            <div className="flex items-center gap-2.5">
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-amber-400/40 bg-amber-400/15 text-amber-300">
+                <PhoneCall className="h-4 w-4" />
+              </div>
+              <div>
+                <p className="flex flex-wrap items-center gap-2 text-xs font-bold text-amber-100">
+                  Pulso Real da Central Telefônica (≥{telephonyData.minDurationSec}s)
+                  <span className="rounded-full bg-emerald-500/20 px-2 py-0.5 font-mono text-[10px] font-bold text-emerald-300">
+                    {telephonyData.kpis.totalCalls.toLocaleString("pt-BR")} lig. válidas
+                  </span>
+                </p>
+                <p className="text-[11px] text-amber-200/75">
+                  Toda a capacidade, pausas e sugestões da escala são guiadas por esta curva real.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {onOpenOptimizer && (
+                <button
+                  type="button"
+                  onClick={onOpenOptimizer}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-amber-400 to-amber-300 px-3.5 py-2 text-xs font-extrabold text-[#171127] shadow-sm transition hover:brightness-105"
+                >
+                  <Sparkles className="h-3.5 w-3.5" />
+                  Sugestões de Entradas &amp; Pausas
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => onNavigateTab("telephony")}
+                className="inline-flex items-center gap-1 rounded-xl border border-amber-300/35 bg-white/10 px-3 py-2 text-xs font-bold text-amber-100 transition hover:bg-white/20"
+              >
+                Abrir Central →
+              </button>
+            </div>
+          </div>
+
+          <div className="mt-3.5 grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-5">
+            <div className="rounded-xl border border-white/10 bg-white/[0.06] px-3 py-2">
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-amber-200/70">
+                Demanda Real/Dia
+              </span>
+              <p className="mt-0.5 font-mono text-base font-extrabold text-white">
+                {Math.round(telephonyData.kpis.avgWeekdayTotal)}{" "}
+                <span className="text-[11px] font-normal text-amber-200/70">
+                  ({Math.round(telephonyData.kpis.avgWeekdayAnswered)} atend.)
+                </span>
+              </p>
+            </div>
+            <div className="rounded-xl border border-white/10 bg-white/[0.06] px-3 py-2">
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-amber-200/70">
+                Abandono Real ≥10s
+              </span>
+              <p
+                className={`mt-0.5 font-mono text-base font-extrabold ${
+                  telephonyData.kpis.abandonRate >= 15
+                    ? "text-rose-300"
+                    : telephonyData.kpis.abandonRate >= 10
+                      ? "text-amber-300"
+                      : "text-emerald-300"
+                }`}
+              >
+                {telephonyData.kpis.abandonRate.toFixed(1)}%
+              </p>
+            </div>
+            <div className="rounded-xl border border-white/10 bg-white/[0.06] px-3 py-2">
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-amber-200/70">
+                TMA Real vs Meta
+              </span>
+              <p className="mt-0.5 font-mono text-base font-extrabold text-amber-200">
+                {formatSecAsMmSs(telephonyData.kpis.avgTmaSec)}{" "}
+                <span className="text-[11px] font-normal text-amber-200/70">
+                  / {settings.tmaMinutes}:00
+                </span>
+              </p>
+            </div>
+            <div className="rounded-xl border border-white/10 bg-white/[0.06] px-3 py-2">
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-amber-200/70">
+                Ocupação Real Voz
+              </span>
+              <p className="mt-0.5 font-mono text-base font-extrabold text-emerald-300">
+                {telephonyData.kpis.avgVoiceOccupancyPct.toFixed(1)}%
+              </p>
+            </div>
+            <div className="col-span-2 rounded-xl border border-emerald-400/30 bg-emerald-500/15 px-3 py-2 sm:col-span-1">
+              <span className="flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-emerald-200">
+                <Utensils className="h-3 w-3" />
+                Almoço Ideal Gestão
+              </span>
+              <p className="mt-0.5 font-mono text-sm font-extrabold text-emerald-100">
+                {optimizationPlan?.lunchSuggestion.best2hRange ?? "12:00 às 14:00"}
+              </p>
+              {optimizationPlan && (
+                <p className="text-[10px] text-emerald-200/80">
+                  Menor abandono ({optimizationPlan.lunchSuggestion.avgAbandonInWindow.toFixed(1)}%)
+                </p>
+              )}
+            </div>
+          </div>
+        </section>
+      )}
 
       {/* 4 KPIs Essenciais: Hora · Dia · Semana · Mês */}
       <section className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
@@ -425,13 +555,14 @@ export function OverviewAnalyticsTab({
                 );
                 const demandPct = Math.min(100, (slot.demandCalls / chartMaxCalls) * 100);
                 const isDeficit = slot.demandCalls > 0 && slot.balanceCalls < -0.1;
+                const realSlot = realHourlyMap.get(slot.hour);
 
                 return (
                   <div
                     key={slot.hour}
                     className="group relative flex h-full flex-1 flex-col items-center justify-end"
                   >
-                    <div className="pointer-events-none absolute -top-2 z-20 hidden w-44 -translate-y-full rounded-xl bg-slate-900 p-2.5 text-[11px] text-white shadow-lg group-hover:block">
+                    <div className="pointer-events-none absolute -top-2 z-20 hidden w-48 -translate-y-full rounded-xl bg-slate-900 p-2.5 text-[11px] text-white shadow-lg group-hover:block">
                       <p className="font-semibold text-slate-200">{slot.rangeLabel}</p>
                       <div className="mt-1 space-y-0.5 font-mono">
                         <p>Atendendo: {slot.attendingAtHalfHour} agentes</p>
@@ -439,6 +570,11 @@ export function OverviewAnalyticsTab({
                           Comporta: {slot.netCallsCapacity.toFixed(1)} lig.
                         </p>
                         <p>Meta: {slot.demandCalls} lig.</p>
+                        {realSlot && realSlot.totalAvg > 0 && (
+                          <p className="text-amber-300">
+                            Central: {realSlot.totalAvg.toFixed(1)} lig. ({realSlot.abandonRate.toFixed(0)}% abd.)
+                          </p>
+                        )}
                         <p
                           className={
                             slot.balanceCalls >= 0 ? "text-emerald-300" : "text-rose-300"
@@ -492,16 +628,34 @@ export function OverviewAnalyticsTab({
             </div>
 
             <div className="mt-2 flex gap-2 px-2">
-              {selectedDay.hourly.map((slot) => (
-                <div key={slot.hour} className="flex flex-1 flex-col items-center">
-                  <span className="font-mono text-xs font-bold text-slate-700">
-                    {slot.label}
-                  </span>
-                  <span className="text-[10px] text-slate-400">
-                    {slot.attendingAtHalfHour} ag.
-                  </span>
-                </div>
-              ))}
+              {selectedDay.hourly.map((slot) => {
+                const realSlot = realHourlyMap.get(slot.hour);
+                const isHighAbd = Boolean(realSlot && realSlot.totalAvg >= 3 && realSlot.abandonRate >= 17);
+                return (
+                  <div key={slot.hour} className="flex flex-1 flex-col items-center">
+                    <span className="font-mono text-xs font-bold text-slate-700">
+                      {slot.label}
+                    </span>
+                    <span className="text-[10px] text-slate-400">
+                      {slot.attendingAtHalfHour} ag.
+                    </span>
+                    {realSlot && realSlot.totalAvg >= 3 && (
+                      <span
+                        title="Taxa real de abandono na Central (≥10s) nesta faixa"
+                        className={`mt-0.5 rounded px-1 font-mono text-[9px] font-bold ${
+                          isHighAbd
+                            ? "bg-rose-100 text-rose-700"
+                            : realSlot.abandonRate < 7
+                              ? "bg-emerald-50 text-emerald-700"
+                              : "text-slate-400"
+                        }`}
+                      >
+                        {realSlot.abandonRate.toFixed(0)}% abd
+                      </span>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           </div>
         </div>

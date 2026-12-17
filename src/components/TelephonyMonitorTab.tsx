@@ -4,10 +4,12 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   Activity,
   AlertTriangle,
+  ArrowRight,
   BarChart3,
   Calendar,
   CheckCircle2,
   Clock,
+  Coffee,
   FileSpreadsheet,
   FileText,
   Filter,
@@ -21,34 +23,67 @@ import {
   TrendingUp,
   Upload,
   Users,
+  Utensils,
+  Wand2,
 } from "lucide-react";
 import { formatBrDate } from "@/lib/scheduleEngine";
 import { formatSecAsMmSs } from "@/lib/telephonyAnalytics";
+import {
+  formatPauseBlocksSummary,
+  type ScheduleOptimizationPlan,
+} from "@/lib/scheduleOptimizer";
 import type { AnalyticsSettings } from "@/types/schedule";
 import type { TelephonyAnalyticsResponse } from "@/types/telephony";
 
-type SubView = "overview" | "agents" | "forecast" | "imports";
+export type TelephonySubView =
+  | "overview"
+  | "optimizer"
+  | "agents"
+  | "forecast"
+  | "imports";
 
 interface TelephonyMonitorTabProps {
   isManager: boolean;
   settings: AnalyticsSettings;
+  initialSubView?: TelephonySubView;
+  optimizationPlan?: ScheduleOptimizationPlan | null;
+  applyingOptimization?: boolean;
   onApplyRealDemandToSchedule: (
     weekdayDemand: Record<number, number>,
     saturdayDemand: Record<number, number>
   ) => void;
+  onApplyOptimizationAll?: (
+    scope: "pauses_only" | "shifts_and_pauses" | "saturday_only"
+  ) => Promise<void>;
+  onApplyOptimizationSingle?: (
+    agentId: string,
+    scope: "pauses_only" | "shift_and_pauses" | "saturday_only"
+  ) => Promise<void>;
+  onDataMutated?: () => void;
   onToast: (message: string) => void;
 }
 
 export function TelephonyMonitorTab({
   isManager,
   settings,
+  initialSubView = "overview",
+  optimizationPlan,
+  applyingOptimization = false,
   onApplyRealDemandToSchedule,
+  onApplyOptimizationAll,
+  onApplyOptimizationSingle,
+  onDataMutated,
   onToast,
 }: TelephonyMonitorTabProps) {
   const [data, setData] = useState<TelephonyAnalyticsResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [subView, setSubView] = useState<SubView>("overview");
+  const [subView, setSubView] = useState<TelephonySubView>(initialSubView);
+  const [applyingSingleId, setApplyingSingleId] = useState<string | null>(null);
+
+  useEffect(() => {
+    setSubView(initialSubView);
+  }, [initialSubView]);
 
   // Filtros
   const [dateFrom, setDateFrom] = useState<string>("");
@@ -122,6 +157,7 @@ export function TelephonyMonitorTab({
           `Importado! ${json.validRowsGe10.toLocaleString("pt-BR")} chamadas válidas (≥10s) · ${json.shortRowsLt10} curtas (<10s) filtradas.`
         );
         await fetchAnalytics();
+        onDataMutated?.();
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Falha no upload.";
@@ -152,6 +188,7 @@ export function TelephonyMonitorTab({
       } else {
         onToast(`Importação "${fileName}" removida.`);
         await fetchAnalytics();
+        onDataMutated?.();
       }
     } finally {
       setDeletingImportId(null);
@@ -304,6 +341,7 @@ export function TelephonyMonitorTab({
             {(
               [
                 { id: "overview", label: "Visão Geral & Hora a Hora", icon: BarChart3 },
+                { id: "optimizer", label: "Otimizador (Entradas & Pausas)", icon: Wand2 },
                 { id: "agents", label: "Produtividade & Rejeições", icon: Users },
                 { id: "forecast", label: "Previsão Futura", icon: TrendingUp },
                 {
@@ -663,6 +701,15 @@ export function TelephonyMonitorTab({
                       <Sparkles className="h-3.5 w-3.5" />
                       Aplicar Curva Real na Escala
                     </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setSubView("optimizer")}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-navy-900 px-3 py-1.5 text-xs font-bold text-amber-200 transition hover:bg-navy-800"
+                    >
+                      <Wand2 className="h-3.5 w-3.5" />
+                      Sugerir Entradas &amp; Pausas
+                    </button>
                   </div>
                 </div>
 
@@ -892,7 +939,399 @@ export function TelephonyMonitorTab({
             </div>
           )}
 
-          {/* ================= SUB-ABA 2: PRODUTIVIDADE & REJEIÇÕES ================= */}
+          {/* ================= SUB-ABA 2: OTIMIZADOR (ENTRADAS, SAÍDAS & PAUSAS) ================= */}
+          {subView === "optimizer" && optimizationPlan && (
+            <div className="space-y-5">
+              {/* Banner de Aplicação em 1 Clique */}
+              <section className="rounded-2xl border border-amber-300/70 bg-gradient-to-r from-[#171127] via-[#1f1635] to-[#171127] p-5 text-amber-50 shadow-sm">
+                <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+                  <div>
+                    <h3 className="flex items-center gap-2 text-base font-extrabold text-amber-100">
+                      <Wand2 className="h-4 w-4 text-amber-300" />
+                      Otimizador Automático de Entradas, Saídas &amp; Pausas 10-20-10
+                    </h3>
+                    <p className="mt-1 text-xs text-amber-200/80">
+                      Calculado diretamente sobre a curva real da Central (≥
+                      {data.minDurationSec}s). Mantém jornada exata CLT (07:12 / 06:00 estagiário),
+                      2 aberturas às 07:00 e 2 fechadores até 19:00, eliminando colisões de pausas
+                      nos horários críticos (
+                      {optimizationPlan.peakHours
+                        .map((h) => `${String(h).padStart(2, "0")}h`)
+                        .join(", ")}
+                      ).
+                    </p>
+                  </div>
+
+                  {onApplyOptimizationAll && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={applyingOptimization}
+                        onClick={() => {
+                          if (
+                            window.confirm(
+                              "Aplicar somente as pausas 10-20-10 anti-pico para toda a equipe (mantendo os horários atuais de entrada/saída)?"
+                            )
+                          ) {
+                            void onApplyOptimizationAll("pauses_only");
+                          }
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-3.5 py-2 text-xs font-extrabold text-white shadow-sm transition hover:bg-emerald-600 disabled:opacity-60"
+                      >
+                        {applyingOptimization ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Coffee className="h-3.5 w-3.5" />
+                        )}
+                        Aplicar Pausas Anti-Pico (Todos)
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={applyingOptimization}
+                        onClick={() => {
+                          if (
+                            window.confirm(
+                              `Aplicar os novos horários de entrada/saída + pausas otimizadas Seg–Sex para os ${optimizationPlan.items.length} operadores de voz? (Isso atualizará a escala e o Excel automaticamente.)`
+                            )
+                          ) {
+                            void onApplyOptimizationAll("shifts_and_pauses");
+                          }
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-amber-400 px-3.5 py-2 text-xs font-extrabold text-[#171127] shadow-sm transition hover:bg-amber-300 disabled:opacity-60"
+                      >
+                        <Sparkles className="h-3.5 w-3.5" />
+                        Aplicar Entradas + Pausas (Seg–Sex)
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={applyingOptimization}
+                        onClick={() => {
+                          if (
+                            window.confirm(
+                              "Aplicar a otimização de Sábado (2 aberturas às 07:00, restante às 08:00 e pausas escalonadas)?"
+                            )
+                          ) {
+                            void onApplyOptimizationAll("saturday_only");
+                          }
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-amber-300/40 bg-white/10 px-3 py-2 text-xs font-bold text-amber-100 transition hover:bg-white/20 disabled:opacity-60"
+                      >
+                        Otimizar Sábados
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {/* 4 KPIs ANTES -> DEPOIS */}
+                <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+                  <div className="rounded-xl border border-white/10 bg-white/[0.06] p-3">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-amber-200/70">
+                      Horas com Déficit (Erlang-C)
+                    </span>
+                    <div className="mt-1 flex items-center gap-2 font-mono text-xl font-extrabold">
+                      <span className="text-rose-300">
+                        {optimizationPlan.metrics.currentDeficitHours}h
+                      </span>
+                      <ArrowRight className="h-4 w-4 text-amber-300" />
+                      <span className="text-emerald-300">
+                        {optimizationPlan.metrics.suggestedDeficitHours}h
+                      </span>
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-amber-200/75">
+                      {optimizationPlan.changedShiftsCount} ajuste(s) sugerido(s) de entrada/saída
+                    </p>
+                  </div>
+
+                  <div className="rounded-xl border border-white/10 bg-white/[0.06] p-3">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-amber-200/70">
+                      Máx. Pausas Simultâneas no Pico
+                    </span>
+                    <div className="mt-1 flex items-center gap-2 font-mono text-xl font-extrabold">
+                      <span className="text-rose-300">
+                        {optimizationPlan.metrics.currentPeakMaxSimultaneousPauses} op.
+                      </span>
+                      <ArrowRight className="h-4 w-4 text-amber-300" />
+                      <span className="text-emerald-300">
+                        {optimizationPlan.metrics.suggestedPeakMaxSimultaneousPauses} op.
+                      </span>
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-amber-200/75">
+                      Evita esvaziar a fila nos horários críticos
+                    </p>
+                  </div>
+
+                  <div className="rounded-xl border border-white/10 bg-white/[0.06] p-3">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-amber-200/70">
+                      Minutos de Pausa no Pico
+                    </span>
+                    <div className="mt-1 flex items-center gap-2 font-mono text-xl font-extrabold">
+                      <span className="text-amber-200">
+                        {optimizationPlan.metrics.currentPeakPauseMinutes}m
+                      </span>
+                      <ArrowRight className="h-4 w-4 text-amber-300" />
+                      <span className="text-emerald-300">
+                        {optimizationPlan.metrics.suggestedPeakPauseMinutes}m
+                      </span>
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-amber-200/75">
+                      Desloca lanches de 20m para a calmaria das 12h–13h
+                    </p>
+                  </div>
+
+                  <div className="rounded-xl border border-emerald-400/35 bg-emerald-500/15 p-3">
+                    <span className="flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-emerald-200">
+                      <Utensils className="h-3 w-3" />
+                      Almoço Ideal da Gestão
+                    </span>
+                    <div className="mt-1 font-mono text-base font-extrabold text-white">
+                      {optimizationPlan.lunchSuggestion.best1hRange} (1h)
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-emerald-100/90">
+                      Janela 2h: <strong>{optimizationPlan.lunchSuggestion.best2hRange}</strong> ·
+                      Abandono {optimizationPlan.lunchSuggestion.avgAbandonInWindow.toFixed(1)}%
+                    </p>
+                  </div>
+                </div>
+              </section>
+
+              {/* Tabela Comparativa Hora a Hora (ANTES vs DEPOIS) */}
+              <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+                <h4 className="flex items-center gap-2 text-sm font-bold text-slate-900">
+                  <BarChart3 className="h-4 w-4 text-navy-900" />
+                  Simulação Hora a Hora — Cobertura &amp; Pausas (Antes vs. Sugestão da Central)
+                </h4>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  Operadores estimados em linha na escala 5×2 comparados à demanda real (≥
+                  {data.minDurationSec}s) e à meta Erlang-C.
+                </p>
+
+                <div className="mt-3 overflow-x-auto">
+                  <table className="w-full min-w-[760px] border-collapse text-xs">
+                    <thead>
+                      <tr className="border-b border-slate-200 bg-slate-50 text-left text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                        <th className="px-3 py-2.5">Hora</th>
+                        <th className="px-3 py-2.5 text-right">Demanda Real</th>
+                        <th className="px-3 py-2.5 text-right">Abandono</th>
+                        <th className="px-3 py-2.5 text-center">Meta Erlang-C</th>
+                        <th className="px-3 py-2.5 text-center">Ativos Atual</th>
+                        <th className="px-3 py-2.5 text-center">Ativos Sugerido</th>
+                        <th className="px-3 py-2.5 text-center">Pausas na Hora (Antes → Depois)</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {optimizationPlan.hourlyComparison
+                        .filter((p) => p.hour <= 18)
+                        .map((p) => {
+                          const improved = p.suggestedAgentsOnline > p.currentAgentsOnline + 0.1;
+                          const stillDeficit =
+                            p.erlangTarget > 0 && p.suggestedAgentsOnline + 0.45 < p.erlangTarget;
+                          return (
+                            <tr
+                              key={p.hour}
+                              className={p.isPeakHour ? "bg-rose-50/35" : "hover:bg-slate-50"}
+                            >
+                              <td className="px-3 py-2 font-mono font-bold text-slate-900">
+                                <span className="inline-flex items-center gap-1.5">
+                                  {p.label}
+                                  {p.isPeakHour && (
+                                    <span className="rounded bg-rose-100 px-1.5 py-0.5 text-[9px] font-extrabold uppercase text-rose-700">
+                                      Pico
+                                    </span>
+                                  )}
+                                </span>
+                              </td>
+                              <td className="px-3 py-2 text-right font-mono font-semibold text-slate-800">
+                                {p.realDemand.toFixed(1)} lig/h
+                              </td>
+                              <td className="px-3 py-2 text-right font-mono">
+                                <span
+                                  className={`rounded px-1.5 py-0.5 font-bold ${
+                                    p.realAbandonRate >= 17
+                                      ? "bg-rose-100 text-rose-700"
+                                      : p.realAbandonRate < 7
+                                        ? "bg-emerald-50 text-emerald-700"
+                                        : "text-slate-600"
+                                  }`}
+                                >
+                                  {p.realAbandonRate.toFixed(1)}%
+                                </span>
+                              </td>
+                              <td className="px-3 py-2 text-center font-mono font-bold text-navy-900">
+                                {p.erlangTarget} op.
+                              </td>
+                              <td className="px-3 py-2 text-center font-mono text-slate-600">
+                                {p.currentAgentsOnline.toFixed(1)}
+                              </td>
+                              <td className="px-3 py-2 text-center font-mono font-bold">
+                                <span
+                                  className={`rounded-md px-2 py-0.5 ${
+                                    stillDeficit
+                                      ? "bg-amber-100 text-amber-800"
+                                      : improved
+                                        ? "bg-emerald-100 text-emerald-800"
+                                        : "text-slate-800"
+                                  }`}
+                                >
+                                  {p.suggestedAgentsOnline.toFixed(1)}
+                                </span>
+                              </td>
+                              <td className="px-3 py-2 text-center font-mono">
+                                <span className="text-slate-500">{p.currentPausesInHour}</span>
+                                <span className="mx-1.5 text-slate-400">→</span>
+                                <span
+                                  className={`font-bold ${
+                                    p.suggestedPausesInHour < p.currentPausesInHour
+                                      ? "text-emerald-700"
+                                      : "text-slate-700"
+                                  }`}
+                                >
+                                  {p.suggestedPausesInHour}
+                                </span>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+
+              {/* Tabela Individual: Sugestão de Entrada, Saída & Pausas por Operador */}
+              <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+                <h4 className="flex items-center gap-2 text-sm font-bold text-slate-900">
+                  <Users className="h-4 w-4 text-navy-900" />
+                  Sugestão Individual — Entrada, Saída &amp; Pausas 10-20-10 ({optimizationPlan.items.length} operadores de voz)
+                </h4>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  Você pode aplicar todos de uma vez no topo ou escolher operador por operador abaixo.
+                </p>
+
+                <div className="mt-3 overflow-x-auto">
+                  <table className="w-full min-w-[960px] border-collapse text-xs">
+                    <thead>
+                      <tr className="border-b border-slate-200 bg-slate-50 text-left text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                        <th className="px-3 py-2.5">Operador</th>
+                        <th className="px-2 py-2.5">Seg–Sex (Atual → Sugerido)</th>
+                        <th className="px-2 py-2.5">Sábado</th>
+                        <th className="px-2 py-2.5">Pausas 10-20-10 Sugeridas</th>
+                        <th className="px-2 py-2.5">Motivo da Central</th>
+                        <th className="px-3 py-2.5 text-right">Aplicar</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {optimizationPlan.items.map((item) => {
+                        const isBusy = applyingSingleId === item.agentId || applyingOptimization;
+                        return (
+                          <tr
+                            key={item.agentId}
+                            className={`hover:bg-slate-50/80 ${
+                              item.changedWeekday ? "bg-amber-50/30" : ""
+                            }`}
+                          >
+                            <td className="px-3 py-2.5">
+                              <p className="font-bold text-slate-900">{item.agentName}</p>
+                              <span className="text-[10px] font-medium capitalize text-slate-500">
+                                {item.period}
+                              </span>
+                            </td>
+                            <td className="px-2 py-2.5 font-mono">
+                              {item.changedWeekday ? (
+                                <div className="flex items-center gap-1.5">
+                                  <span className="text-slate-400 line-through">
+                                    {item.currentStart}–{item.currentEnd}
+                                  </span>
+                                  <ArrowRight className="h-3 w-3 text-amber-600" />
+                                  <span className="rounded bg-amber-100 px-1.5 py-0.5 font-bold text-amber-900">
+                                    {item.suggestedStart}–{item.suggestedEnd}
+                                  </span>
+                                </div>
+                              ) : (
+                                <span className="font-semibold text-emerald-700">
+                                  {item.currentStart}–{item.currentEnd} (ok)
+                                </span>
+                              )}
+                            </td>
+                            <td className="px-2 py-2.5 font-mono text-[11px]">
+                              {item.changedSaturday ? (
+                                <span className="rounded bg-sky-50 px-1.5 py-0.5 font-semibold text-sky-800">
+                                  {item.currentSatStart} → {item.suggestedSatStart}–{item.suggestedSatEnd}
+                                </span>
+                              ) : (
+                                <span className="text-slate-500">
+                                  {item.currentSatStart}–{item.currentSatEnd}
+                                </span>
+                              )}
+                            </td>
+                            <td className="px-2 py-2.5 font-mono text-[11px] text-sky-800">
+                              {formatPauseBlocksSummary(
+                                item.changedWeekday ? item.suggestedStart : item.currentStart,
+                                item.changedWeekday
+                                  ? item.suggestedPausesForNewShift
+                                  : item.suggestedPausesForCurrentShift
+                              )}
+                            </td>
+                            <td className="max-w-[240px] px-2 py-2.5 text-[11px] leading-snug text-slate-600">
+                              {item.reason}
+                            </td>
+                            <td className="px-3 py-2.5 text-right">
+                              {onApplyOptimizationSingle && (
+                                <div className="inline-flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={async () => {
+                                      setApplyingSingleId(item.agentId);
+                                      try {
+                                        await onApplyOptimizationSingle(
+                                          item.agentId,
+                                          "pauses_only"
+                                        );
+                                      } finally {
+                                        setApplyingSingleId(null);
+                                      }
+                                    }}
+                                    className="rounded-lg border border-emerald-300 bg-emerald-50 px-2 py-1 text-[11px] font-bold text-emerald-800 hover:bg-emerald-100 disabled:opacity-50"
+                                    title="Aplica apenas as pausas otimizadas mantendo o horário atual"
+                                  >
+                                    Pausas
+                                  </button>
+                                  {item.changedWeekday && (
+                                    <button
+                                      type="button"
+                                      disabled={isBusy}
+                                      onClick={async () => {
+                                        setApplyingSingleId(item.agentId);
+                                        try {
+                                          await onApplyOptimizationSingle(
+                                            item.agentId,
+                                            "shift_and_pauses"
+                                          );
+                                        } finally {
+                                          setApplyingSingleId(null);
+                                        }
+                                      }}
+                                      className="rounded-lg bg-navy-900 px-2 py-1 text-[11px] font-bold text-white hover:bg-navy-800 disabled:opacity-50"
+                                      title="Aplica o novo horário de entrada/saída + pausas"
+                                    >
+                                      Turno+Pausas
+                                    </button>
+                                  )}
+                                </div>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+            </div>
+          )}
+
+          {/* ================= SUB-ABA 3: PRODUTIVIDADE & REJEIÇÕES ================= */}
           {subView === "agents" && (
             <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
               <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">

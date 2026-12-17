@@ -1,22 +1,29 @@
 "use client";
 
-import React from "react";
-import { Clock, Coffee, Pencil, PhoneCall } from "lucide-react";
+import React, { useMemo } from "react";
+import { Clock, Coffee, Loader2, Pencil, PhoneCall, Sparkles, Wand2 } from "lucide-react";
 import {
   OPERATING_HOURS,
   formatMinutesAsHours,
   type DayCapacityReport,
   type WeekAnalyticsSummary,
 } from "@/lib/scheduleEngine";
+import type { ScheduleOptimizationPlan } from "@/lib/scheduleOptimizer";
 import type { AnalyticsSettings, CallCenterAgent, CallCenterShift } from "@/types/schedule";
+import type { TelephonyAnalyticsResponse } from "@/types/telephony";
 
 interface HourlyCapacityTabProps {
   weekSummary: WeekAnalyticsSummary;
   selectedDayIdx: number;
   settings: AnalyticsSettings;
+  telephonyData?: TelephonyAnalyticsResponse | null;
+  optimizationPlan?: ScheduleOptimizationPlan | null;
+  applyingOptimization?: boolean;
   onSelectDayIdx: (idx: number) => void;
   onChangeDemandHour: (isSaturday: boolean, hour: number, value: number) => void;
   onEditDayShift: (agent: CallCenterAgent, shift: CallCenterShift, dayLabel: string) => void;
+  onApplyPausesOnly?: () => void;
+  onOpenOptimizer?: () => void;
 }
 
 const GANTT_START_MIN = 7 * 60; // 07:00
@@ -31,11 +38,37 @@ export function HourlyCapacityTab({
   weekSummary,
   selectedDayIdx,
   settings,
+  telephonyData,
+  optimizationPlan,
+  applyingOptimization = false,
   onSelectDayIdx,
   onChangeDemandHour,
   onEditDayShift,
+  onApplyPausesOnly,
+  onOpenOptimizer,
 }: HourlyCapacityTabProps) {
   const day: DayCapacityReport = weekSummary.days[selectedDayIdx] ?? weekSummary.days[0];
+
+  const realHourlyMap = useMemo(() => {
+    const map = new Map<number, { totalAvg: number; abandonRate: number; erlangNeededAvg: number }>();
+    if (!telephonyData) return map;
+    const list = day.isSaturday
+      ? telephonyData.hourlySaturdays
+      : telephonyData.hourlyWeekdays;
+    for (const h of list) {
+      map.set(h.hour, {
+        totalAvg: h.totalAvg,
+        abandonRate: h.abandonRate,
+        erlangNeededAvg: h.erlangNeededAvg,
+      });
+    }
+    return map;
+  }, [telephonyData, day.isSaturday]);
+
+  const peakHourSet = useMemo(
+    () => new Set<number>(optimizationPlan?.peakHours ?? []),
+    [optimizationPlan]
+  );
 
   return (
     <div className="space-y-6">
@@ -122,6 +155,75 @@ export function HourlyCapacityTab({
         </div>
       </div>
 
+      {/* Faixa de Sugestão da Central Telefônica para Pausas 10-20-10 */}
+      {optimizationPlan && (
+        <section className="flex flex-col gap-3 rounded-2xl border border-amber-300/80 bg-gradient-to-r from-[#171127] via-[#1f1635] to-[#171127] px-4 py-3.5 text-amber-50 shadow-sm lg:flex-row lg:items-center lg:justify-between">
+          <div className="flex items-start gap-2.5">
+            <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-amber-400/20 text-amber-300">
+              <Sparkles className="h-4 w-4" />
+            </div>
+            <div className="text-xs">
+              <p className="font-bold text-amber-100">
+                Sugestão da Central: escalonamento anti-pico de pausas 10-20-10
+              </p>
+              <p className="mt-0.5 text-[11px] text-amber-200/80">
+                Picos reais (≥10s):{" "}
+                <strong className="font-mono text-rose-300">
+                  {optimizationPlan.peakHours
+                    .map((h) => `${String(h).padStart(2, "0")}h`)
+                    .join(", ")}
+                </strong>{" "}
+                · Máx. pausas simultâneas no pico:{" "}
+                <strong className="font-mono text-amber-200">
+                  {optimizationPlan.metrics.currentPeakMaxSimultaneousPauses} →{" "}
+                  {optimizationPlan.metrics.suggestedPeakMaxSimultaneousPauses} op.
+                </strong>{" "}
+                · Almoço gestão:{" "}
+                <strong className="font-mono text-emerald-300">
+                  {optimizationPlan.lunchSuggestion.best2hRange}
+                </strong>
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {onApplyPausesOnly && (
+              <button
+                type="button"
+                disabled={applyingOptimization}
+                onClick={() => {
+                  if (
+                    window.confirm(
+                      "Aplicar as pausas 10-20-10 anti-pico calculadas pela Central em toda a equipe (mantendo os horários atuais de entrada/saída)?"
+                    )
+                  ) {
+                    onApplyPausesOnly();
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-3 py-1.5 text-xs font-extrabold text-white shadow-sm transition hover:bg-emerald-600 disabled:opacity-60"
+              >
+                {applyingOptimization ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Coffee className="h-3.5 w-3.5" />
+                )}
+                Aplicar Pausas Anti-Pico
+              </button>
+            )}
+            {onOpenOptimizer && (
+              <button
+                type="button"
+                onClick={onOpenOptimizer}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-amber-400 px-3 py-1.5 text-xs font-extrabold text-[#171127] shadow-sm transition hover:bg-amber-300"
+              >
+                <Wand2 className="h-3.5 w-3.5" />
+                Otimizador Completo
+              </button>
+            )}
+          </div>
+        </section>
+      )}
+
       {/* Linha do Tempo (Gantt) com Pausas 10-20-10 */}
       <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -156,17 +258,23 @@ export function HourlyCapacityTab({
               </div>
               <div className="relative flex-1">
                 <div className="relative text-left">
-                  {OPERATING_HOURS.map((h) => (
-                    <span
-                      key={h}
-                      style={{
-                        left: `${pctFromMinutes(h * 60)}%`,
-                      }}
-                      className="absolute -translate-x-1/2"
-                    >
-                      {String(h).padStart(2, "0")}h
-                    </span>
-                  ))}
+                  {OPERATING_HOURS.map((h) => {
+                    const isPeak = !day.isSaturday && peakHourSet.has(h);
+                    return (
+                      <span
+                        key={h}
+                        style={{
+                          left: `${pctFromMinutes(h * 60)}%`,
+                        }}
+                        title={isPeak ? "Horário de pico na Central Telefônica" : undefined}
+                        className={`absolute -translate-x-1/2 ${
+                          isPeak ? "rounded bg-rose-100 px-1 font-bold text-rose-700" : ""
+                        }`}
+                      >
+                        {String(h).padStart(2, "0")}h
+                      </span>
+                    );
+                  })}
                 </div>
                 <div className="h-4" />
               </div>
@@ -341,6 +449,9 @@ export function HourlyCapacityTab({
                 <th className="px-3 py-3 text-center">Em pausa</th>
                 <th className="px-3 py-3 text-right">Cap. Bruta</th>
                 <th className="px-3 py-3 text-right">Cap. Líquida</th>
+                {telephonyData && (
+                  <th className="px-3 py-3 text-center">Central Real (≥10s)</th>
+                )}
                 <th className="px-3 py-3 text-center">Meta (lig./h)</th>
                 <th className="px-3 py-3 text-right">Saldo (lig.)</th>
                 <th className="px-4 py-3 text-right">Sobra / Falta (pessoas)</th>
@@ -374,6 +485,36 @@ export function HourlyCapacityTab({
                     <td className="px-3 py-2.5 text-right font-mono font-bold text-navy-900">
                       {slot.netCallsCapacity.toFixed(1)}
                     </td>
+                    {telephonyData &&
+                      (() => {
+                        const real = realHourlyMap.get(slot.hour);
+                        if (!real || real.totalAvg < 0.5) {
+                          return (
+                            <td className="px-3 py-2.5 text-center font-mono text-slate-300">
+                              —
+                            </td>
+                          );
+                        }
+                        const highAbd = real.abandonRate >= 17;
+                        return (
+                          <td className="px-3 py-2.5 text-center font-mono">
+                            <span className="font-semibold text-slate-800">
+                              {real.totalAvg.toFixed(1)}
+                            </span>
+                            <span
+                              className={`ml-1 rounded px-1 py-0.5 text-[10px] font-bold ${
+                                highAbd
+                                  ? "bg-rose-100 text-rose-700"
+                                  : real.abandonRate < 7
+                                    ? "bg-emerald-50 text-emerald-700"
+                                    : "bg-slate-100 text-slate-600"
+                              }`}
+                            >
+                              {real.abandonRate.toFixed(0)}%
+                            </span>
+                          </td>
+                        );
+                      })()}
                     <td className="px-3 py-2 text-center">
                       <input
                         type="number"
@@ -432,6 +573,17 @@ export function HourlyCapacityTab({
                 <td className="px-3 py-3 text-right text-navy-900">
                   {day.totalNetCalls.toFixed(1)}
                 </td>
+                {telephonyData && (
+                  <td className="px-3 py-3 text-center text-slate-600">
+                    {Math.round(
+                      Array.from(realHourlyMap.values()).reduce(
+                        (acc, r) => acc + r.totalAvg,
+                        0
+                      )
+                    )}{" "}
+                    lig.
+                  </td>
+                )}
                 <td className="px-3 py-3 text-center text-slate-800">
                   {day.totalDemandCalls}
                 </td>

@@ -36,7 +36,10 @@ import { CallCenterGridTab } from "@/components/CallCenterGridTab";
 import { HourlyCapacityTab } from "@/components/HourlyCapacityTab";
 import { ControlDeskTab } from "@/components/ControlDeskTab";
 import { HolidaysPanelTab } from "@/components/HolidaysPanelTab";
-import { TelephonyMonitorTab } from "@/components/TelephonyMonitorTab";
+import {
+  TelephonyMonitorTab,
+  type TelephonySubView,
+} from "@/components/TelephonyMonitorTab";
 import { VacationsTab } from "@/components/VacationsTab";
 import { AbsencesTab } from "@/components/AbsencesTab";
 import { AnnouncementsTab } from "@/components/AnnouncementsTab";
@@ -74,6 +77,7 @@ import {
   seedWorkspaceToSupabase,
   upsertAnalyticsSettings,
   upsertCallCenterAgent,
+  upsertCallCenterAgentsBulk,
   upsertCallCenterShift,
   upsertCallCenterShiftsBatch,
   upsertCallCenterShiftsBulk,
@@ -99,6 +103,11 @@ import {
   timeToMinutes,
 } from "@/lib/scheduleEngine";
 import { createSeedWorkspaceState } from "@/lib/seedData";
+import {
+  buildAgentCoachingInsights,
+  buildScheduleOptimizationPlan,
+} from "@/lib/scheduleOptimizer";
+import type { TelephonyAnalyticsResponse } from "@/types/telephony";
 import type {
   AnalyticsSettings,
   CallCenterAgent,
@@ -227,6 +236,14 @@ export function EscalaApp({
   const [vacationPreselectId, setVacationPreselectId] = useState<string | null>(null);
   const [downloadingExcel, setDownloadingExcel] = useState(false);
 
+  // Hub Central Telefônica compartilhado entre todas as telas de gestão
+  const [telephonyData, setTelephonyData] = useState<TelephonyAnalyticsResponse | null>(
+    null
+  );
+  const [telephonySubView, setTelephonySubView] =
+    useState<TelephonySubView>("overview");
+  const [applyingOptimization, setApplyingOptimization] = useState(false);
+
   // Modais / Drawers
   const [editingAgent, setEditingAgent] = useState<CallCenterAgent | null>(null);
   const [showNewAgentModal, setShowNewAgentModal] = useState(false);
@@ -282,6 +299,23 @@ export function EscalaApp({
   useEffect(() => {
     void refreshFromBackend();
   }, [refreshFromBackend]);
+
+  const refreshTelephonyHub = useCallback(async () => {
+    try {
+      const res = await fetch("/api/telephony?minSec=10", { cache: "no-store" });
+      if (!res.ok) return;
+      const json = (await res.json()) as TelephonyAnalyticsResponse;
+      if (json && json.kpis) {
+        setTelephonyData(json);
+      }
+    } catch {
+      // silencioso — se ainda não houver dados ou offline, a UI continua operando
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshTelephonyHub();
+  }, [refreshTelephonyHub]);
 
   // Registra Service Worker (/sw.js) e escuta cliques nos pop-ups nativos do Windows
   useEffect(() => {
@@ -540,6 +574,28 @@ export function EscalaApp({
     ]
   );
 
+  const optimizationPlan = useMemo(
+    () =>
+      telephonyData && telephonyData.kpis.totalCalls > 0
+        ? buildScheduleOptimizationPlan(
+            workspace.agents,
+            telephonyData,
+            workspace.settings.tmaMinutes
+          )
+        : null,
+    [workspace.agents, telephonyData, workspace.settings.tmaMinutes]
+  );
+
+  const coachingInsights = useMemo(
+    () =>
+      buildAgentCoachingInsights(
+        workspace.agents,
+        telephonyData,
+        workspace.settings.tmaMinutes
+      ),
+    [workspace.agents, telephonyData, workspace.settings.tmaMinutes]
+  );
+
   const totalStaffCount =
     workspace.agents.filter((a) => a.active).length +
     workspace.controlDeskMembers.filter((m) => m.active).length;
@@ -553,6 +609,12 @@ export function EscalaApp({
     if (section !== "vacations") {
       setVacationPreselectId(null);
     }
+  }, []);
+
+  const openTelephonySection = useCallback((subView: TelephonySubView = "overview") => {
+    setTelephonySubView(subView);
+    setActiveTab("telephony");
+    setMobileMenuOpen(false);
   }, []);
 
   // ============================================================================
@@ -935,6 +997,185 @@ export function EscalaApp({
       showToast("Colaborador removido");
     },
     [mode, persistLocalIfNeeded, showToast]
+  );
+
+  // ============================================================================
+  // Handlers: Aplicação em 1 Clique das Sugestões da Central Telefônica
+  // ============================================================================
+  const handleApplyOptimizationAll = useCallback(
+    async (scope: "pauses_only" | "shifts_and_pauses" | "saturday_only") => {
+      if (!optimizationPlan || optimizationPlan.items.length === 0) return;
+      setApplyingOptimization(true);
+      try {
+        const itemById = new Map(
+          optimizationPlan.items.map((it) => [it.agentId, it])
+        );
+        const updatedAgents: CallCenterAgent[] = [];
+        const updatedAgentMap = new Map<string, CallCenterAgent>();
+
+        for (const ag of workspace.agents) {
+          const sug = itemById.get(ag.id);
+          if (!sug) continue;
+          let nextAg: CallCenterAgent;
+          if (scope === "pauses_only") {
+            nextAg = {
+              ...ag,
+              pauses: sug.suggestedPausesForCurrentShift,
+              saturdayPauses: sug.suggestedSatPauses,
+            };
+          } else if (scope === "saturday_only") {
+            nextAg = {
+              ...ag,
+              saturdayStart: sug.suggestedSatStart,
+              saturdayEnd: sug.suggestedSatEnd,
+              saturdayPauses: sug.suggestedSatPauses,
+            };
+          } else {
+            nextAg = {
+              ...ag,
+              defaultStart: sug.suggestedStart,
+              defaultEnd: sug.suggestedEnd,
+              pauses: sug.suggestedPausesForNewShift,
+            };
+          }
+          updatedAgents.push(nextAg);
+          updatedAgentMap.set(ag.id, nextAg);
+        }
+
+        if (updatedAgents.length === 0) return;
+
+        const syncedShifts: CallCenterShift[] = [];
+        for (const s of workspace.shifts) {
+          if (s.isOff) continue;
+          const nextAg = updatedAgentMap.get(s.agentId);
+          if (!nextAg) continue;
+          const isSat = getWeekday(s.shiftDate) === 6;
+          if (scope === "saturday_only" && !isSat) continue;
+          if (scope === "shifts_and_pauses" && isSat) continue;
+          syncedShifts.push({
+            ...s,
+            startTime: isSat ? nextAg.saturdayStart : nextAg.defaultStart,
+            endTime: isSat ? nextAg.saturdayEnd : nextAg.defaultEnd,
+            customPauses: null,
+          });
+        }
+
+        const agRes = await upsertCallCenterAgentsBulk(updatedAgents, mode);
+        if (agRes.error) {
+          showToast(`Erro ao aplicar otimização: ${agRes.error}`);
+          return;
+        }
+        if (syncedShifts.length > 0) {
+          const shRes = await upsertCallCenterShiftsBulk(syncedShifts, mode);
+          if (shRes.error) {
+            showToast(`Turnos parcialmente atualizados: ${shRes.error}`);
+            return;
+          }
+        }
+
+        const shiftById = new Map(syncedShifts.map((s) => [s.id, s]));
+        setWorkspace((prev) => {
+          const next: WorkspaceState = {
+            ...prev,
+            agents: prev.agents.map((a) => updatedAgentMap.get(a.id) ?? a),
+            shifts: prev.shifts.map((s) => shiftById.get(s.id) ?? s),
+          };
+          persistLocalIfNeeded(next, mode);
+          return next;
+        });
+
+        showToast(
+          scope === "pauses_only"
+            ? `Pausas 10-20-10 anti-pico aplicadas em ${updatedAgents.length} operadores!`
+            : scope === "saturday_only"
+              ? `Escala e pausas de Sábado otimizadas para ${updatedAgents.length} operadores!`
+              : `Entradas, saídas e pausas Seg–Sex otimizadas para ${updatedAgents.length} operadores!`
+        );
+      } finally {
+        setApplyingOptimization(false);
+      }
+    },
+    [optimizationPlan, workspace.agents, workspace.shifts, mode, persistLocalIfNeeded, showToast]
+  );
+
+  const handleApplyOptimizationSingle = useCallback(
+    async (
+      agentId: string,
+      scope: "pauses_only" | "shift_and_pauses" | "saturday_only"
+    ) => {
+      if (!optimizationPlan) return;
+      const ag = workspace.agents.find((a) => a.id === agentId);
+      const sug = optimizationPlan.items.find((it) => it.agentId === agentId);
+      if (!ag || !sug) return;
+
+      const nextAg: CallCenterAgent =
+        scope === "pauses_only"
+          ? {
+              ...ag,
+              pauses: sug.suggestedPausesForCurrentShift,
+              saturdayPauses: sug.suggestedSatPauses,
+            }
+          : scope === "saturday_only"
+            ? {
+                ...ag,
+                saturdayStart: sug.suggestedSatStart,
+                saturdayEnd: sug.suggestedSatEnd,
+                saturdayPauses: sug.suggestedSatPauses,
+              }
+            : {
+                ...ag,
+                defaultStart: sug.suggestedStart,
+                defaultEnd: sug.suggestedEnd,
+                pauses: sug.suggestedPausesForNewShift,
+              };
+
+      const syncedShifts: CallCenterShift[] = [];
+      for (const s of workspace.shifts) {
+        if (s.agentId !== ag.id || s.isOff) continue;
+        const isSat = getWeekday(s.shiftDate) === 6;
+        if (scope === "saturday_only" && !isSat) continue;
+        if (scope === "shift_and_pauses" && isSat) continue;
+        syncedShifts.push({
+          ...s,
+          startTime: isSat ? nextAg.saturdayStart : nextAg.defaultStart,
+          endTime: isSat ? nextAg.saturdayEnd : nextAg.defaultEnd,
+          customPauses: null,
+        });
+      }
+
+      const agRes = await upsertCallCenterAgent(nextAg, mode);
+      if (agRes.error) {
+        showToast(`Erro ao salvar ${ag.name}: ${agRes.error}`);
+        return;
+      }
+      if (syncedShifts.length > 0) {
+        const shRes = await upsertCallCenterShiftsBulk(syncedShifts, mode);
+        if (shRes.error) {
+          showToast(`Erro ao sincronizar turnos de ${ag.name}: ${shRes.error}`);
+          return;
+        }
+      }
+
+      const shiftById = new Map(syncedShifts.map((s) => [s.id, s]));
+      setWorkspace((prev) => {
+        const next: WorkspaceState = {
+          ...prev,
+          agents: prev.agents.map((a) => (a.id === nextAg.id ? nextAg : a)),
+          shifts: prev.shifts.map((s) => shiftById.get(s.id) ?? s),
+        };
+        persistLocalIfNeeded(next, mode);
+        return next;
+      });
+
+      showToast(
+        scope === "pauses_only"
+          ? `${ag.name}: pausas 10-20-10 anti-pico aplicadas!`
+          : scope === "saturday_only"
+            ? `${ag.name}: sábado (${nextAg.saturdayStart}–${nextAg.saturdayEnd}) aplicado!`
+            : `${ag.name}: novo turno (${nextAg.defaultStart}–${nextAg.defaultEnd}) + pausas aplicados!`
+      );
+    },
+    [optimizationPlan, workspace.agents, workspace.shifts, mode, persistLocalIfNeeded, showToast]
   );
 
   // ============================================================================
@@ -1809,8 +2050,11 @@ export function EscalaApp({
               absences={workspace.absences}
               announcements={workspace.announcements}
               trainings={workspace.trainings}
+              telephonyData={telephonyData}
+              optimizationPlan={optimizationPlan}
               onChangeSettings={handleChangeSettings}
               onNavigateTab={navigateTo}
+              onOpenOptimizer={() => openTelephonySection("optimizer")}
               onSelectHourlyDay={setHourlyDayIdx}
             />
           )}
@@ -1822,6 +2066,8 @@ export function EscalaApp({
               absences={workspace.absences}
               weekMonday={weekMonday}
               weekSummary={weekSummary}
+              telephonyData={telephonyData}
+              optimizationPlan={optimizationPlan}
               onChangeWeekMonday={setWeekMonday}
               onToggleShiftOff={handleToggleShiftOff}
               onEditAgent={(agent) => setEditingAgent(agent)}
@@ -1835,6 +2081,7 @@ export function EscalaApp({
                 })
               }
               onOpenAbsences={() => navigateTo("absences")}
+              onOpenOptimizer={() => openTelephonySection("optimizer")}
             />
           )}
 
@@ -1843,6 +2090,9 @@ export function EscalaApp({
               weekSummary={weekSummary}
               selectedDayIdx={hourlyDayIdx}
               settings={workspace.settings}
+              telephonyData={telephonyData}
+              optimizationPlan={optimizationPlan}
+              applyingOptimization={applyingOptimization}
               onSelectDayIdx={setHourlyDayIdx}
               onChangeDemandHour={handleChangeDemandHour}
               onEditDayShift={(agent, shift, dayLabel) =>
@@ -1853,6 +2103,8 @@ export function EscalaApp({
                   fromTimeline: true,
                 })
               }
+              onApplyPausesOnly={() => void handleApplyOptimizationAll("pauses_only")}
+              onOpenOptimizer={() => openTelephonySection("optimizer")}
             />
           )}
 
@@ -1885,6 +2137,9 @@ export function EscalaApp({
             <TelephonyMonitorTab
               isManager={currentUser.isAdmin}
               settings={workspace.settings}
+              initialSubView={telephonySubView}
+              optimizationPlan={optimizationPlan}
+              applyingOptimization={applyingOptimization}
               onApplyRealDemandToSchedule={(wdDemand, satDemand) => {
                 handleChangeSettings({
                   ...workspace.settings,
@@ -1895,6 +2150,9 @@ export function EscalaApp({
                   "Curva real hora a hora (Seg–Sex e Sábado) aplicada nas metas da escala!"
                 );
               }}
+              onApplyOptimizationAll={handleApplyOptimizationAll}
+              onApplyOptimizationSingle={handleApplyOptimizationSingle}
+              onDataMutated={() => void refreshTelephonyHub()}
               onToast={showToast}
             />
           )}
@@ -1944,6 +2202,7 @@ export function EscalaApp({
               absences={workspace.absences}
               notes={workspace.notes}
               trainings={workspace.trainings}
+              coachingInsights={coachingInsights}
               onSaveNote={handleSaveNote}
               onDeleteNote={handleDeleteNote}
               onSaveTraining={handleSaveTraining}

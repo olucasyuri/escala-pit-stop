@@ -456,6 +456,35 @@ export async function upsertCallCenterAgent(
   return { error: error ? error.message : null };
 }
 
+export async function upsertCallCenterAgentsBulk(
+  agents: CallCenterAgent[],
+  mode: StorageMode
+): Promise<{ error: string | null }> {
+  if (mode !== "supabase" || agents.length === 0) return { error: null };
+  const supabase = getSupabaseClient();
+  if (!supabase) return { error: null };
+  const now = new Date().toISOString();
+  const rows = agents.map((agent) => ({
+    id: agent.id,
+    name: agent.name,
+    period: agent.period,
+    daily_minutes: agent.dailyMinutes,
+    default_start: agent.defaultStart,
+    default_end: agent.defaultEnd,
+    saturday_start: agent.saturdayStart,
+    saturday_end: agent.saturdayEnd,
+    default_off_weekday: agent.defaultOffWeekday,
+    pauses_json: agent.pauses,
+    saturday_pauses_json: agent.saturdayPauses ?? null,
+    counts_for_voice: agent.countsForVoice !== false,
+    active: agent.active,
+    sort_order: agent.sortOrder,
+    updated_at: now,
+  }));
+  const { error } = await supabase.from("cc_agents").upsert(rows);
+  return { error: error ? error.message : null };
+}
+
 export async function deleteCallCenterAgent(agentId: string, mode: StorageMode): Promise<void> {
   if (mode !== "supabase") return;
   const supabase = getSupabaseClient();

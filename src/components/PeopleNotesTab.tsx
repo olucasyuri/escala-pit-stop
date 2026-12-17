@@ -11,9 +11,11 @@ import {
   Loader2,
   MessageSquarePlus,
   Palmtree,
+  PhoneCall,
   PlayCircle,
   Plus,
   Search,
+  Sparkles,
   Star,
   StickyNote,
   Trash2,
@@ -28,6 +30,8 @@ import {
   minutesToTime,
   timeToMinutes,
 } from "@/lib/scheduleEngine";
+import type { AgentCoachingInsight } from "@/lib/scheduleOptimizer";
+import { formatSecAsMmSs } from "@/lib/telephonyAnalytics";
 import type {
   CallCenterAgent,
   ControlDeskMember,
@@ -47,6 +51,7 @@ interface PeopleNotesTabProps {
   absences: TeamAbsence[];
   notes: EmployeeNote[];
   trainings: EmployeeTraining[];
+  coachingInsights?: Map<string, AgentCoachingInsight>;
   onSaveNote: (note: EmployeeNote) => Promise<{ error: string | null }>;
   onDeleteNote: (id: string) => Promise<{ error: string | null }>;
   onSaveTraining: (training: EmployeeTraining) => Promise<{ error: string | null }>;
@@ -165,6 +170,7 @@ export function PeopleNotesTab({
   absences,
   notes,
   trainings,
+  coachingInsights,
   onSaveNote,
   onDeleteNote,
   onSaveTraining,
@@ -300,6 +306,28 @@ export function PeopleNotesTab({
   const activeOffToday = selectedPerson
     ? findAbsenceForPersonOnDate(selectedPerson.id, todayIso, absences, false)
     : null;
+
+  const selectedInsight =
+    selectedPerson && coachingInsights
+      ? coachingInsights.get(selectedPerson.id) ?? null
+      : null;
+
+  const handlePrefillSuggestedFeedback = () => {
+    if (!selectedInsight) return;
+    setNoteType(selectedInsight.suggestedNoteType);
+    setTitle(selectedInsight.suggestedNoteTitle);
+    setContent(selectedInsight.suggestedNoteContent);
+    setSubTab("feedbacks");
+  };
+
+  const handlePrefillSuggestedTraining = () => {
+    if (!selectedInsight?.suggestedTrainingTitle) return;
+    setTrTitle(selectedInsight.suggestedTrainingTitle);
+    setTrCategory(selectedInsight.suggestedTrainingCategory ?? "processo");
+    setTrPriority(selectedInsight.severity === "critico" ? "alta" : "media");
+    setTrNotes(`${selectedInsight.headline}. ${selectedInsight.detail}`);
+    setSubTab("trainings");
+  };
 
   const handleAddTraining = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -439,6 +467,7 @@ export function PeopleNotesTab({
               (t) => t.personId === person.id && t.status !== "concluido"
             ).length;
             const pOff = findAbsenceForPersonOnDate(person.id, todayIso, absences, false);
+            const pInsight = coachingInsights?.get(person.id);
 
             return (
               <button
@@ -485,6 +514,22 @@ export function PeopleNotesTab({
                 </div>
 
                 <div className="flex shrink-0 items-center gap-1">
+                  {pInsight && (
+                    <span
+                      title={pInsight.headline}
+                      className={`rounded-full px-1.5 py-0.5 font-mono text-[9px] font-bold ${
+                        pInsight.severity === "critico"
+                          ? "bg-rose-100 text-rose-700"
+                          : pInsight.severity === "atencao"
+                            ? "bg-amber-100 text-amber-800"
+                            : pInsight.severity === "destaque"
+                              ? "bg-emerald-100 text-emerald-700"
+                              : "bg-slate-100 text-slate-600"
+                      }`}
+                    >
+                      {pInsight.stat.callsPerWeekday.toFixed(0)}/d
+                    </span>
+                  )}
                   {pPendingTr > 0 && (
                     <span
                       title={`${pPendingTr} treinamento(s) pendente(s)`}
@@ -613,6 +658,111 @@ export function PeopleNotesTab({
                   </p>
                 </div>
               </div>
+
+              {/* Indicadores da Central Telefônica + Coaching Automático */}
+              {selectedInsight && (
+                <div
+                  className={`mt-4 rounded-xl border p-3.5 ${
+                    selectedInsight.severity === "critico"
+                      ? "border-rose-200 bg-rose-50/70"
+                      : selectedInsight.severity === "atencao"
+                        ? "border-amber-200 bg-amber-50/70"
+                        : selectedInsight.severity === "destaque"
+                          ? "border-emerald-200 bg-emerald-50/70"
+                          : "border-slate-200 bg-slate-50/80"
+                  }`}
+                >
+                  <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <PhoneCall className="h-3.5 w-3.5 text-navy-900" />
+                        <span className="text-[11px] font-extrabold uppercase tracking-wider text-slate-700">
+                          Indicadores da Central Telefônica (≥10s)
+                        </span>
+                        <span
+                          className={`rounded-full px-2 py-0.5 text-[10px] font-bold uppercase ${
+                            selectedInsight.severity === "critico"
+                              ? "bg-rose-200 text-rose-900"
+                              : selectedInsight.severity === "atencao"
+                                ? "bg-amber-200 text-amber-900"
+                                : selectedInsight.severity === "destaque"
+                                  ? "bg-emerald-200 text-emerald-900"
+                                  : "bg-slate-200 text-slate-700"
+                          }`}
+                        >
+                          {selectedInsight.severity === "critico"
+                            ? "Prioridade"
+                            : selectedInsight.severity === "atencao"
+                              ? "Atenção"
+                              : selectedInsight.severity === "destaque"
+                                ? "Destaque"
+                                : "Estável"}
+                        </span>
+                      </div>
+                      <p className="text-xs font-bold text-slate-900">
+                        {selectedInsight.headline}
+                      </p>
+                      <p className="text-[11px] text-slate-600">
+                        {selectedInsight.detail}
+                      </p>
+                    </div>
+
+                    <div className="flex flex-wrap gap-1.5">
+                      <button
+                        type="button"
+                        onClick={handlePrefillSuggestedFeedback}
+                        className="inline-flex items-center gap-1 rounded-lg border border-navy-200 bg-white px-2.5 py-1.5 text-[11px] font-bold text-navy-900 shadow-sm hover:bg-navy-50"
+                      >
+                        <Sparkles className="h-3 w-3 text-amber-600" />
+                        Preencher Feedback
+                      </button>
+                      {selectedInsight.suggestedTrainingTitle && (
+                        <button
+                          type="button"
+                          onClick={handlePrefillSuggestedTraining}
+                          className="inline-flex items-center gap-1 rounded-lg bg-navy-900 px-2.5 py-1.5 text-[11px] font-bold text-white shadow-sm hover:bg-navy-800"
+                        >
+                          <GraduationCap className="h-3 w-3 text-amber-300" />
+                          Preencher Treinamento
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="mt-3 grid grid-cols-2 gap-2 border-t border-black/5 pt-2.5 sm:grid-cols-4">
+                    <div className="rounded-lg bg-white/80 px-2.5 py-1.5">
+                      <span className="block text-[10px] text-slate-500">Lig./Dia Útil</span>
+                      <strong className="font-mono text-xs font-extrabold text-navy-900">
+                        {selectedInsight.stat.callsPerWeekday.toFixed(1)}
+                      </strong>
+                    </div>
+                    <div className="rounded-lg bg-white/80 px-2.5 py-1.5">
+                      <span className="block text-[10px] text-slate-500">Ocupação Voz</span>
+                      <strong className="font-mono text-xs font-extrabold text-slate-900">
+                        {selectedInsight.stat.occupancyPct.toFixed(1)}%
+                      </strong>
+                    </div>
+                    <div className="rounded-lg bg-white/80 px-2.5 py-1.5">
+                      <span className="block text-[10px] text-slate-500">TMA Real</span>
+                      <strong className="font-mono text-xs font-extrabold text-slate-900">
+                        {formatSecAsMmSs(selectedInsight.stat.tmaSec)}
+                      </strong>
+                    </div>
+                    <div className="rounded-lg bg-white/80 px-2.5 py-1.5">
+                      <span className="block text-[10px] text-slate-500">Perdidas Ramal</span>
+                      <strong
+                        className={`font-mono text-xs font-extrabold ${
+                          selectedInsight.stat.missedOnRamalGe20 >= 5
+                            ? "text-rose-700"
+                            : "text-slate-900"
+                        }`}
+                      >
+                        {selectedInsight.stat.missedOnRamalGe10} ({selectedInsight.stat.missedOnRamalGe20} ≥20s)
+                      </strong>
+                    </div>
+                  </div>
+                </div>
+              )}
 
               {/* Sub-abas do Colaborador */}
               <div className="mt-4 flex flex-wrap gap-1.5 border-t border-slate-100 pt-3">

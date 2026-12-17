@@ -9,6 +9,7 @@ import {
   Plus,
   Search,
   UserCheck,
+  Wand2,
 } from "lucide-react";
 import {
   ABSENCE_REASON_META,
@@ -23,12 +24,18 @@ import {
 } from "@/lib/scheduleEngine";
 import { exportCallCenterWeekCsv } from "@/lib/csvExport";
 import { INITIAL_WEEK_MONDAY } from "@/lib/seedData";
+import {
+  matchTelephonyStatForAgent,
+  type ScheduleOptimizationPlan,
+} from "@/lib/scheduleOptimizer";
+import { formatSecAsMmSs } from "@/lib/telephonyAnalytics";
 import type {
   CallCenterAgent,
   CallCenterShift,
   ShiftPeriod,
   TeamAbsence,
 } from "@/types/schedule";
+import type { TelephonyAnalyticsResponse } from "@/types/telephony";
 
 interface CallCenterGridTabProps {
   agents: CallCenterAgent[];
@@ -36,12 +43,15 @@ interface CallCenterGridTabProps {
   absences: TeamAbsence[];
   weekMonday: string;
   weekSummary: WeekAnalyticsSummary;
+  telephonyData?: TelephonyAnalyticsResponse | null;
+  optimizationPlan?: ScheduleOptimizationPlan | null;
   onChangeWeekMonday: (nextMonday: string) => void;
   onToggleShiftOff: (agent: CallCenterAgent, dateIso: string, weekday: number) => void;
   onEditAgent: (agent: CallCenterAgent) => void;
   onAddAgent: () => void;
   onEditDayShift: (agent: CallCenterAgent, shift: CallCenterShift, dayLabel: string) => void;
   onOpenAbsences: () => void;
+  onOpenOptimizer?: () => void;
 }
 
 export function CallCenterGridTab({
@@ -50,18 +60,33 @@ export function CallCenterGridTab({
   absences,
   weekMonday,
   weekSummary,
+  telephonyData,
+  optimizationPlan,
   onChangeWeekMonday,
   onToggleShiftOff,
   onEditAgent,
   onAddAgent,
   onEditDayShift,
   onOpenAbsences,
+  onOpenOptimizer,
 }: CallCenterGridTabProps) {
   const [periodFilter, setPeriodFilter] = useState<"todos" | ShiftPeriod>("todos");
   const [search, setSearch] = useState("");
 
   const weekDays = useMemo(() => getWeekDays(weekMonday), [weekMonday]);
   const shiftMap = useMemo(() => buildShiftMap(shifts), [shifts]);
+  const suggestionByAgentId = useMemo(() => {
+    const map = new Map<string, { suggestedStart: string; suggestedEnd: string; changedWeekday: boolean }>();
+    if (!optimizationPlan) return map;
+    for (const item of optimizationPlan.items) {
+      map.set(item.agentId, {
+        suggestedStart: item.suggestedStart,
+        suggestedEnd: item.suggestedEnd,
+        changedWeekday: item.changedWeekday,
+      });
+    }
+    return map;
+  }, [optimizationPlan]);
 
   const filteredAgents = useMemo(() => {
     return agents
@@ -147,6 +172,23 @@ export function CallCenterGridTab({
             />
           </div>
 
+          {onOpenOptimizer && optimizationPlan && (
+            <button
+              type="button"
+              onClick={onOpenOptimizer}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-bold text-amber-900 shadow-sm transition hover:bg-amber-100"
+              title="Ver sugestões da Central Telefônica para entradas, saídas e pausas"
+            >
+              <Wand2 className="h-3.5 w-3.5 text-amber-700" />
+              Sugestões da Central
+              {optimizationPlan.changedShiftsCount > 0 && (
+                <span className="rounded-full bg-amber-500 px-1.5 py-0.5 font-mono text-[10px] font-extrabold text-white">
+                  {optimizationPlan.changedShiftsCount}
+                </span>
+              )}
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => exportCallCenterWeekCsv(agents, shifts, weekSummary)}
@@ -217,6 +259,11 @@ export function CallCenterGridTab({
                     : daysWorked < 5
                       ? "text-amber-600"
                       : "text-rose-600";
+                const telStat =
+                  agent.countsForVoice !== false
+                    ? matchTelephonyStatForAgent(agent.name, telephonyData ?? null)
+                    : null;
+                const shiftSug = suggestionByAgentId.get(agent.id);
 
                 return (
                   <tr key={agent.id} className="transition hover:bg-slate-50/60">
@@ -224,22 +271,53 @@ export function CallCenterGridTab({
                       <button
                         type="button"
                         onClick={() => onEditAgent(agent)}
-                        className="group flex flex-wrap items-baseline gap-1.5 text-left"
+                        className="group flex flex-col items-start gap-0.5 text-left"
                       >
-                        <span className="text-sm font-semibold text-slate-900 group-hover:text-navy-700 group-hover:underline">
-                          {agent.name}
-                        </span>
-                        {agent.countsForVoice === false && (
-                          <span
-                            title="Apoio à gestão — não entra na capacidade de voz"
-                            className="rounded-md border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[10px] font-bold text-amber-800"
-                          >
-                            Gestão
+                        <div className="flex flex-wrap items-baseline gap-1.5">
+                          <span className="text-sm font-semibold text-slate-900 group-hover:text-navy-700 group-hover:underline">
+                            {agent.name}
                           </span>
+                          {agent.countsForVoice === false && (
+                            <span
+                              title="Apoio à gestão — não entra na capacidade de voz"
+                              className="rounded-md border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[10px] font-bold text-amber-800"
+                            >
+                              Gestão
+                            </span>
+                          )}
+                          <span className="text-[11px] font-medium text-slate-400">
+                            {agent.period}
+                          </span>
+                        </div>
+                        {(telStat || shiftSug?.changedWeekday) && (
+                          <div className="flex flex-wrap items-center gap-1">
+                            {telStat && telStat.activeWeekdays > 0 && (
+                              <span
+                                title={`Central (≥10s): ${telStat.callsPerWeekday.toFixed(1)} lig./dia | Ocupação ${telStat.occupancyPct.toFixed(1)}% | TMA ${formatSecAsMmSs(telStat.tmaSec)} | Perdidas no ramal: ${telStat.missedOnRamalGe10}`}
+                                className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-bold ${
+                                  telStat.missedOnRamalGe20 >= 5 || telStat.callsPerWeekday < 10
+                                    ? "bg-rose-100 text-rose-700"
+                                    : telStat.tmaSec > 690 || telStat.callsPerWeekday < 12
+                                      ? "bg-amber-100 text-amber-800"
+                                      : telStat.callsPerWeekday >= 14
+                                        ? "bg-emerald-50 text-emerald-700"
+                                        : "bg-slate-100 text-slate-600"
+                                }`}
+                              >
+                                {telStat.callsPerWeekday.toFixed(1)}/d ·{" "}
+                                {formatSecAsMmSs(telStat.tmaSec)}
+                              </span>
+                            )}
+                            {shiftSug?.changedWeekday && (
+                              <span
+                                title={`Sugestão da Central: iniciar às ${shiftSug.suggestedStart}–${shiftSug.suggestedEnd}`}
+                                className="rounded bg-amber-50 px-1 py-0.5 font-mono text-[9px] font-bold text-amber-800 ring-1 ring-amber-200"
+                              >
+                                Sug: {shiftSug.suggestedStart}
+                              </span>
+                            )}
+                          </div>
                         )}
-                        <span className="text-[11px] font-medium text-slate-400">
-                          {agent.period}
-                        </span>
                       </button>
                     </td>
 
