@@ -550,13 +550,12 @@ export async function parseExcelTelephony(
   const rawRows: unknown[][] = [];
   ws.eachRow((row, rowNumber) => {
     if (rowNumber <= headerRowIdx) return;
-    const rawVals = Array.isArray(row.values) ? row.values.slice(1) : [];
-    const vals = rawVals.map((cell) => {
-      if (cell && typeof cell === "object" && "result" in (cell as Record<string, unknown>)) {
-        return (cell as { result: unknown }).result;
-      }
-      if (cell && typeof cell === "object" && "text" in (cell as Record<string, unknown>)) {
-        return (cell as { text: unknown }).text;
+    const rawVals: unknown[] = Array.isArray(row.values) ? row.values.slice(1) : [];
+    const vals = rawVals.map((cell): unknown => {
+      if (cell && typeof cell === "object" && !(cell instanceof Date)) {
+        const obj = cell as Record<string, unknown>;
+        if ("result" in obj) return obj.result;
+        if ("text" in obj) return obj.text;
       }
       return cell;
     });

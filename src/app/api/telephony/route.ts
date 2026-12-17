@@ -101,7 +101,9 @@ export async function GET(request: NextRequest) {
       );
     }
 
-    const imports: TelephonyImportItem[] = ((importsRes.data || []) as RawImportDbRow[]).map(
+    const imports: TelephonyImportItem[] = (
+      (importsRes.data || []) as unknown as RawImportDbRow[]
+    ).map(
       (r) => ({
         id: r.id,
         fileName: r.file_name,
@@ -152,7 +154,7 @@ export async function GET(request: NextRequest) {
           { status: 500 }
         );
       }
-      const chunk = (data || []) as RawCallDbRow[];
+      const chunk = (data || []) as unknown as RawCallDbRow[];
       for (const r of chunk) {
         allRows.push({
           protocol: r.protocol,
