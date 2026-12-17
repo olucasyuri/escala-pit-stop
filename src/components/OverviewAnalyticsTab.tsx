@@ -10,6 +10,7 @@ import {
   Headphones,
   Megaphone,
   Palmtree,
+  PhoneCall,
   RotateCcw,
   Sliders,
   TrendingUp,
@@ -35,6 +36,7 @@ export type AppSectionId =
   | "hourly"
   | "controldesk"
   | "holidays"
+  | "telephony"
   | "rhid"
   | "vacations"
   | "absences"
@@ -95,7 +97,7 @@ export function OverviewAnalyticsTab({
     return Math.ceil(maxVal / 10) * 10;
   }, [selectedDay]);
 
-  const callsPerAgentHour = 60 / Math.max(1, settings.tmaMinutes);
+  const callsPerAgentHour = (60 / Math.max(1, settings.tmaMinutes)) * settings.occupancyRate;
 
   // Contadores compactos para atalhos no rodapé
   const activeVacations = useMemo(
@@ -129,9 +131,9 @@ export function OverviewAnalyticsTab({
             <p className="text-[11px] text-slate-500">
               1 operador ={" "}
               <strong className="font-mono text-navy-900">
-                {callsPerAgentHour.toFixed(1)} lig./h
+                {callsPerAgentHour.toFixed(1)} lig./h reais
               </strong>{" "}
-              · TMA {settings.tmaMinutes} min
+              · TMA {settings.tmaMinutes} min · {Math.round(settings.occupancyRate * 100)}% voz
             </p>
           </div>
         </div>
@@ -165,7 +167,7 @@ export function OverviewAnalyticsTab({
             <input
               id="occ-range"
               type="range"
-              min={65}
+              min={30}
               max={100}
               step={5}
               value={Math.round(settings.occupancyRate * 100)}
@@ -265,7 +267,11 @@ export function OverviewAnalyticsTab({
             <strong>
               {selectedDay.shortLabel} {selectedDay.dayMonth}
             </strong>{" "}
-            · {selectedDay.scheduledCount} escalados ({selectedDay.offCount} folgas/OFF)
+            · {selectedDay.voiceScheduledCount} em voz
+            {selectedDay.nonVoiceScheduledCount > 0
+              ? ` (+${selectedDay.nonVoiceScheduledCount} gestão)`
+              : ""}{" "}
+            · {selectedDay.offCount} folgas/OFF
           </p>
         </div>
 
@@ -476,7 +482,18 @@ export function OverviewAnalyticsTab({
       </section>
 
       {/* Atalhos Rápidos de Gestão (1 linha compacta, sem poluição) */}
-      <section className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+      <section className="grid grid-cols-2 gap-3 sm:grid-cols-5">
+        <button
+          type="button"
+          onClick={() => onNavigateTab("telephony")}
+          className="flex items-center justify-between rounded-xl border border-emerald-200 bg-emerald-50/60 px-4 py-3 text-left text-xs shadow-sm transition hover:border-emerald-300 hover:bg-emerald-50"
+        >
+          <span className="flex items-center gap-2 font-bold text-emerald-900">
+            <PhoneCall className="h-4 w-4 text-emerald-700" />
+            Telefonia Real
+          </span>
+          <span className="font-mono font-bold text-emerald-700">→</span>
+        </button>
         <button
           type="button"
           onClick={() => onNavigateTab("vacations")}

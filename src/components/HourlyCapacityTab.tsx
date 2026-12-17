@@ -287,10 +287,21 @@ export function HourlyCapacityTab({
                       </div>
 
                       <div className="w-24 shrink-0 pl-3 text-right">
-                        <span className="font-mono text-xs font-bold text-navy-900">
-                          {row.dailyCallsCapacity.toFixed(1)}
-                        </span>
-                        <span className="ml-0.5 text-[10px] text-slate-400">lig.</span>
+                        {row.agent.countsForVoice === false ? (
+                          <span
+                            title="Apoio à gestão — fora da fila de voz"
+                            className="rounded-md border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[10px] font-bold text-amber-800"
+                          >
+                            Gestão
+                          </span>
+                        ) : (
+                          <>
+                            <span className="font-mono text-xs font-bold text-navy-900">
+                              {row.dailyCallsCapacity.toFixed(1)}
+                            </span>
+                            <span className="ml-0.5 text-[10px] text-slate-400">lig.</span>
+                          </>
+                        )}
                       </div>
                     </div>
                   );

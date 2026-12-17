@@ -21,6 +21,7 @@ import {
   Menu,
   MessageSquare,
   Palmtree,
+  PhoneCall,
   RefreshCw,
   ShieldCheck,
   Sparkles,
@@ -35,6 +36,7 @@ import { CallCenterGridTab } from "@/components/CallCenterGridTab";
 import { HourlyCapacityTab } from "@/components/HourlyCapacityTab";
 import { ControlDeskTab } from "@/components/ControlDeskTab";
 import { HolidaysPanelTab } from "@/components/HolidaysPanelTab";
+import { TelephonyMonitorTab } from "@/components/TelephonyMonitorTab";
 import { VacationsTab } from "@/components/VacationsTab";
 import { AbsencesTab } from "@/components/AbsencesTab";
 import { AnnouncementsTab } from "@/components/AnnouncementsTab";
@@ -134,6 +136,10 @@ const SECTION_META: Record<
   holidays: {
     title: "Feriados & Folgas Especiais",
     subtitle: "Visão limpa de feriados, vésperas, trocas de folga e meta de escalados por data",
+  },
+  telephony: {
+    title: "Telefonia & Monitoramento (PDF / Planilha)",
+    subtitle: "Produtividade, desistentes (≥10s), rejeições em ramal, curva hora a hora e previsão futura",
   },
   rhid: {
     title: "Ponto & Banco de Horas (RHiD)",
@@ -1324,6 +1330,11 @@ export function EscalaApp({
               : undefined,
         },
         {
+          id: "telephony",
+          label: "Telefonia & Fila",
+          icon: <PhoneCall className="h-4 w-4" />,
+        },
+        {
           id: "rhid",
           label: "Ponto & Banco (RHiD)",
           icon: <Fingerprint className="h-4 w-4" />,
@@ -1839,6 +1850,24 @@ export function EscalaApp({
               onDeleteSpecialDate={handleDeleteSpecialDate}
               onSwapDayOff={handleSwapDayOff}
               onOpenWeekForDate={handleOpenWeekForDate}
+            />
+          )}
+
+          {activeTab === "telephony" && (
+            <TelephonyMonitorTab
+              isManager={currentUser.isManager}
+              settings={workspace.settings}
+              onApplyRealDemandToSchedule={(wdDemand, satDemand) => {
+                handleChangeSettings({
+                  ...workspace.settings,
+                  hourlyDemand: wdDemand,
+                  saturdayHourlyDemand: satDemand,
+                });
+                showToast(
+                  "Curva real hora a hora (Seg–Sex e Sábado) aplicada nas metas da escala!"
+                );
+              }}
+              onToast={showToast}
             />
           )}
 

@@ -427,6 +427,9 @@ export function AgentModal({
   const [defaultOffWeekday, setDefaultOffWeekday] = useState<number>(
     agent?.defaultOffWeekday ?? 6
   );
+  const [countsForVoice, setCountsForVoice] = useState<boolean>(
+    agent?.countsForVoice !== false
+  );
   const [pauseDrafts, setPauseDrafts] = useState<PauseDraft[]>(() => {
     const startRef = agent?.defaultStart ?? "08:00";
     const source =
@@ -515,6 +518,7 @@ export function AgentModal({
         saturdayEnd: isValidTime(saturdayEnd) ? saturdayEnd : defaultEnd,
         defaultOffWeekday,
         pauses,
+        countsForVoice,
         active: true,
         sortOrder: agent?.sortOrder ?? nextSortOrder,
       },
@@ -585,6 +589,23 @@ export function AgentModal({
               </select>
             </div>
           </div>
+
+          <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5">
+            <div>
+              <span className="block font-semibold text-slate-800">
+                Entra na capacidade de voz (fila de ligações)
+              </span>
+              <span className="text-[11px] text-slate-500">
+                Desmarque para quem atua na gestão/apoio (ex: Diniz) e não atende telefone
+              </span>
+            </div>
+            <input
+              type="checkbox"
+              checked={countsForVoice}
+              onChange={(e) => setCountsForVoice(e.target.checked)}
+              className="h-4 w-4 rounded accent-navy-900"
+            />
+          </label>
 
           {/* Turno Seg-Sex com atalhos rápidos e trava */}
           <div className="space-y-2.5 rounded-xl border border-slate-200 bg-slate-50 p-3.5">

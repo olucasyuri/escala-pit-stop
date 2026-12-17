@@ -355,6 +355,8 @@ export interface DayCapacityReport {
   dayMonth: string;
   isSaturday: boolean;
   scheduledCount: number;
+  voiceScheduledCount: number;
+  nonVoiceScheduledCount: number;
   offCount: number;
   absenceOffCount: number;
   hourly: HourlyCapacitySlot[];
@@ -420,9 +422,11 @@ export function computeDayCapacity(
     const pauses = getAbsolutePauseWindows(startMin, endMin, pauseSource);
     const totalShiftMinutes = endMin - startMin;
     const totalPauseMinutes = pauses.reduce((acc, p) => acc + p.durationMinutes, 0);
-    const effectiveMinutes =
-      Math.max(0, totalShiftMinutes - (settings.discountPauses ? totalPauseMinutes : 0)) *
-      occupancy;
+    const inVoice = agent.countsForVoice !== false;
+    const effectiveMinutes = inVoice
+      ? Math.max(0, totalShiftMinutes - (settings.discountPauses ? totalPauseMinutes : 0)) *
+        occupancy
+      : 0;
 
     timeline.push({
       agent,
@@ -433,7 +437,7 @@ export function computeDayCapacity(
       totalShiftMinutes,
       totalPauseMinutes,
       effectiveMinutes,
-      dailyCallsCapacity: effectiveMinutes / tma,
+      dailyCallsCapacity: inVoice ? effectiveMinutes / tma : 0,
     });
   }
 
@@ -459,6 +463,7 @@ export function computeDayCapacity(
     let totalPauseMinutes = 0;
 
     for (const row of timeline) {
+      if (row.agent.countsForVoice === false) continue;
       const schedOv = overlapMinutes(row.startMin, row.endMin, hStart, hEnd);
       if (schedOv <= 0) continue;
 
@@ -542,6 +547,9 @@ export function computeDayCapacity(
     }
   }
 
+  const voiceScheduledCount = timeline.filter((r) => r.agent.countsForVoice !== false).length;
+  const nonVoiceScheduledCount = timeline.length - voiceScheduledCount;
+
   return {
     date: dayInfo.date,
     weekday: dayInfo.weekday,
@@ -550,6 +558,8 @@ export function computeDayCapacity(
     dayMonth: dayInfo.dayMonth,
     isSaturday: dayInfo.isSaturday,
     scheduledCount: timeline.length,
+    voiceScheduledCount,
+    nonVoiceScheduledCount,
     offCount,
     absenceOffCount,
     hourly,

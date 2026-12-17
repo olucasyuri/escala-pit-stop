@@ -182,6 +182,7 @@ export async function loadWorkspace(): Promise<LoadWorkspaceResult> {
       saturdayPauses: Array.isArray(row.saturday_pauses_json)
         ? (row.saturday_pauses_json as PauseBlock[])
         : null,
+      countsForVoice: row.counts_for_voice === undefined ? true : Boolean(row.counts_for_voice),
       active: Boolean(row.active ?? true),
       sortOrder: Number(row.sort_order ?? 1),
     }));
@@ -369,6 +370,7 @@ export async function seedWorkspaceToSupabase(state: WorkspaceState): Promise<{ 
     default_off_weekday: a.defaultOffWeekday,
     pauses_json: a.pauses,
     saturday_pauses_json: a.saturdayPauses ?? null,
+    counts_for_voice: a.countsForVoice !== false,
     active: a.active,
     sort_order: a.sortOrder,
   }));
@@ -446,6 +448,7 @@ export async function upsertCallCenterAgent(
     default_off_weekday: agent.defaultOffWeekday,
     pauses_json: agent.pauses,
     saturday_pauses_json: agent.saturdayPauses ?? null,
+    counts_for_voice: agent.countsForVoice !== false,
     active: agent.active,
     sort_order: agent.sortOrder,
     updated_at: new Date().toISOString(),

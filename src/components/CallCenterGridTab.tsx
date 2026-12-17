@@ -229,6 +229,14 @@ export function CallCenterGridTab({
                         <span className="text-sm font-semibold text-slate-900 group-hover:text-navy-700 group-hover:underline">
                           {agent.name}
                         </span>
+                        {agent.countsForVoice === false && (
+                          <span
+                            title="Apoio à gestão — não entra na capacidade de voz"
+                            className="rounded-md border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[10px] font-bold text-amber-800"
+                          >
+                            Gestão
+                          </span>
+                        )}
                         <span className="text-[11px] font-medium text-slate-400">
                           {agent.period}
                         </span>
