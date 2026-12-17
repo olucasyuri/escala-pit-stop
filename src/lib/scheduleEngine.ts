@@ -79,6 +79,26 @@ export function getTodayIso(): string {
   return formatIsoDate(now.getFullYear(), now.getMonth() + 1, now.getDate());
 }
 
+/**
+ * Retorna a segunda-feira (YYYY-MM-DD) da semana operacional (Seg–Sáb)
+ * correspondente à data informada. Aos domingos, avança para a segunda seguinte.
+ */
+export function getMondayOfDate(iso: string): string {
+  const wd = getWeekday(iso); // 0=Dom, 1=Seg .. 6=Sáb
+  if (wd === 0) return addDays(iso, 1);
+  return addDays(iso, -(wd - 1));
+}
+
+export function getCurrentWeekMondayIso(): string {
+  return getMondayOfDate(getTodayIso());
+}
+
+/** Índice 0..5 (Seg..Sáb) do dia atual; aos domingos retorna 0 (Seg). */
+export function getTodayWeekdayIndex(referenceIso?: string): number {
+  const wd = getWeekday(referenceIso ?? getTodayIso());
+  return wd >= 1 && wd <= 6 ? wd - 1 : 0;
+}
+
 export function daysBetweenInclusive(startIso: string, endIso: string): number {
   const s = parseIsoDate(startIso);
   const e = parseIsoDate(endIso);

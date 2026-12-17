@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   BarChart3,
   Calendar,
@@ -66,11 +66,43 @@ export function OverviewAnalyticsTab({
   onNavigateTab,
   onSelectHourlyDay,
 }: OverviewAnalyticsTabProps) {
-  const [selectedDayIdx, setSelectedDayIdx] = useState<number>(0);
-  const todayIso = useMemo(() => getTodayIso(), []);
+  const [todayIso, setTodayIso] = useState<string>(() => getTodayIso());
+  const [selectedDayIdx, setSelectedDayIdx] = useState<number>(() => {
+    const today = getTodayIso();
+    const idx = weekSummary.days.findIndex((d) => d.date === today);
+    return idx >= 0 ? idx : 0;
+  });
+
+  // Mantém a data "Hoje" atualizada caso o navegador fique aberto na virada do dia
+  useEffect(() => {
+    const syncToday = () => {
+      const current = getTodayIso();
+      setTodayIso((prev) => (prev === current ? prev : current));
+    };
+    const onVis = () => {
+      if (document.visibilityState === "visible") syncToday();
+    };
+    const interval = setInterval(syncToday, 5 * 60 * 1000);
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener("visibilitychange", onVis);
+    };
+  }, []);
+
+  const todayIndexInWeek = useMemo(
+    () => weekSummary.days.findIndex((d) => d.date === todayIso),
+    [weekSummary.days, todayIso]
+  );
+
+  // Sempre que mudar a semana exibida ou virar o dia, seleciona "Hoje" se estiver na semana
+  useEffect(() => {
+    setSelectedDayIdx(todayIndexInWeek >= 0 ? todayIndexInWeek : 0);
+  }, [weekSummary.weekMonday, todayIndexInWeek]);
 
   const selectedDay: DayCapacityReport =
     weekSummary.days[selectedDayIdx] ?? weekSummary.days[0];
+  const isSelectedToday = selectedDay.date === todayIso;
 
   // Média por hora nas faixas ativas do dia selecionado (> 0 ligações)
   const activeHours = useMemo(
@@ -329,10 +361,15 @@ export function OverviewAnalyticsTab({
       <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <div>
-            <h3 className="flex items-center gap-2 text-base font-bold text-slate-900">
+            <h3 className="flex flex-wrap items-center gap-2 text-base font-bold text-slate-900">
               <BarChart3 className="h-4 w-4 text-navy-800" />
               Quantas Ligações Comporto por Hora — {selectedDay.fullLabel} (
               {selectedDay.dayMonth})
+              {isSelectedToday && (
+                <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-bold text-emerald-800">
+                  Hoje
+                </span>
+              )}
             </h3>
             <p className="text-xs text-slate-500">
               Capacidade líquida real por faixa horária (07h às 19h). Passe o mouse para
@@ -341,20 +378,38 @@ export function OverviewAnalyticsTab({
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
-            {weekSummary.days.map((d, idx) => (
-              <button
-                key={d.date}
-                type="button"
-                onClick={() => setSelectedDayIdx(idx)}
-                className={`rounded-lg px-2.5 py-1.5 text-xs font-semibold transition ${
-                  idx === selectedDayIdx
-                    ? "bg-navy-900 text-white shadow-sm"
-                    : "bg-slate-100 text-slate-600 hover:bg-slate-200"
-                }`}
-              >
-                {d.shortLabel} {d.dayMonth}
-              </button>
-            ))}
+            {weekSummary.days.map((d, idx) => {
+              const isTodayBtn = d.date === todayIso;
+              return (
+                <button
+                  key={d.date}
+                  type="button"
+                  onClick={() => setSelectedDayIdx(idx)}
+                  className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition ${
+                    idx === selectedDayIdx
+                      ? "bg-navy-900 text-white shadow-sm"
+                      : isTodayBtn
+                        ? "border border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100"
+                        : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+                  }`}
+                >
+                  <span>
+                    {d.shortLabel} {d.dayMonth}
+                  </span>
+                  {isTodayBtn && (
+                    <span
+                      className={`rounded px-1 text-[9px] font-bold uppercase ${
+                        idx === selectedDayIdx
+                          ? "bg-emerald-400/25 text-emerald-200"
+                          : "bg-emerald-200/80 text-emerald-900"
+                      }`}
+                    >
+                      Hoje
+                    </span>
+                  )}
+                </button>
+              );
+            })}
           </div>
         </div>
 

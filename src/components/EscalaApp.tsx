@@ -90,13 +90,15 @@ import {
   buildShiftMap,
   computeWeekAnalytics,
   getAbsencePhase,
+  getCurrentWeekMondayIso,
   getDefaultCompOffMonday,
   getTodayIso,
+  getTodayWeekdayIndex,
   getWeekday,
   resolveAgentShiftForDate,
   timeToMinutes,
 } from "@/lib/scheduleEngine";
-import { INITIAL_WEEK_MONDAY, createSeedWorkspaceState } from "@/lib/seedData";
+import { createSeedWorkspaceState } from "@/lib/seedData";
 import type {
   AnalyticsSettings,
   CallCenterAgent,
@@ -193,8 +195,34 @@ export function EscalaApp({
 
   const [activeTab, setActiveTab] = useState<AppSectionId>("overview");
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [weekMonday, setWeekMonday] = useState<string>(INITIAL_WEEK_MONDAY);
-  const [hourlyDayIdx, setHourlyDayIdx] = useState<number>(0);
+  const [weekMonday, setWeekMonday] = useState<string>(() =>
+    getCurrentWeekMondayIso()
+  );
+  const [hourlyDayIdx, setHourlyDayIdx] = useState<number>(() =>
+    getTodayWeekdayIndex()
+  );
+  const lastCalendarDayRef = useRef<string>(getTodayIso());
+
+  // Ao virar o dia com o site aberto, acompanha automaticamente o calendário
+  useEffect(() => {
+    const syncCalendarDay = () => {
+      const nowIso = getTodayIso();
+      if (nowIso !== lastCalendarDayRef.current) {
+        lastCalendarDayRef.current = nowIso;
+        setWeekMonday(getCurrentWeekMondayIso());
+        setHourlyDayIdx(getTodayWeekdayIndex(nowIso));
+      }
+    };
+    const onVis = () => {
+      if (document.visibilityState === "visible") syncCalendarDay();
+    };
+    const timer = setInterval(syncCalendarDay, 5 * 60 * 1000);
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVis);
+    };
+  }, []);
   const [absencePreselectId, setAbsencePreselectId] = useState<string | null>(null);
   const [vacationPreselectId, setVacationPreselectId] = useState<string | null>(null);
   const [downloadingExcel, setDownloadingExcel] = useState(false);
