@@ -108,6 +108,7 @@ import {
   buildScheduleOptimizationPlan,
 } from "@/lib/scheduleOptimizer";
 import type { TelephonyAnalyticsResponse } from "@/types/telephony";
+import type { WorkdeskTvLiveResponse } from "@/types/workdesk";
 import type {
   AnalyticsSettings,
   CallCenterAgent,
@@ -149,8 +150,9 @@ const SECTION_META: Record<
     subtitle: "Visão limpa de feriados, vésperas, trocas de folga e meta de escalados por data",
   },
   telephony: {
-    title: "Telefonia & Monitoramento (PDF / Planilha)",
-    subtitle: "Produtividade, desistentes (≥10s), rejeições em ramal, curva hora a hora e previsão futura",
+    title: "Central Telefônica — TV Workdesk (Ao Vivo)",
+    subtitle:
+      "Monitoramento em tempo real (30s), histórico automático Seg–Sex 07h–23:59, relatórios Excel e otimizador NR-17",
   },
   rhid: {
     title: "Ponto & Banco de Horas (RHiD)",
@@ -240,8 +242,9 @@ export function EscalaApp({
   const [telephonyData, setTelephonyData] = useState<TelephonyAnalyticsResponse | null>(
     null
   );
+  const [workdeskLive, setWorkdeskLive] = useState<WorkdeskTvLiveResponse | null>(null);
   const [telephonySubView, setTelephonySubView] =
-    useState<TelephonySubView>("overview");
+    useState<TelephonySubView>("live");
   const [applyingOptimization, setApplyingOptimization] = useState(false);
 
   // Modais / Drawers
@@ -316,6 +319,33 @@ export function EscalaApp({
   useEffect(() => {
     void refreshTelephonyHub();
   }, [refreshTelephonyHub]);
+
+  // Pulso ao vivo da nova Central (TV Workdesk) para o Painel Geral
+  useEffect(() => {
+    let mounted = true;
+    const loadLivePulse = async () => {
+      try {
+        const res = await fetch(`/api/telephony/live?t=${Date.now()}`, {
+          cache: "no-store",
+        });
+        if (!res.ok) return;
+        const json = (await res.json()) as WorkdeskTvLiveResponse;
+        if (mounted && json?.live) setWorkdeskLive(json);
+      } catch {
+        // silencioso
+      }
+    };
+    void loadLivePulse();
+    const timer = setInterval(() => {
+      if (typeof document === "undefined" || document.visibilityState === "visible") {
+        void loadLivePulse();
+      }
+    }, 60_000);
+    return () => {
+      mounted = false;
+      clearInterval(timer);
+    };
+  }, []);
 
   // Registra Service Worker (/sw.js) e escuta cliques nos pop-ups nativos do Windows
   useEffect(() => {
@@ -611,7 +641,7 @@ export function EscalaApp({
     }
   }, []);
 
-  const openTelephonySection = useCallback((subView: TelephonySubView = "overview") => {
+  const openTelephonySection = useCallback((subView: TelephonySubView = "live") => {
     setTelephonySubView(subView);
     setActiveTab("telephony");
     setMobileMenuOpen(false);
@@ -2051,6 +2081,7 @@ export function EscalaApp({
               announcements={workspace.announcements}
               trainings={workspace.trainings}
               telephonyData={telephonyData}
+              workdeskLive={workdeskLive}
               optimizationPlan={optimizationPlan}
               onChangeSettings={handleChangeSettings}
               onNavigateTab={navigateTo}
@@ -2138,6 +2169,7 @@ export function EscalaApp({
               isManager={currentUser.isAdmin}
               settings={workspace.settings}
               initialSubView={telephonySubView}
+              telephonyBaseData={telephonyData}
               optimizationPlan={optimizationPlan}
               applyingOptimization={applyingOptimization}
               onApplyRealDemandToSchedule={(wdDemand, satDemand) => {
@@ -2147,12 +2179,12 @@ export function EscalaApp({
                   saturdayHourlyDemand: satDemand,
                 });
                 showToast(
-                  "Curva real hora a hora (Seg–Sex e Sábado) aplicada nas metas da escala!"
+                  "Curva real hora a hora aplicada nas metas da escala!"
                 );
               }}
               onApplyOptimizationAll={handleApplyOptimizationAll}
               onApplyOptimizationSingle={handleApplyOptimizationSingle}
-              onDataMutated={() => void refreshTelephonyHub()}
+              onLiveUpdated={setWorkdeskLive}
               onToast={showToast}
             />
           )}

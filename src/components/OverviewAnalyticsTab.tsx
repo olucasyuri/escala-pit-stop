@@ -34,6 +34,7 @@ import { SEED_SETTINGS } from "@/lib/seedData";
 import { formatSecAsMmSs } from "@/lib/telephonyAnalytics";
 import type { ScheduleOptimizationPlan } from "@/lib/scheduleOptimizer";
 import type { TelephonyAnalyticsResponse } from "@/types/telephony";
+import type { WorkdeskTvLiveResponse } from "@/types/workdesk";
 
 export type AppSectionId =
   | "overview"
@@ -57,6 +58,7 @@ interface OverviewAnalyticsTabProps {
   announcements: TeamAnnouncement[];
   trainings: EmployeeTraining[];
   telephonyData?: TelephonyAnalyticsResponse | null;
+  workdeskLive?: WorkdeskTvLiveResponse | null;
   optimizationPlan?: ScheduleOptimizationPlan | null;
   onChangeSettings: (next: AnalyticsSettings) => void;
   onNavigateTab: (tab: AppSectionId) => void;
@@ -71,6 +73,7 @@ export function OverviewAnalyticsTab({
   announcements,
   trainings,
   telephonyData,
+  workdeskLive,
   optimizationPlan,
   onChangeSettings,
   onNavigateTab,
@@ -285,13 +288,20 @@ export function OverviewAnalyticsTab({
               </div>
               <div>
                 <p className="flex flex-wrap items-center gap-2 text-xs font-bold text-amber-100">
-                  Pulso Real da Central Telefônica (≥{telephonyData.minDurationSec}s)
-                  <span className="rounded-full bg-emerald-500/20 px-2 py-0.5 font-mono text-[10px] font-bold text-emerald-300">
-                    {telephonyData.kpis.totalCalls.toLocaleString("pt-BR")} lig. válidas
-                  </span>
+                  Pulso Real da Central Telefônica (TV Workdesk)
+                  {workdeskLive && (
+                    <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/20 px-2 py-0.5 font-mono text-[10px] font-bold text-emerald-300">
+                      <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                      Ao Vivo: {workdeskLive.live.telephony.waiting} fila ·{" "}
+                      {workdeskLive.live.telephony.talking} falando ·{" "}
+                      {workdeskLive.live.metrics.onlineCount} online
+                    </span>
+                  )}
                 </p>
                 <p className="text-[11px] text-amber-200/75">
-                  Toda a capacidade, pausas e sugestões da escala são guiadas por esta curva real.
+                  {workdeskLive
+                    ? `Hoje (Workdesk): ${workdeskLive.live.telephony.answered} atend. / ${workdeskLive.live.telephony.abandoned} aband. · Captura automática Seg–Sex 07:00–23:59.`
+                    : "Toda a capacidade, pausas e sugestões da escala são guiadas por esta curva real."}
                 </p>
               </div>
             </div>

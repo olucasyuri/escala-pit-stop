@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -10,23 +10,22 @@ import {
   CheckCircle2,
   Clock,
   Coffee,
+  Database,
+  ExternalLink,
   FileSpreadsheet,
-  FileText,
-  Filter,
+  Headphones,
   Loader2,
   PhoneCall,
+  PhoneIncoming,
   PhoneMissed,
+  Radio,
   RefreshCw,
-  ShieldAlert,
   Sparkles,
-  Trash2,
   TrendingUp,
-  Upload,
   Users,
   Utensils,
   Wand2,
 } from "lucide-react";
-import { formatBrDate } from "@/lib/scheduleEngine";
 import { formatSecAsMmSs } from "@/lib/telephonyAnalytics";
 import {
   formatPauseBlocksSummary,
@@ -34,18 +33,19 @@ import {
 } from "@/lib/scheduleOptimizer";
 import type { AnalyticsSettings } from "@/types/schedule";
 import type { TelephonyAnalyticsResponse } from "@/types/telephony";
+import {
+  WORKDESK_TV_PUBLIC_URL,
+  type WorkdeskHistoryResponse,
+  type WorkdeskTvLiveResponse,
+} from "@/types/workdesk";
 
-export type TelephonySubView =
-  | "overview"
-  | "optimizer"
-  | "agents"
-  | "forecast"
-  | "imports";
+export type TelephonySubView = "live" | "history" | "optimizer" | "forecast";
 
 interface TelephonyMonitorTabProps {
   isManager: boolean;
   settings: AnalyticsSettings;
   initialSubView?: TelephonySubView;
+  telephonyBaseData?: TelephonyAnalyticsResponse | null;
   optimizationPlan?: ScheduleOptimizationPlan | null;
   applyingOptimization?: boolean;
   onApplyRealDemandToSchedule: (
@@ -59,1638 +59,1629 @@ interface TelephonyMonitorTabProps {
     agentId: string,
     scope: "pauses_only" | "shift_and_pauses" | "saturday_only"
   ) => Promise<void>;
-  onDataMutated?: () => void;
+  onLiveUpdated?: (payload: WorkdeskTvLiveResponse) => void;
   onToast: (message: string) => void;
+}
+
+const STATUS_META: Record<
+  string,
+  { label: string; badge: string; dot: string; order: number }
+> = {
+  talking: {
+    label: "Em Ligação",
+    badge: "bg-emerald-100 text-emerald-800 border-emerald-200",
+    dot: "bg-emerald-500",
+    order: 0,
+  },
+  busy: {
+    label: "Ocupado",
+    badge: "bg-emerald-100 text-emerald-800 border-emerald-200",
+    dot: "bg-emerald-500",
+    order: 1,
+  },
+  online: {
+    label: "Disponível",
+    badge: "bg-sky-100 text-sky-800 border-sky-200",
+    dot: "bg-sky-500",
+    order: 2,
+  },
+  free: {
+    label: "Livre",
+    badge: "bg-sky-100 text-sky-800 border-sky-200",
+    dot: "bg-sky-500",
+    order: 2,
+  },
+  paused: {
+    label: "Em Pausa",
+    badge: "bg-amber-100 text-amber-800 border-amber-200",
+    dot: "bg-amber-500",
+    order: 3,
+  },
+  offline: {
+    label: "Offline",
+    badge: "bg-slate-100 text-slate-500 border-slate-200",
+    dot: "bg-slate-400",
+    order: 4,
+  },
+};
+
+function getStatusMeta(status: string) {
+  const key = status.toLowerCase();
+  return (
+    STATUS_META[key] || {
+      label: status || "Offline",
+      badge: "bg-slate-100 text-slate-600 border-slate-200",
+      dot: "bg-slate-400",
+      order: 5,
+    }
+  );
 }
 
 export function TelephonyMonitorTab({
   isManager,
   settings,
-  initialSubView = "overview",
+  initialSubView = "live",
+  telephonyBaseData,
   optimizationPlan,
   applyingOptimization = false,
   onApplyRealDemandToSchedule,
   onApplyOptimizationAll,
   onApplyOptimizationSingle,
-  onDataMutated,
+  onLiveUpdated,
   onToast,
 }: TelephonyMonitorTabProps) {
-  const [data, setData] = useState<TelephonyAnalyticsResponse | null>(null);
-  const [loading, setLoading] = useState<boolean>(true);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [subView, setSubView] = useState<TelephonySubView>(initialSubView);
   const [applyingSingleId, setApplyingSingleId] = useState<string | null>(null);
+
+  // Estado Ao Vivo (Workdesk TV)
+  const [livePayload, setLivePayload] = useState<WorkdeskTvLiveResponse | null>(null);
+  const [liveLoading, setLiveLoading] = useState<boolean>(true);
+  const [liveError, setLiveError] = useState<string | null>(null);
+  const [syncingNow, setSyncingNow] = useState<boolean>(false);
+
+  // Estado Histórico Workdesk (Supabase)
+  const [historyData, setHistoryData] = useState<WorkdeskHistoryResponse | null>(null);
+  const [historyLoading, setHistoryLoading] = useState<boolean>(false);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const [dateFrom, setDateFrom] = useState<string>("");
+  const [dateTo, setDateTo] = useState<string>("");
+  const [selectedSampleDate, setSelectedSampleDate] = useState<string>("");
+  const [exportingExcel, setExportingExcel] = useState<boolean>(false);
 
   useEffect(() => {
     setSubView(initialSubView);
   }, [initialSubView]);
 
-  // Filtros
-  const [dateFrom, setDateFrom] = useState<string>("");
-  const [dateTo, setDateTo] = useState<string>("");
-  const [queueFilter, setQueueFilter] = useState<string>("ALL");
-  const [ignoreShortLt10, setIgnoreShortLt10] = useState<boolean>(true);
-  const [hourlyMode, setHourlyMode] = useState<"weekdays" | "saturdays">("weekdays");
-  const [showOtherAgents, setShowOtherAgents] = useState<boolean>(false);
+  const fetchLive = useCallback(
+    async (silent = false) => {
+      if (!silent) setLiveLoading(true);
+      setLiveError(null);
+      try {
+        const res = await fetch(`/api/telephony/live?t=${Date.now()}`, {
+          cache: "no-store",
+        });
+        const json = await res.json();
+        if (!res.ok) {
+          setLiveError(json?.error || "Falha ao ler dados ao vivo da TV Workdesk.");
+        } else {
+          const typed = json as WorkdeskTvLiveResponse;
+          setLivePayload(typed);
+          onLiveUpdated?.(typed);
+        }
+      } catch (err) {
+        setLiveError(
+          err instanceof Error
+            ? err.message
+            : "Erro de conexão com a TV Workdesk."
+        );
+      } finally {
+        if (!silent) setLiveLoading(false);
+      }
+    },
+    [onLiveUpdated]
+  );
 
-  // Upload
-  const [uploading, setUploading] = useState<boolean>(false);
-  const [uploadCallType, setUploadCallType] = useState<"auto" | "answered" | "abandoned">("auto");
-  const [dragActive, setDragActive] = useState<boolean>(false);
-  const [deletingImportId, setDeletingImportId] = useState<string | null>(null);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
-
-  const fetchAnalytics = useCallback(async () => {
-    setLoading(true);
-    setErrorMsg(null);
+  const fetchHistory = useCallback(async () => {
+    setHistoryLoading(true);
+    setHistoryError(null);
     try {
       const qs = new URLSearchParams();
       if (dateFrom) qs.set("from", dateFrom);
       if (dateTo) qs.set("to", dateTo);
-      if (queueFilter && queueFilter !== "ALL") qs.set("queue", queueFilter);
-      qs.set("minSec", ignoreShortLt10 ? "10" : "0");
+      if (selectedSampleDate) qs.set("sampleDate", selectedSampleDate);
 
-      const res = await fetch(`/api/telephony?${qs.toString()}`, {
+      const res = await fetch(`/api/telephony/workdesk-history?${qs.toString()}`, {
         cache: "no-store",
       });
       const json = await res.json();
       if (!res.ok) {
-        setErrorMsg(json?.error || "Falha ao carregar dados de telefonia.");
+        setHistoryError(json?.error || "Erro ao carregar histórico gravado.");
       } else {
-        setData(json as TelephonyAnalyticsResponse);
+        setHistoryData(json as WorkdeskHistoryResponse);
       }
     } catch (err) {
-      setErrorMsg(
-        err instanceof Error ? err.message : "Erro de rede ao consultar telefonia."
+      setHistoryError(
+        err instanceof Error ? err.message : "Erro ao consultar histórico."
       );
     } finally {
-      setLoading(false);
+      setHistoryLoading(false);
     }
-  }, [dateFrom, dateTo, queueFilter, ignoreShortLt10]);
+  }, [dateFrom, dateTo, selectedSampleDate]);
+
+  // Carrega ao vivo + polling automático a cada 30s
+  useEffect(() => {
+    void fetchLive(false);
+    const timer = setInterval(() => {
+      if (typeof document === "undefined" || document.visibilityState === "visible") {
+        void fetchLive(true);
+      }
+    }, 30_000);
+    return () => clearInterval(timer);
+  }, [fetchLive]);
 
   useEffect(() => {
-    void fetchAnalytics();
-  }, [fetchAnalytics]);
+    void fetchHistory();
+  }, [fetchHistory]);
 
-  const handleFilesUpload = async (fileList: FileList | File[]) => {
-    const files = Array.from(fileList).filter((f) => f.size > 0);
-    if (files.length === 0) return;
-
-    setUploading(true);
-    setErrorMsg(null);
+  const handleManualSync = async () => {
+    setSyncingNow(true);
     try {
-      const fd = new FormData();
-      fd.set("callType", uploadCallType);
-      for (const f of files) {
-        fd.append("files", f);
-      }
-      const res = await fetch("/api/telephony/import", {
-        method: "POST",
-        body: fd,
-      });
+      const res = await fetch("/api/telephony/sync", { method: "POST" });
       const json = await res.json();
       if (!res.ok) {
-        setErrorMsg(json?.error || "Erro ao importar relatório.");
-        onToast(json?.error || "Erro ao importar relatório.");
-      } else {
+        onToast(json?.error || "Erro ao sincronizar captura.");
+      } else if (json?.skipped) {
         onToast(
-          `Importado! ${json.validRowsGe10.toLocaleString("pt-BR")} chamadas válidas (≥10s) · ${json.shortRowsLt10} curtas (<10s) filtradas.`
+          json.reason ||
+            "Fora da janela de gravação (Seg–Sex 07:00–23:59 BRT)."
         );
-        await fetchAnalytics();
-        onDataMutated?.();
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : "Falha no upload.";
-      setErrorMsg(msg);
-      onToast(msg);
-    } finally {
-      setUploading(false);
-      if (fileInputRef.current) fileInputRef.current.value = "";
-    }
-  };
-
-  const handleDeleteImport = async (importId: string, fileName: string) => {
-    if (
-      !window.confirm(
-        `Remover o lote "${fileName}" e todas as chamadas vinculadas a essa importação?`
-      )
-    ) {
-      return;
-    }
-    setDeletingImportId(importId);
-    try {
-      const res = await fetch(`/api/telephony?importId=${encodeURIComponent(importId)}`, {
-        method: "DELETE",
-      });
-      const json = await res.json();
-      if (!res.ok) {
-        onToast(json?.error || "Erro ao remover importação.");
       } else {
-        onToast(`Importação "${fileName}" removida.`);
-        await fetchAnalytics();
-        onDataMutated?.();
+        onToast("Snapshot gravado no histórico do Supabase com sucesso!");
+        await Promise.all([fetchLive(true), fetchHistory()]);
       }
     } finally {
-      setDeletingImportId(null);
+      setSyncingNow(false);
     }
   };
 
-  const applyPreset = (preset: "all" | "nov" | "dec" | "last7") => {
+  const handleDownloadWorkdeskExcel = async () => {
+    setExportingExcel(true);
+    try {
+      const qs = new URLSearchParams();
+      if (dateFrom) qs.set("from", dateFrom);
+      if (dateTo) qs.set("to", dateTo);
+      const res = await fetch(`/api/telephony/workdesk-export?${qs.toString()}`, {
+        cache: "no-store",
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `Relatorio_Central_Workdesk_${dateFrom || "inicio"}_${dateTo || "hoje"}.xlsx`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+      onToast("Relatório Excel da Nova Central baixado!");
+    } catch {
+      onToast("Erro ao gerar relatório Excel.");
+    } finally {
+      setExportingExcel(false);
+    }
+  };
+
+  const applyDatePreset = (preset: "all" | "7d" | "30d" | "month") => {
     if (preset === "all") {
       setDateFrom("");
       setDateTo("");
       return;
     }
-    if (preset === "nov") {
-      setDateFrom("2026-11-01");
-      setDateTo("2026-11-30");
+    const now = new Date();
+    const toIso = (dt: Date) =>
+      `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(
+        dt.getDate()
+      ).padStart(2, "0")}`;
+
+    if (preset === "month") {
+      const first = new Date(now.getFullYear(), now.getMonth(), 1);
+      setDateFrom(toIso(first));
+      setDateTo(toIso(now));
       return;
     }
-    if (preset === "dec") {
-      setDateFrom("2026-12-01");
-      setDateTo(data?.availableTo || "2026-12-31");
-      return;
-    }
-    if (preset === "last7") {
-      const end = data?.availableTo || "2026-12-16";
-      const [y, m, d] = end.split("-").map(Number);
-      const dt = new Date(Date.UTC(y, m - 1, d - 6));
-      const start = `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, "0")}-${String(dt.getUTCDate()).padStart(2, "0")}`;
-      setDateFrom(start);
-      setDateTo(end);
-    }
+    const delta = preset === "7d" ? 7 : 30;
+    const start = new Date(now.getTime() - delta * 86400_000);
+    setDateFrom(toIso(start));
+    setDateTo(toIso(now));
   };
 
-  const hourlySlots = useMemo(() => {
-    if (!data) return [];
-    return hourlyMode === "weekdays" ? data.hourlyWeekdays : data.hourlySaturdays;
-  }, [data, hourlyMode]);
+  const live = livePayload?.live ?? null;
+  const capture = livePayload?.capture ?? null;
 
-  const hourlyMax = useMemo(() => {
-    let m = 10;
-    for (const h of hourlySlots) {
-      m = Math.max(m, h.totalAvg, h.p85Total);
-    }
+  const sortedLiveOperators = useMemo(() => {
+    if (!live) return [];
+    return [...live.telephony.operators].sort((a, b) => {
+      const oa = getStatusMeta(a.status).order;
+      const ob = getStatusMeta(b.status).order;
+      if (oa !== ob) return oa - ob;
+      if (b.answered !== a.answered) return b.answered - a.answered;
+      return a.name.localeCompare(b.name, "pt-BR");
+    });
+  }, [live]);
+
+  const liveHourlyWindow = useMemo(() => {
+    if (!live) return [];
+    return live.hourly.filter((h) => h.hour >= 7 && h.hour <= 23);
+  }, [live]);
+
+  const liveHourlyMax = useMemo(() => {
+    let m = 5;
+    for (const h of liveHourlyWindow) m = Math.max(m, h.count);
     return Math.ceil(m / 5) * 5;
-  }, [hourlySlots]);
+  }, [liveHourlyWindow]);
 
-  const dailyMax = useMemo(() => {
-    if (!data) return 100;
-    let m = 50;
-    for (const d of data.daily) m = Math.max(m, d.total);
-    return Math.ceil(m / 20) * 20;
-  }, [data]);
+  const historyHourlyMax = useMemo(() => {
+    if (!historyData) return 10;
+    let m = 5;
+    for (const h of historyData.hourlyAvg) m = Math.max(m, h.avgCount, h.maxCount);
+    return Math.ceil(m / 5) * 5;
+  }, [historyData]);
 
-  const filteredAgents = useMemo(() => {
-    if (!data) return [];
-    if (showOtherAgents) return data.agents;
-    return data.agents.filter((a) => a.category === "cc_team");
-  }, [data, showOtherAgents]);
-
-  const totalExcludedShort =
-    (data?.excludedShortAnswered ?? 0) + (data?.excludedShortAbandoned ?? 0);
+  const tvPublicUrl = WORKDESK_TV_PUBLIC_URL;
 
   return (
     <div className="space-y-5">
-      {/* Barra de Upload Rápido (PDF Sistema Call Center / Excel / CSV) */}
-      <section
-        onDragOver={(e) => {
-          e.preventDefault();
-          setDragActive(true);
-        }}
-        onDragLeave={() => setDragActive(false)}
-        onDrop={(e) => {
-          e.preventDefault();
-          setDragActive(false);
-          if (e.dataTransfer.files?.length) {
-            void handleFilesUpload(e.dataTransfer.files);
-          }
-        }}
-        className={`rounded-2xl border-2 border-dashed p-4 transition ${
-          dragActive
-            ? "border-navy-700 bg-navy-50/70"
-            : "border-slate-300 bg-white hover:border-slate-400"
-        }`}
-      >
+      {/* Cabeçalho Integrado da Nova Central (Softcom Workdesk TV) */}
+      <section className="rounded-2xl border border-amber-300/70 bg-gradient-to-r from-[#171127] via-[#1f1635] to-[#171127] p-4 text-amber-50 shadow-sm">
         <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
           <div className="flex items-start gap-3">
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-navy-900 text-amber-300 shadow-sm">
-              <Upload className="h-5 w-5" />
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-emerald-400/40 bg-emerald-500/15 text-emerald-300">
+              <Radio className="h-5 w-5 animate-pulse" />
             </div>
             <div>
-              <h3 className="text-sm font-bold text-slate-900">
-                Alimentar Monitoramento com Relatórios (PDF, Excel ou CSV)
-              </h3>
-              <p className="text-xs text-slate-500">
-                Arraste os PDFs diretos do <strong>Sistema Call Center</strong>{" "}
-                (Atendidas e/ou Desistentes) ou planilhas <strong>.xlsx / .csv</strong>.
-                Deduplicação automática por protocolo — sem duplicar datas repetidas.
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-sm font-extrabold text-amber-100">
+                  {live?.panelName || "TV Pitstop"} — Central Softcom Workdesk (Ao Vivo)
+                </h3>
+                {capture ? (
+                  <span
+                    className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                      capture.isWithinWindow
+                        ? "bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-400/40"
+                        : "bg-amber-500/20 text-amber-200 ring-1 ring-amber-400/40"
+                    }`}
+                  >
+                    {capture.isWithinWindow
+                      ? `Gravando histórico · ${capture.weekdayLabel} ${capture.brtTime}`
+                      : `Visualização ao vivo · Gravação pausada (${capture.weekdayLabel} ${capture.brtTime})`}
+                  </span>
+                ) : null}
+              </div>
+              <p className="mt-0.5 text-xs text-amber-200/80">
+                Captura automática na nuvem via Supabase{" "}
+                <strong className="text-amber-100">
+                  Seg–Sex das 07:00 às 23:59 (a cada 15 min + fechamento 23:59)
+                </strong>
+                . Painel ao vivo atualiza a cada 30s.
               </p>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <select
-              value={uploadCallType}
-              onChange={(e) =>
-                setUploadCallType(e.target.value as "auto" | "answered" | "abandoned")
-              }
-              title="Tipo de relatório ao importar"
-              className="rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-2 text-xs font-semibold text-slate-700 focus:border-navy-700 focus:outline-none"
-            >
-              <option value="auto">Detectar automático</option>
-              <option value="answered">Forçar: Atendidas</option>
-              <option value="abandoned">Forçar: Desistentes</option>
-            </select>
-
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept=".pdf,.xlsx,.xlsm,.csv,.txt"
-              multiple
-              onChange={(e) => {
-                if (e.target.files?.length) {
-                  void handleFilesUpload(e.target.files);
-                }
-              }}
-              className="hidden"
-            />
-
             <button
               type="button"
-              disabled={uploading}
-              onClick={() => fileInputRef.current?.click()}
-              className="inline-flex items-center gap-2 rounded-xl bg-navy-900 px-4 py-2 text-xs font-bold text-white shadow-sm transition hover:bg-navy-800 disabled:opacity-60"
+              onClick={() => void fetchLive(false)}
+              disabled={liveLoading}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-amber-300/35 bg-white/10 px-3 py-1.5 text-xs font-bold text-amber-100 transition hover:bg-white/20 disabled:opacity-60"
             >
-              {uploading ? (
-                <Loader2 className="h-4 w-4 animate-spin" />
-              ) : (
-                <Upload className="h-4 w-4" />
-              )}
-              {uploading ? "Processando relatório..." : "Importar PDF / Excel"}
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${liveLoading ? "animate-spin" : ""}`}
+              />
+              Atualizar Agora
             </button>
+
+            {isManager && (
+              <button
+                type="button"
+                onClick={() => void handleManualSync()}
+                disabled={syncingNow}
+                title="Forçar captura imediata se estiver na janela Seg–Sex 07:00–23:59"
+                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-3 py-1.5 text-xs font-extrabold text-white shadow-sm transition hover:bg-emerald-600 disabled:opacity-60"
+              >
+                {syncingNow ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Database className="h-3.5 w-3.5" />
+                )}
+                Capturar Snapshot
+              </button>
+            )}
+
+            <a
+              href={tvPublicUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1 rounded-xl border border-white/15 bg-white/5 px-2.5 py-1.5 text-xs font-semibold text-amber-200 transition hover:bg-white/15"
+              title="Abrir painel original da TV Workdesk em nova aba"
+            >
+              TV Original
+              <ExternalLink className="h-3 w-3" />
+            </a>
           </div>
         </div>
       </section>
 
-      {/* Barra de Filtros + Regra <10s + Sub-abas */}
-      <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
-        <div className="flex flex-col gap-3 xl:flex-row xl:items-center xl:justify-between">
-          {/* Sub-abas */}
-          <div className="flex flex-wrap items-center gap-1.5 rounded-xl bg-slate-100 p-1">
-            {(
-              [
-                { id: "overview", label: "Visão Geral & Hora a Hora", icon: BarChart3 },
-                { id: "optimizer", label: "Otimizador (Entradas & Pausas)", icon: Wand2 },
-                { id: "agents", label: "Produtividade & Rejeições", icon: Users },
-                { id: "forecast", label: "Previsão Futura", icon: TrendingUp },
-                {
-                  id: "imports",
-                  label: `Importações (${data?.imports.length ?? 0})`,
-                  icon: FileSpreadsheet,
-                },
-              ] as const
-            ).map((tab) => {
-              const Icon = tab.icon;
-              const active = subView === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => setSubView(tab.id)}
-                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition ${
-                    active
-                      ? "bg-navy-900 text-white shadow-sm"
-                      : "text-slate-600 hover:bg-white hover:text-slate-900"
-                  }`}
-                >
-                  <Icon className="h-3.5 w-3.5" />
-                  {tab.label}
-                </button>
-              );
-            })}
-          </div>
-
-          {/* Filtro <10s + Atalhos de Período */}
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setIgnoreShortLt10((prev) => !prev)}
-              className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-bold transition ${
-                ignoreShortLt10
-                  ? "border-emerald-300 bg-emerald-50 text-emerald-800"
-                  : "border-amber-300 bg-amber-50 text-amber-800"
-              }`}
-              title="Clique para alternar entre ignorar ou incluir chamadas menores que 10 segundos"
-            >
-              <Filter className="h-3.5 w-3.5" />
-              {ignoreShortLt10
-                ? `Desconsiderando < 10s (${totalExcludedShort} filtradas)`
-                : "Incluindo chamadas < 10s"}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => void fetchAnalytics()}
-              disabled={loading}
-              className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-50"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-              Atualizar
-            </button>
-          </div>
+      {/* Navegação de Sub-abas */}
+      <section className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-3 shadow-sm">
+        <div className="flex flex-wrap items-center gap-1.5 rounded-xl bg-slate-100 p-1">
+          {(
+            [
+              { id: "live", label: "Ao Vivo (TV Workdesk)", icon: Radio },
+              {
+                id: "history",
+                label: `Histórico & Relatórios (${historyData?.daysCount ?? 0}d)`,
+                icon: BarChart3,
+              },
+              { id: "optimizer", label: "Otimizador (Entradas & Pausas)", icon: Wand2 },
+              { id: "forecast", label: "Previsão & Base", icon: TrendingUp },
+            ] as const
+          ).map((tab) => {
+            const Icon = tab.icon;
+            const active = subView === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setSubView(tab.id)}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition ${
+                  active
+                    ? "bg-navy-900 text-white shadow-sm"
+                    : "text-slate-600 hover:bg-white hover:text-slate-900"
+                }`}
+              >
+                <Icon className="h-3.5 w-3.5" />
+                {tab.label}
+              </button>
+            );
+          })}
         </div>
 
-        {/* Linha de filtros de data e fila */}
-        <div className="mt-3 flex flex-wrap items-center justify-between gap-2.5 border-t border-slate-100 pt-3 text-xs">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span className="font-semibold text-slate-500">Período:</span>
-            <button
-              type="button"
-              onClick={() => applyPreset("all")}
-              className={`rounded-lg px-2.5 py-1 font-semibold transition ${
-                !dateFrom && !dateTo
-                  ? "bg-navy-900 text-white"
-                  : "bg-slate-100 text-slate-600 hover:bg-slate-200"
-              }`}
-            >
-              Todo Histórico
-            </button>
-            <button
-              type="button"
-              onClick={() => applyPreset("nov")}
-              className={`rounded-lg px-2.5 py-1 font-semibold transition ${
-                dateFrom === "2026-11-01" && dateTo === "2026-11-30"
-                  ? "bg-navy-900 text-white"
-                  : "bg-slate-100 text-slate-600 hover:bg-slate-200"
-              }`}
-            >
-              Novembro
-            </button>
-            <button
-              type="button"
-              onClick={() => applyPreset("dec")}
-              className={`rounded-lg px-2.5 py-1 font-semibold transition ${
-                dateFrom === "2026-12-01"
-                  ? "bg-navy-900 text-white"
-                  : "bg-slate-100 text-slate-600 hover:bg-slate-200"
-              }`}
-            >
-              Dezembro
-            </button>
-            <button
-              type="button"
-              onClick={() => applyPreset("last7")}
-              className="rounded-lg bg-slate-100 px-2.5 py-1 font-semibold text-slate-600 hover:bg-slate-200"
-            >
-              Últimos 7 dias
-            </button>
-
-            <div className="ml-1 flex items-center gap-1">
-              <input
-                type="date"
-                value={dateFrom}
-                onChange={(e) => setDateFrom(e.target.value)}
-                className="rounded-lg border border-slate-200 px-2 py-1 font-mono text-[11px] text-slate-700"
-              />
-              <span className="text-slate-400">até</span>
-              <input
-                type="date"
-                value={dateTo}
-                onChange={(e) => setDateTo(e.target.value)}
-                className="rounded-lg border border-slate-200 px-2 py-1 font-mono text-[11px] text-slate-700"
-              />
-            </div>
-          </div>
-
-          <div className="flex items-center gap-2">
-            <span className="font-semibold text-slate-500">Fila:</span>
-            <select
-              value={queueFilter}
-              onChange={(e) => setQueueFilter(e.target.value)}
-              className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-semibold text-slate-700"
-            >
-              <option value="ALL">Todas as filas</option>
-              {(data?.queues ?? []).map((q) => (
-                <option key={q} value={q}>
-                  {q}
-                </option>
-              ))}
-            </select>
-          </div>
-        </div>
+        <span className="text-[11px] font-medium text-slate-500">
+          {live?.unitName ? `${live.unitName} · Fila ${live.queueName}` : "Softcom Workdesk"}
+        </span>
       </section>
 
-      {errorMsg && (
+      {liveError && (
         <div className="flex items-center gap-2 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs font-semibold text-rose-800">
           <AlertTriangle className="h-4 w-4 shrink-0" />
-          <span>{errorMsg}</span>
+          <span>{liveError}</span>
         </div>
       )}
 
-      {loading && !data ? (
-        <div className="flex items-center justify-center gap-2.5 rounded-2xl border border-slate-200 bg-white py-16 text-sm font-semibold text-slate-500">
-          <Loader2 className="h-5 w-5 animate-spin text-navy-800" />
-          Carregando indicadores da central telefônica...
-        </div>
-      ) : !data || data.kpis.totalCalls === 0 ? (
-        <div className="rounded-2xl border border-slate-200 bg-white px-6 py-12 text-center">
-          <PhoneCall className="mx-auto h-8 w-8 text-slate-300" />
-          <p className="mt-3 text-sm font-bold text-slate-800">
-            Nenhuma chamada encontrada neste filtro
-          </p>
-          <p className="mt-1 text-xs text-slate-500">
-            Importe um PDF do Sistema Call Center ou ajuste o filtro de período acima.
-          </p>
-        </div>
-      ) : (
-        <>
-          {/* ================= SUB-ABA 1: VISÃO GERAL & HORA A HORA ================= */}
-          {subView === "overview" && (
-            <div className="space-y-5">
-              {/* 5 KPIs Executivos */}
-              <section className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 xl:grid-cols-5">
-                {/* 1. Atendidas */}
-                <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+      {/* ================= SUB-ABA 1: AO VIVO (TV WORKDESK) ================= */}
+      {subView === "live" && (
+        <div className="space-y-5">
+          {liveLoading && !live ? (
+            <div className="flex items-center justify-center gap-2.5 rounded-2xl border border-slate-200 bg-white py-16 text-sm font-semibold text-slate-500">
+              <Loader2 className="h-5 w-5 animate-spin text-navy-800" />
+              Conectando ao painel ao vivo da TV Workdesk...
+            </div>
+          ) : live ? (
+            <>
+              {/* 6 KPIs em Tempo Real */}
+              <section className="grid grid-cols-2 gap-3.5 lg:grid-cols-3 xl:grid-cols-6">
+                {/* 1. Fila Agora */}
+                <div
+                  className={`rounded-2xl border p-4 shadow-sm ${
+                    live.telephony.waiting > 0
+                      ? "border-rose-300 bg-rose-50/70"
+                      : "border-slate-200 bg-white"
+                  }`}
+                >
                   <div className="flex items-center justify-between">
                     <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                      Atendidas (≥{data.minDurationSec}s)
+                      Na Fila Agora
                     </span>
-                    <div className="rounded-lg bg-navy-50 p-1.5 text-navy-900">
-                      <PhoneCall className="h-4 w-4" />
-                    </div>
+                    <PhoneIncoming
+                      className={`h-4 w-4 ${
+                        live.telephony.waiting > 0
+                          ? "text-rose-600"
+                          : "text-emerald-600"
+                      }`}
+                    />
                   </div>
-                  <div className="mt-2 font-mono text-2xl font-extrabold text-slate-900">
-                    {data.kpis.totalAnswered.toLocaleString("pt-BR")}
+                  <div
+                    className={`mt-2 font-mono text-3xl font-extrabold ${
+                      live.telephony.waiting > 0 ? "text-rose-700" : "text-slate-900"
+                    }`}
+                  >
+                    {live.telephony.waiting}
                   </div>
-                  <p className="mt-1.5 border-t border-slate-100 pt-1.5 text-[11px] text-slate-600">
-                    Seg–Sex:{" "}
-                    <strong className="font-mono text-navy-900">
-                      {data.kpis.avgWeekdayAnswered.toFixed(1)}/dia
-                    </strong>{" "}
-                    · Sáb:{" "}
+                  <p className="mt-1.5 border-t border-black/5 pt-1.5 text-[11px] text-slate-600">
+                    Maior espera:{" "}
                     <strong className="font-mono">
-                      {data.kpis.avgSaturdayAnswered.toFixed(0)}
+                      {formatSecAsMmSs(live.metrics.maxCurrentQueueSeconds)}
                     </strong>
                   </p>
                 </div>
 
-                {/* 2. Desistentes & Abandono */}
+                {/* 2. Em Ligação Agora */}
+                <div className="rounded-2xl border border-emerald-200 bg-white p-4 shadow-sm">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-700">
+                      Em Ligação
+                    </span>
+                    <Headphones className="h-4 w-4 text-emerald-600" />
+                  </div>
+                  <div className="mt-2 font-mono text-3xl font-extrabold text-emerald-700">
+                    {live.telephony.talking}
+                  </div>
+                  <p className="mt-1.5 border-t border-slate-100 pt-1.5 text-[11px] text-slate-600">
+                    Ativas:{" "}
+                    <strong className="font-mono">{live.telephony.active}</strong> ·
+                    Pico fila:{" "}
+                    <strong className="font-mono">{live.metrics.peakQueueToday}</strong>
+                  </p>
+                </div>
+
+                {/* 3. Recebidas / Atendidas Hoje */}
+                <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                      Atendidas Hoje
+                    </span>
+                    <PhoneCall className="h-4 w-4 text-navy-900" />
+                  </div>
+                  <div className="mt-2 flex items-baseline gap-1.5">
+                    <span className="font-mono text-3xl font-extrabold text-navy-900">
+                      {live.telephony.answered}
+                    </span>
+                    <span className="font-mono text-xs text-slate-400">
+                      / {live.telephony.received}
+                    </span>
+                  </div>
+                  <p className="mt-1.5 border-t border-slate-100 pt-1.5 text-[11px] text-slate-600">
+                    Recebidas hoje:{" "}
+                    <strong className="font-mono">{live.telephony.received}</strong>
+                  </p>
+                </div>
+
+                {/* 4. Abandonadas Hoje */}
                 <div className="rounded-2xl border border-rose-200 bg-white p-4 shadow-sm">
                   <div className="flex items-center justify-between">
                     <span className="text-[11px] font-bold uppercase tracking-wider text-rose-700">
-                      Desistentes &amp; Abandono
+                      Abandonadas
                     </span>
-                    <div className="rounded-lg bg-rose-50 p-1.5 text-rose-600">
-                      <PhoneMissed className="h-4 w-4" />
-                    </div>
+                    <PhoneMissed className="h-4 w-4 text-rose-600" />
                   </div>
                   <div className="mt-2 flex items-baseline gap-2">
-                    <span className="font-mono text-2xl font-extrabold text-rose-700">
-                      {data.kpis.abandonRate.toFixed(1)}%
-                    </span>
-                    <span className="font-mono text-xs font-semibold text-slate-500">
-                      ({data.kpis.totalAbandoned.toLocaleString("pt-BR")} lig.)
+                    <span className="font-mono text-3xl font-extrabold text-rose-700">
+                      {live.telephony.abandonRate.toFixed(1)}%
                     </span>
                   </div>
                   <p className="mt-1.5 border-t border-slate-100 pt-1.5 text-[11px] text-slate-600">
-                    Perdidos s/ retorno:{" "}
+                    Total hoje:{" "}
                     <strong className="font-mono text-rose-700">
-                      {data.kpis.trulyLostClientsPerDay.toFixed(1)} clientes/dia
+                      {live.telephony.abandoned} lig.
                     </strong>
                   </p>
                 </div>
 
-                {/* 3. TMA Real vs Meta 10 min */}
+                {/* 5. TMA & TME Hoje */}
                 <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
                   <div className="flex items-center justify-between">
                     <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                      TMA Real (Meta {settings.tmaMinutes}m)
+                      TMA / TME Hoje
                     </span>
-                    <div className="rounded-lg bg-amber-50 p-1.5 text-amber-700">
-                      <Clock className="h-4 w-4" />
-                    </div>
+                    <Clock className="h-4 w-4 text-amber-600" />
                   </div>
-                  <div className="mt-2 flex items-baseline gap-2">
-                    <span
-                      className={`font-mono text-2xl font-extrabold ${
-                        data.kpis.avgTmaSec <= settings.tmaMinutes * 60 + 30
-                          ? "text-emerald-700"
-                          : "text-amber-700"
-                      }`}
-                    >
-                      {formatSecAsMmSs(data.kpis.avgTmaSec)}
-                    </span>
-                    <span className="text-[11px] text-slate-500">
-                      med {formatSecAsMmSs(data.kpis.medianTmaSec)}
-                    </span>
+                  <div className="mt-2 font-mono text-2xl font-extrabold text-slate-900">
+                    {formatSecAsMmSs(live.telephony.averageTalkSeconds)}
                   </div>
                   <p className="mt-1.5 border-t border-slate-100 pt-1.5 text-[11px] text-slate-600">
-                    Total falado:{" "}
-                    <strong className="font-mono text-slate-900">
-                      {data.kpis.totalTalkHours.toFixed(0)}h
-                    </strong>{" "}
-                    · Espera:{" "}
+                    TME fila:{" "}
                     <strong className="font-mono">
-                      {formatSecAsMmSs(data.kpis.avgWaitSec)}
-                    </strong>
+                      {formatSecAsMmSs(live.telephony.averageQueueSeconds)}
+                    </strong>{" "}
+                    · Alerta {live.telephony.overdueAfterMinutes}m
                   </p>
                 </div>
 
-                {/* 4. Ocupação Real em Voz */}
+                {/* 6. Status Equipe & Tickets */}
                 <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
                   <div className="flex items-center justify-between">
                     <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                      Ocupação Real (Voz)
+                      Equipe Online
                     </span>
-                    <div className="rounded-lg bg-emerald-50 p-1.5 text-emerald-700">
-                      <Activity className="h-4 w-4" />
-                    </div>
+                    <Activity className="h-4 w-4 text-sky-600" />
                   </div>
                   <div className="mt-2 flex items-baseline gap-2">
-                    <span className="font-mono text-2xl font-extrabold text-emerald-700">
-                      {data.kpis.avgVoiceOccupancyPct.toFixed(1)}%
+                    <span className="font-mono text-3xl font-extrabold text-sky-700">
+                      {live.metrics.onlineCount}
                     </span>
-                    <span className="text-[11px] text-slate-500">de 06h32</span>
+                    <span className="text-xs font-semibold text-amber-700">
+                      ({live.metrics.pausedCount} pausa)
+                    </span>
                   </div>
                   <p className="mt-1.5 border-t border-slate-100 pt-1.5 text-[11px] text-slate-600">
-                    Média por operador:{" "}
-                    <strong className="font-mono text-slate-900">
-                      {data.kpis.avgCallsPerAgentDay.toFixed(1)} lig./dia
-                    </strong>
-                  </p>
-                </div>
-
-                {/* 5. Recontato & Ramais sem Atendimento */}
-                <div className="rounded-2xl border border-amber-200 bg-amber-50/40 p-4 shadow-sm">
-                  <div className="flex items-center justify-between">
-                    <span className="text-[11px] font-bold uppercase tracking-wider text-amber-800">
-                      Recontato &amp; Ramal
-                    </span>
-                    <div className="rounded-lg bg-amber-100 p-1.5 text-amber-800">
-                      <ShieldAlert className="h-4 w-4" />
-                    </div>
-                  </div>
-                  <div className="mt-2 flex items-baseline gap-2">
-                    <span className="font-mono text-2xl font-extrabold text-amber-900">
-                      {data.kpis.recontactRatePct.toFixed(1)}%
-                    </span>
-                    <span className="text-[11px] text-amber-800">recontato</span>
-                  </div>
-                  <p className="mt-1.5 border-t border-amber-200/70 pt-1.5 text-[11px] text-amber-900">
-                    Tocou no ramal s/ atend.:{" "}
-                    <strong className="font-mono">
-                      {data.kpis.totalMissedOnRamalGe10}
-                    </strong>{" "}
-                    (≥10s)
+                    Livres:{" "}
+                    <strong className="font-mono">{live.metrics.freeCount}</strong> ·
+                    Offline:{" "}
+                    <strong className="font-mono">{live.metrics.offlineCount}</strong>
                   </p>
                 </div>
               </section>
 
-              {/* Gráfico Principal: Demanda Real Hora a Hora (Atendidas + Desistentes + Erlang-C) */}
-              <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-                <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
-                  <div>
-                    <h3 className="flex items-center gap-2 text-base font-bold text-slate-900">
-                      <BarChart3 className="h-4 w-4 text-navy-900" />
-                      Demanda Real Hora a Hora (Atendidas + Desistentes ≥
-                      {data.minDurationSec}s)
-                    </h3>
-                    <p className="text-xs text-slate-500">
-                      Média real por hora com taxa de abandono e dimensionamento{" "}
-                      <strong>Erlang-C</strong> (TMA 10 min · meta 80% em 60s).
-                    </p>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-2">
-                    <div className="inline-flex rounded-xl bg-slate-100 p-1">
-                      <button
-                        type="button"
-                        onClick={() => setHourlyMode("weekdays")}
-                        className={`rounded-lg px-3 py-1 text-xs font-bold transition ${
-                          hourlyMode === "weekdays"
-                            ? "bg-navy-900 text-white"
-                            : "text-slate-600 hover:text-slate-900"
-                        }`}
-                      >
-                        Seg–Sex ({data.kpis.normalWeekdaysCount}d)
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setHourlyMode("saturdays")}
-                        className={`rounded-lg px-3 py-1 text-xs font-bold transition ${
-                          hourlyMode === "saturdays"
-                            ? "bg-navy-900 text-white"
-                            : "text-slate-600 hover:text-slate-900"
-                        }`}
-                      >
-                        Sábados ({data.kpis.normalSaturdaysCount} sáb)
-                      </button>
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onApplyRealDemandToSchedule(
-                          data.suggestedWeekdayDemand,
-                          data.suggestedSaturdayDemand
-                        );
-                      }}
-                      className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 px-3 py-1.5 text-xs font-bold text-emerald-800 transition hover:bg-emerald-100"
-                    >
-                      <Sparkles className="h-3.5 w-3.5" />
-                      Aplicar Curva Real na Escala
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => setSubView("optimizer")}
-                      className="inline-flex items-center gap-1.5 rounded-xl bg-navy-900 px-3 py-1.5 text-xs font-bold text-amber-200 transition hover:bg-navy-800"
-                    >
-                      <Wand2 className="h-3.5 w-3.5" />
-                      Sugerir Entradas &amp; Pausas
-                    </button>
-                  </div>
-                </div>
-
-                {/* Barras Empilhadas */}
-                <div className="mt-5 overflow-x-auto pb-2">
-                  <div className="min-w-[760px]">
-                    <div className="flex h-56 items-end gap-2 border-b border-slate-200 px-2 pb-1">
-                      {hourlySlots.map((slot) => {
-                        const attPct = Math.min(100, (slot.answeredAvg / hourlyMax) * 100);
-                        const abdPct = Math.min(
-                          100 - attPct,
-                          (slot.abandonedAvg / hourlyMax) * 100
-                        );
-                        const p85Pct = Math.min(100, (slot.p85Total / hourlyMax) * 100);
-                        const highAband = slot.abandonRate >= 18;
-                        const deficitAgents =
-                          slot.erlangNeededAvg > Math.round(slot.activeAgentsAvg);
-
-                        return (
-                          <div
-                            key={slot.hour}
-                            className="group relative flex h-full flex-1 flex-col items-center justify-end"
-                            title={`${slot.label} · Atendidas: ${slot.answeredAvg.toFixed(1)} | Desistentes: ${slot.abandonedAvg.toFixed(1)} | Total: ${slot.totalAvg.toFixed(1)} (P85: ${slot.p85Total}) | Abandono: ${slot.abandonRate.toFixed(1)}% | Ativos: ${slot.activeAgentsAvg.toFixed(1)} | Erlang-C: ${slot.erlangNeededAvg} (P85: ${slot.erlangNeededP85})`}
-                          >
-                            {/* Badge abandono no topo */}
-                            {slot.totalAvg >= 1 && (
-                              <span
-                                className={`mb-1 rounded px-1 py-0.5 font-mono text-[10px] font-bold ${
-                                  highAband
-                                    ? "bg-rose-100 text-rose-700"
-                                    : slot.abandonRate >= 10
-                                      ? "bg-amber-100 text-amber-800"
-                                      : "bg-emerald-50 text-emerald-700"
-                                }`}
-                              >
-                                {slot.abandonRate.toFixed(0)}%
-                              </span>
-                            )}
-
-                            {/* Marcador P85 (dia forte) */}
-                            {slot.p85Total > 0 && (
-                              <div
-                                style={{ bottom: `${p85Pct}%` }}
-                                className="pointer-events-none absolute left-1 right-1 z-10 border-t-2 border-dashed border-amber-500"
-                              />
-                            )}
-
-                            {/* Barra empilhada */}
-                            <div className="flex w-full max-w-[44px] flex-col justify-end overflow-hidden rounded-t-lg bg-slate-100/70" style={{ height: "82%" }}>
-                              <div
-                                style={{ height: `${abdPct}%` }}
-                                className="w-full bg-rose-500 transition-all"
-                              />
-                              <div
-                                style={{ height: `${attPct}%` }}
-                                className="w-full bg-navy-900 transition-all"
-                              />
-                            </div>
-
-                            {/* Rótulos abaixo */}
-                            <div className="mt-1.5 text-center">
-                              <div className="font-mono text-xs font-bold text-slate-800">
-                                {slot.label}
-                              </div>
-                              <div className="font-mono text-[10px] text-slate-500">
-                                {slot.totalAvg.toFixed(0)} lig
-                              </div>
-                              <div
-                                className={`mt-0.5 rounded px-1 font-mono text-[10px] font-bold ${
-                                  deficitAgents
-                                    ? "bg-rose-50 text-rose-700"
-                                    : "text-slate-500"
-                                }`}
-                                title="Operadores ativos na hora / Necessário Erlang-C"
-                              >
-                                {slot.activeAgentsAvg.toFixed(1)}/{slot.erlangNeededAvg}
-                              </div>
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-
-                    <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600">
-                      <div className="flex flex-wrap items-center gap-4">
-                        <span className="inline-flex items-center gap-1.5">
-                          <span className="h-3 w-3 rounded bg-navy-900" /> Atendidas (média/h)
-                        </span>
-                        <span className="inline-flex items-center gap-1.5">
-                          <span className="h-3 w-3 rounded bg-rose-500" /> Desistentes (≥{data.minDurationSec}s)
-                        </span>
-                        <span className="inline-flex items-center gap-1.5">
-                          <span className="w-4 border-t-2 border-dashed border-amber-500" /> Dia Forte (P85)
-                        </span>
-                        <span className="inline-flex items-center gap-1.5 font-mono text-slate-500">
-                          Base: Ativos / Erlang-C necessário
-                        </span>
-                      </div>
-                      <span className="font-mono font-bold text-navy-900">
-                        Total médio:{" "}
-                        {hourlySlots
-                          .reduce((s, h) => s + h.totalAvg, 0)
-                          .toFixed(0)}{" "}
-                        lig./dia
-                      </span>
-                    </div>
-                  </div>
-                </div>
-              </section>
-
-              {/* Linha 2: Evolução Diária + Filas & Dias da Semana */}
-              <section className="grid grid-cols-1 gap-4 xl:grid-cols-3">
-                {/* Evolução Diária */}
-                <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm xl:col-span-2">
-                  <div className="flex items-center justify-between">
+              {/* Grade Ao Vivo dos Operadores + Curva Hora a Hora de Hoje */}
+              <section className="grid grid-cols-1 gap-5 xl:grid-cols-12">
+                {/* Operadores Ao Vivo */}
+                <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm xl:col-span-7">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
-                      <h3 className="text-sm font-bold text-slate-900">
-                        Evolução Diária — Atendidas vs. Desistentes ({data.daily.length}{" "}
-                        dias)
-                      </h3>
-                      <p className="text-[11px] text-slate-500">
-                        Passe o mouse sobre qualquer barra para ver o detalhe do dia
+                      <h4 className="flex items-center gap-2 text-sm font-bold text-slate-900">
+                        <Users className="h-4 w-4 text-navy-900" />
+                        Operadores na Central Agora ({sortedLiveOperators.length})
+                      </h4>
+                      <p className="text-xs text-slate-500">
+                        Status instantâneo, ligações atendidas hoje, TMA, pausas tiradas e
+                        alertas acima de {live.telephony.overdueAfterMinutes} min.
                       </p>
                     </div>
-                  </div>
-
-                  <div className="mt-4 overflow-x-auto pb-2">
-                    <div className="flex h-44 min-w-[620px] items-end gap-1 border-b border-slate-200 pb-1">
-                      {data.daily.map((d) => {
-                        const attH = (d.answered / dailyMax) * 100;
-                        const abdH = (d.abandoned / dailyMax) * 100;
-                        return (
-                          <div
-                            key={d.date}
-                            className="flex h-full flex-1 flex-col items-center justify-end"
-                            title={`${d.dayMonth} (${d.weekdayLabel}) · Atendidas: ${d.answered} | Desistentes: ${d.abandoned} | Total: ${d.total} | Abandono: ${d.abandonRate.toFixed(1)}% | TMA: ${formatSecAsMmSs(d.avgTmaSec)} | ${d.talkHours.toFixed(1)}h faladas`}
-                          >
-                            <div className="flex h-[85%] w-full max-w-[18px] flex-col justify-end overflow-hidden rounded-t bg-slate-100">
-                              <div
-                                style={{ height: `${abdH}%` }}
-                                className="w-full bg-rose-500"
-                              />
-                              <div
-                                style={{ height: `${attH}%` }}
-                                className={`w-full ${
-                                  d.isWeekendOrHoliday ? "bg-slate-400" : "bg-navy-900"
-                                }`}
-                              />
-                            </div>
-                            <span className="mt-1 origin-top-left -rotate-45 font-mono text-[9px] text-slate-500">
-                              {d.dayMonth}
-                            </span>
-                          </div>
-                        );
+                    <span className="rounded-lg bg-slate-100 px-2.5 py-1 font-mono text-[11px] font-semibold text-slate-600">
+                      Atualizado:{" "}
+                      {new Date(live.generatedAt).toLocaleTimeString("pt-BR", {
+                        hour: "2-digit",
+                        minute: "2-digit",
+                        second: "2-digit",
                       })}
-                    </div>
-                  </div>
-                </div>
-
-                {/* Por Fila + Dia da Semana */}
-                <div className="space-y-4">
-                  <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
-                    <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500">
-                      Distribuição por Fila
-                    </h4>
-                    <div className="mt-3 space-y-2.5">
-                      {data.byQueue.map((q) => (
-                        <div key={q.queueName} className="text-xs">
-                          <div className="flex items-center justify-between font-semibold text-slate-800">
-                            <span className="truncate pr-2">{q.queueName}</span>
-                            <span className="font-mono text-[11px] text-slate-600">
-                              {q.total.toLocaleString("pt-BR")} ({q.sharePct.toFixed(0)}%)
-                            </span>
-                          </div>
-                          <div className="mt-1 h-2 overflow-hidden rounded-full bg-slate-100">
-                            <div
-                              className="h-full rounded-full bg-navy-900"
-                              style={{ width: `${Math.min(100, q.sharePct)}%` }}
-                            />
-                          </div>
-                          <div className="mt-0.5 flex justify-between text-[10px] text-slate-500">
-                            <span>
-                              Atend: {q.answered} · TMA {formatSecAsMmSs(q.avgTmaSec)}
-                            </span>
-                            <span
-                              className={
-                                q.abandonRate >= 20 ? "font-bold text-rose-600" : ""
-                              }
-                            >
-                              Aband: {q.abandoned} ({q.abandonRate.toFixed(1)}%)
-                            </span>
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
-                    <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500">
-                      Média por Dia da Semana
-                    </h4>
-                    <div className="mt-2.5 grid grid-cols-3 gap-2">
-                      {data.byWeekday.map((w) => (
-                        <div
-                          key={w.weekday}
-                          className="rounded-xl border border-slate-100 bg-slate-50 px-2.5 py-2 text-center"
-                        >
-                          <div className="text-[11px] font-bold text-slate-700">
-                            {w.label}
-                          </div>
-                          <div className="font-mono text-sm font-extrabold text-navy-900">
-                            {w.totalAvg.toFixed(0)}
-                          </div>
-                          <div
-                            className={`font-mono text-[10px] font-semibold ${
-                              w.abandonRate >= 18 ? "text-rose-600" : "text-slate-500"
-                            }`}
-                          >
-                            {w.abandonRate.toFixed(0)}% aband.
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                </div>
-              </section>
-            </div>
-          )}
-
-          {/* ================= SUB-ABA 2: OTIMIZADOR (ENTRADAS, SAÍDAS & PAUSAS) ================= */}
-          {subView === "optimizer" && optimizationPlan && (
-            <div className="space-y-5">
-              {/* Banner de Aplicação em 1 Clique */}
-              <section className="rounded-2xl border border-amber-300/70 bg-gradient-to-r from-[#171127] via-[#1f1635] to-[#171127] p-5 text-amber-50 shadow-sm">
-                <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
-                  <div>
-                    <h3 className="flex items-center gap-2 text-base font-extrabold text-amber-100">
-                      <Wand2 className="h-4 w-4 text-amber-300" />
-                      Otimizador Automático de Entradas, Saídas &amp; Pausas 10-20-10
-                    </h3>
-                    <p className="mt-1 text-xs text-amber-200/80">
-                      Calculado diretamente sobre a curva real da Central (≥
-                      {data.minDurationSec}s). Respeita <strong>NR-17</strong> (pausas 10-20-10 fora
-                      da 1ª e da última hora), <strong>zero choque de pausas</strong> no dia,{" "}
-                      <strong>Fábio, Nanda e Marlisson</strong> no fechamento às 19:00 e{" "}
-                      <strong>Maria Fernanda até no máx. 18:20</strong> (faculdade).
-                    </p>
-                  </div>
-
-                  {onApplyOptimizationAll && (
-                    <div className="flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        disabled={applyingOptimization}
-                        onClick={() => {
-                          if (
-                            window.confirm(
-                              "Aplicar somente as pausas 10-20-10 anti-pico para toda a equipe (mantendo os horários atuais de entrada/saída)?"
-                            )
-                          ) {
-                            void onApplyOptimizationAll("pauses_only");
-                          }
-                        }}
-                        className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-3.5 py-2 text-xs font-extrabold text-white shadow-sm transition hover:bg-emerald-600 disabled:opacity-60"
-                      >
-                        {applyingOptimization ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        ) : (
-                          <Coffee className="h-3.5 w-3.5" />
-                        )}
-                        Aplicar Pausas Anti-Pico (Todos)
-                      </button>
-
-                      <button
-                        type="button"
-                        disabled={applyingOptimization}
-                        onClick={() => {
-                          if (
-                            window.confirm(
-                              `Aplicar os novos horários de entrada/saída + pausas otimizadas Seg–Sex para os ${optimizationPlan.items.length} operadores de voz? (Isso atualizará a escala e o Excel automaticamente.)`
-                            )
-                          ) {
-                            void onApplyOptimizationAll("shifts_and_pauses");
-                          }
-                        }}
-                        className="inline-flex items-center gap-1.5 rounded-xl bg-amber-400 px-3.5 py-2 text-xs font-extrabold text-[#171127] shadow-sm transition hover:bg-amber-300 disabled:opacity-60"
-                      >
-                        <Sparkles className="h-3.5 w-3.5" />
-                        Aplicar Entradas + Pausas (Seg–Sex)
-                      </button>
-
-                      <button
-                        type="button"
-                        disabled={applyingOptimization}
-                        onClick={() => {
-                          if (
-                            window.confirm(
-                              "Aplicar a otimização de Sábado (2 aberturas às 07:00, restante às 08:00 e pausas escalonadas)?"
-                            )
-                          ) {
-                            void onApplyOptimizationAll("saturday_only");
-                          }
-                        }}
-                        className="inline-flex items-center gap-1.5 rounded-xl border border-amber-300/40 bg-white/10 px-3 py-2 text-xs font-bold text-amber-100 transition hover:bg-white/20 disabled:opacity-60"
-                      >
-                        Otimizar Sábados
-                      </button>
-                    </div>
-                  )}
-                </div>
-
-                {/* 4 KPIs ANTES -> DEPOIS */}
-                <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
-                  <div className="rounded-xl border border-white/10 bg-white/[0.06] p-3">
-                    <span className="text-[10px] font-bold uppercase tracking-wider text-amber-200/70">
-                      Horas com Déficit (Erlang-C)
                     </span>
-                    <div className="mt-1 flex items-center gap-2 font-mono text-xl font-extrabold">
-                      <span className="text-rose-300">
-                        {optimizationPlan.metrics.currentDeficitHours}h
-                      </span>
-                      <ArrowRight className="h-4 w-4 text-amber-300" />
-                      <span className="text-emerald-300">
-                        {optimizationPlan.metrics.suggestedDeficitHours}h
-                      </span>
-                    </div>
-                    <p className="mt-0.5 text-[11px] text-amber-200/75">
-                      {optimizationPlan.changedShiftsCount} ajuste(s) sugerido(s) de entrada/saída
-                    </p>
                   </div>
 
-                  <div className="rounded-xl border border-white/10 bg-white/[0.06] p-3">
-                    <span className="text-[10px] font-bold uppercase tracking-wider text-amber-200/70">
-                      Choque de Pausas (Dia Todo)
-                    </span>
-                    <div className="mt-1 flex items-center gap-2 font-mono text-xl font-extrabold">
-                      <span className="text-rose-300">
-                        {optimizationPlan.metrics.currentOverlapMinutesAllDay}m
-                      </span>
-                      <ArrowRight className="h-4 w-4 text-amber-300" />
-                      <span className="text-emerald-300">
-                        {optimizationPlan.metrics.suggestedOverlapMinutesAllDay}m
-                      </span>
-                    </div>
-                    <p className="mt-0.5 text-[11px] text-amber-200/75">
-                      Máx. simultâneo: {optimizationPlan.metrics.currentMaxSimultaneousAllDay} →{" "}
-                      <strong>{optimizationPlan.metrics.suggestedMaxSimultaneousAllDay} op.</strong>{" "}
-                      {optimizationPlan.metrics.nr17Compliant ? "· NR-17 OK ✓" : ""}
-                    </p>
-                  </div>
-
-                  <div className="rounded-xl border border-white/10 bg-white/[0.06] p-3">
-                    <span className="text-[10px] font-bold uppercase tracking-wider text-amber-200/70">
-                      Pausas Simultâneas no Pico
-                    </span>
-                    <div className="mt-1 flex items-center gap-2 font-mono text-xl font-extrabold">
-                      <span className="text-rose-300">
-                        {optimizationPlan.metrics.currentPeakMaxSimultaneousPauses} op.
-                      </span>
-                      <ArrowRight className="h-4 w-4 text-amber-300" />
-                      <span className="text-emerald-300">
-                        {optimizationPlan.metrics.suggestedPeakMaxSimultaneousPauses} op.
-                      </span>
-                    </div>
-                    <p className="mt-0.5 text-[11px] text-amber-200/75">
-                      NR-17 estrita (fora da 1ª e última hora da jornada)
-                    </p>
-                  </div>
-
-                  <div className="rounded-xl border border-emerald-400/35 bg-emerald-500/15 p-3">
-                    <span className="flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-emerald-200">
-                      <Utensils className="h-3 w-3" />
-                      Almoço Ideal da Gestão
-                    </span>
-                    <div className="mt-1 font-mono text-base font-extrabold text-white">
-                      {optimizationPlan.lunchSuggestion.best1hRange} (1h)
-                    </div>
-                    <p className="mt-0.5 text-[11px] text-emerald-100/90">
-                      Janela 2h: <strong>{optimizationPlan.lunchSuggestion.best2hRange}</strong> ·
-                      Abandono {optimizationPlan.lunchSuggestion.avgAbandonInWindow.toFixed(1)}%
-                    </p>
-                  </div>
-                </div>
-              </section>
-
-              {/* Tabela Comparativa Hora a Hora (ANTES vs DEPOIS) */}
-              <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-                <h4 className="flex items-center gap-2 text-sm font-bold text-slate-900">
-                  <BarChart3 className="h-4 w-4 text-navy-900" />
-                  Simulação Hora a Hora — Cobertura &amp; Pausas (Antes vs. Sugestão da Central)
-                </h4>
-                <p className="mt-0.5 text-xs text-slate-500">
-                  Operadores estimados em linha na escala 5×2 comparados à demanda real (≥
-                  {data.minDurationSec}s) e à meta Erlang-C.
-                </p>
-
-                <div className="mt-3 overflow-x-auto">
-                  <table className="w-full min-w-[760px] border-collapse text-xs">
-                    <thead>
-                      <tr className="border-b border-slate-200 bg-slate-50 text-left text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                        <th className="px-3 py-2.5">Hora</th>
-                        <th className="px-3 py-2.5 text-right">Demanda Real</th>
-                        <th className="px-3 py-2.5 text-right">Abandono</th>
-                        <th className="px-3 py-2.5 text-center">Meta Erlang-C</th>
-                        <th className="px-3 py-2.5 text-center">Ativos Atual</th>
-                        <th className="px-3 py-2.5 text-center">Ativos Sugerido</th>
-                        <th className="px-3 py-2.5 text-center">Pausas na Hora (Antes → Depois)</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100">
-                      {optimizationPlan.hourlyComparison
-                        .filter((p) => p.hour <= 18)
-                        .map((p) => {
-                          const improved = p.suggestedAgentsOnline > p.currentAgentsOnline + 0.1;
-                          const stillDeficit =
-                            p.erlangTarget > 0 && p.suggestedAgentsOnline + 0.45 < p.erlangTarget;
+                  <div className="mt-4 overflow-x-auto">
+                    <table className="w-full min-w-[560px] border-collapse text-xs">
+                      <thead>
+                        <tr className="border-b border-slate-200 bg-slate-50 text-left text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                          <th className="px-3 py-2.5">Operador</th>
+                          <th className="px-2 py-2.5">Status</th>
+                          <th className="px-2 py-2.5 text-right">Atendidas</th>
+                          <th className="px-2 py-2.5 text-right">TMA Hoje</th>
+                          <th className="px-2 py-2.5 text-center">Pausas Hoje</th>
+                          <th className="px-3 py-2.5 text-right">
+                            Estouradas (&gt;{live.telephony.overdueAfterMinutes}m)
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {sortedLiveOperators.map((op) => {
+                          const st = getStatusMeta(op.status);
+                          const overTma =
+                            op.averageTalkSeconds !== null &&
+                            op.averageTalkSeconds > settings.tmaMinutes * 60 + 60;
                           return (
                             <tr
-                              key={p.hour}
-                              className={p.isPeakHour ? "bg-rose-50/35" : "hover:bg-slate-50"}
+                              key={op.normalizedKey + op.name}
+                              className={`hover:bg-slate-50/80 ${
+                                op.overdue > 0 ? "bg-rose-50/40" : ""
+                              }`}
                             >
-                              <td className="px-3 py-2 font-mono font-bold text-slate-900">
-                                <span className="inline-flex items-center gap-1.5">
-                                  {p.label}
-                                  {p.isPeakHour && (
-                                    <span className="rounded bg-rose-100 px-1.5 py-0.5 text-[9px] font-extrabold uppercase text-rose-700">
-                                      Pico
-                                    </span>
-                                  )}
-                                </span>
+                              <td className="px-3 py-2.5 font-bold text-slate-900">
+                                {op.name}
                               </td>
-                              <td className="px-3 py-2 text-right font-mono font-semibold text-slate-800">
-                                {p.realDemand.toFixed(1)} lig/h
-                              </td>
-                              <td className="px-3 py-2 text-right font-mono">
+                              <td className="px-2 py-2.5">
                                 <span
-                                  className={`rounded px-1.5 py-0.5 font-bold ${
-                                    p.realAbandonRate >= 17
-                                      ? "bg-rose-100 text-rose-700"
-                                      : p.realAbandonRate < 7
-                                        ? "bg-emerald-50 text-emerald-700"
-                                        : "text-slate-600"
-                                  }`}
+                                  className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-bold ${st.badge}`}
                                 >
-                                  {p.realAbandonRate.toFixed(1)}%
+                                  <span className={`h-1.5 w-1.5 rounded-full ${st.dot}`} />
+                                  {st.label}
                                 </span>
                               </td>
-                              <td className="px-3 py-2 text-center font-mono font-bold text-navy-900">
-                                {p.erlangTarget} op.
+                              <td className="px-2 py-2.5 text-right font-mono font-bold text-navy-900">
+                                {op.answered}
                               </td>
-                              <td className="px-3 py-2 text-center font-mono text-slate-600">
-                                {p.currentAgentsOnline.toFixed(1)}
+                              <td
+                                className={`px-2 py-2.5 text-right font-mono font-semibold ${
+                                  overTma ? "text-rose-700" : "text-slate-700"
+                                }`}
+                              >
+                                {op.averageTalkSeconds !== null
+                                  ? formatSecAsMmSs(op.averageTalkSeconds)
+                                  : "—"}
                               </td>
-                              <td className="px-3 py-2 text-center font-mono font-bold">
+                              <td className="px-2 py-2.5 text-center font-mono">
                                 <span
-                                  className={`rounded-md px-2 py-0.5 ${
-                                    stillDeficit
+                                  className={`rounded px-1.5 py-0.5 text-[11px] font-bold ${
+                                    op.pausesToday > 3
                                       ? "bg-amber-100 text-amber-800"
-                                      : improved
-                                        ? "bg-emerald-100 text-emerald-800"
-                                        : "text-slate-800"
+                                      : "bg-slate-100 text-slate-700"
                                   }`}
                                 >
-                                  {p.suggestedAgentsOnline.toFixed(1)}
+                                  {op.pausesToday}/3
                                 </span>
                               </td>
-                              <td className="px-3 py-2 text-center font-mono">
-                                <span className="text-slate-500">{p.currentPausesInHour}</span>
-                                <span className="mx-1.5 text-slate-400">→</span>
-                                <span
-                                  className={`font-bold ${
-                                    p.suggestedPausesInHour < p.currentPausesInHour
-                                      ? "text-emerald-700"
-                                      : "text-slate-700"
-                                  }`}
-                                >
-                                  {p.suggestedPausesInHour}
-                                </span>
+                              <td className="px-3 py-2.5 text-right font-mono">
+                                {op.overdue > 0 ? (
+                                  <span className="rounded-md bg-rose-100 px-2 py-0.5 font-bold text-rose-700">
+                                    {op.overdue}
+                                  </span>
+                                ) : (
+                                  <span className="text-emerald-600">0</span>
+                                )}
                               </td>
                             </tr>
                           );
                         })}
-                    </tbody>
-                  </table>
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
+                {/* Volume Hora a Hora de Hoje (07h–23h) */}
+                <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm xl:col-span-5">
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <h4 className="flex items-center gap-2 text-sm font-bold text-slate-900">
+                        <BarChart3 className="h-4 w-4 text-navy-900" />
+                        Movimento Hora a Hora Hoje (07h–23h)
+                      </h4>
+                      <p className="text-xs text-slate-500">
+                        Volume captado ao vivo diretamente do painel TV Workdesk.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="mt-5 flex h-52 items-end gap-1 border-b border-slate-200 pb-1">
+                    {liveHourlyWindow.map((slot) => {
+                      const pct = Math.min(100, (slot.count / liveHourlyMax) * 100);
+                      return (
+                        <div
+                          key={slot.hour}
+                          className="flex h-full flex-1 flex-col items-center justify-end"
+                          title={`${String(slot.hour).padStart(2, "0")}h: ${slot.count} atendimentos`}
+                        >
+                          <span className="mb-1 font-mono text-[10px] font-bold text-navy-900">
+                            {slot.count > 0 ? slot.count : ""}
+                          </span>
+                          <div className="flex h-[82%] w-full max-w-[22px] flex-col justify-end overflow-hidden rounded-t bg-slate-100">
+                            <div
+                              style={{ height: `${pct}%` }}
+                              className="w-full rounded-t bg-navy-900 transition-all"
+                            />
+                          </div>
+                          <span className="mt-1 font-mono text-[9px] font-semibold text-slate-500">
+                            {String(slot.hour).padStart(2, "0")}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600">
+                    <span>
+                      Tickets hoje:{" "}
+                      <strong className="font-mono text-slate-900">
+                        {live.metrics.ticketsToday}
+                      </strong>{" "}
+                      · Fechados:{" "}
+                      <strong className="font-mono text-emerald-700">
+                        {live.metrics.closedToday}
+                      </strong>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setSubView("optimizer")}
+                      className="font-bold text-navy-900 hover:underline"
+                    >
+                      Otimizar Entradas &amp; Pausas →
+                    </button>
+                  </div>
                 </div>
               </section>
+            </>
+          ) : null}
+        </div>
+      )}
 
-              {/* Tabela Individual: Sugestão de Entrada, Saída & Pausas por Operador */}
-              <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-                <h4 className="flex items-center gap-2 text-sm font-bold text-slate-900">
-                  <Users className="h-4 w-4 text-navy-900" />
-                  Sugestão Individual — Entrada, Saída &amp; Pausas 10-20-10 ({optimizationPlan.items.length} operadores de voz)
-                </h4>
-                <p className="mt-0.5 text-xs text-slate-500">
-                  Você pode aplicar todos de uma vez no topo ou escolher operador por operador abaixo.
-                </p>
+      {/* ================= SUB-ABA 2: HISTÓRICO & RELATÓRIOS (WORKDESK) ================= */}
+      {subView === "history" && (
+        <div className="space-y-5">
+          {/* Filtros de Período + Exportação Excel */}
+          <section className="flex flex-col gap-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm lg:flex-row lg:items-center lg:justify-between">
+            <div className="flex flex-wrap items-center gap-1.5 text-xs">
+              <span className="font-semibold text-slate-500">Período:</span>
+              <button
+                type="button"
+                onClick={() => applyDatePreset("all")}
+                className={`rounded-lg px-2.5 py-1 font-semibold transition ${
+                  !dateFrom && !dateTo
+                    ? "bg-navy-900 text-white"
+                    : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+                }`}
+              >
+                Todo Histórico
+              </button>
+              <button
+                type="button"
+                onClick={() => applyDatePreset("7d")}
+                className="rounded-lg bg-slate-100 px-2.5 py-1 font-semibold text-slate-600 hover:bg-slate-200"
+              >
+                Últimos 7 dias
+              </button>
+              <button
+                type="button"
+                onClick={() => applyDatePreset("30d")}
+                className="rounded-lg bg-slate-100 px-2.5 py-1 font-semibold text-slate-600 hover:bg-slate-200"
+              >
+                Últimos 30 dias
+              </button>
+              <button
+                type="button"
+                onClick={() => applyDatePreset("month")}
+                className="rounded-lg bg-slate-100 px-2.5 py-1 font-semibold text-slate-600 hover:bg-slate-200"
+              >
+                Este Mês
+              </button>
 
-                <div className="mt-3 overflow-x-auto">
-                  <table className="w-full min-w-[960px] border-collapse text-xs">
-                    <thead>
-                      <tr className="border-b border-slate-200 bg-slate-50 text-left text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                        <th className="px-3 py-2.5">Operador</th>
-                        <th className="px-2 py-2.5">Seg–Sex (Atual → Sugerido)</th>
-                        <th className="px-2 py-2.5">Sábado</th>
-                        <th className="px-2 py-2.5">Pausas 10-20-10 Sugeridas</th>
-                        <th className="px-2 py-2.5">Motivo da Central</th>
-                        <th className="px-3 py-2.5 text-right">Aplicar</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100">
-                      {optimizationPlan.items.map((item) => {
-                        const isBusy = applyingSingleId === item.agentId || applyingOptimization;
-                        return (
-                          <tr
-                            key={item.agentId}
-                            className={`hover:bg-slate-50/80 ${
-                              item.changedWeekday ? "bg-amber-50/30" : ""
-                            }`}
-                          >
-                            <td className="px-3 py-2.5">
-                              <p className="font-bold text-slate-900">{item.agentName}</p>
-                              <div className="flex flex-wrap items-center gap-1">
-                                <span className="text-[10px] font-medium capitalize text-slate-500">
-                                  {item.period}
-                                </span>
-                                {item.constraintTag && (
-                                  <span className="rounded bg-indigo-50 px-1.5 py-0.5 text-[9px] font-bold text-indigo-700 ring-1 ring-indigo-200">
-                                    {item.constraintTag}
-                                  </span>
-                                )}
-                              </div>
-                            </td>
-                            <td className="px-2 py-2.5 font-mono">
-                              {item.changedWeekday ? (
-                                <div className="flex items-center gap-1.5">
-                                  <span className="text-slate-400 line-through">
-                                    {item.currentStart}–{item.currentEnd}
-                                  </span>
-                                  <ArrowRight className="h-3 w-3 text-amber-600" />
-                                  <span className="rounded bg-amber-100 px-1.5 py-0.5 font-bold text-amber-900">
-                                    {item.suggestedStart}–{item.suggestedEnd}
-                                  </span>
-                                </div>
-                              ) : (
-                                <span className="font-semibold text-emerald-700">
-                                  {item.currentStart}–{item.currentEnd} (ok)
-                                </span>
-                              )}
-                            </td>
-                            <td className="px-2 py-2.5 font-mono text-[11px]">
-                              {item.changedSaturday ? (
-                                <span className="rounded bg-sky-50 px-1.5 py-0.5 font-semibold text-sky-800">
-                                  {item.currentSatStart} → {item.suggestedSatStart}–{item.suggestedSatEnd}
-                                </span>
-                              ) : (
-                                <span className="text-slate-500">
-                                  {item.currentSatStart}–{item.currentSatEnd}
-                                </span>
-                              )}
-                            </td>
-                            <td className="px-2 py-2.5 font-mono text-[11px] text-sky-800">
-                              {formatPauseBlocksSummary(
-                                item.changedWeekday ? item.suggestedStart : item.currentStart,
-                                item.changedWeekday
-                                  ? item.suggestedPausesForNewShift
-                                  : item.suggestedPausesForCurrentShift
-                              )}
-                            </td>
-                            <td className="max-w-[240px] px-2 py-2.5 text-[11px] leading-snug text-slate-600">
-                              {item.reason}
-                            </td>
-                            <td className="px-3 py-2.5 text-right">
-                              {onApplyOptimizationSingle && (
-                                <div className="inline-flex items-center gap-1">
-                                  <button
-                                    type="button"
-                                    disabled={isBusy}
-                                    onClick={async () => {
-                                      setApplyingSingleId(item.agentId);
-                                      try {
-                                        await onApplyOptimizationSingle(
-                                          item.agentId,
-                                          "pauses_only"
-                                        );
-                                      } finally {
-                                        setApplyingSingleId(null);
-                                      }
-                                    }}
-                                    className="rounded-lg border border-emerald-300 bg-emerald-50 px-2 py-1 text-[11px] font-bold text-emerald-800 hover:bg-emerald-100 disabled:opacity-50"
-                                    title="Aplica apenas as pausas otimizadas mantendo o horário atual"
-                                  >
-                                    Pausas
-                                  </button>
-                                  {item.changedWeekday && (
-                                    <button
-                                      type="button"
-                                      disabled={isBusy}
-                                      onClick={async () => {
-                                        setApplyingSingleId(item.agentId);
-                                        try {
-                                          await onApplyOptimizationSingle(
-                                            item.agentId,
-                                            "shift_and_pauses"
-                                          );
-                                        } finally {
-                                          setApplyingSingleId(null);
-                                        }
-                                      }}
-                                      className="rounded-lg bg-navy-900 px-2 py-1 text-[11px] font-bold text-white hover:bg-navy-800 disabled:opacity-50"
-                                      title="Aplica o novo horário de entrada/saída + pausas"
-                                    >
-                                      Turno+Pausas
-                                    </button>
-                                  )}
-                                </div>
-                              )}
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-              </section>
+              <div className="ml-1 flex items-center gap-1">
+                <input
+                  type="date"
+                  value={dateFrom}
+                  onChange={(e) => setDateFrom(e.target.value)}
+                  className="rounded-lg border border-slate-200 px-2 py-1 font-mono text-[11px] text-slate-700"
+                />
+                <span className="text-slate-400">até</span>
+                <input
+                  type="date"
+                  value={dateTo}
+                  onChange={(e) => setDateTo(e.target.value)}
+                  className="rounded-lg border border-slate-200 px-2 py-1 font-mono text-[11px] text-slate-700"
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void fetchHistory()}
+                disabled={historyLoading}
+                className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                <RefreshCw
+                  className={`h-3.5 w-3.5 ${historyLoading ? "animate-spin" : ""}`}
+                />
+                Atualizar
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleDownloadWorkdeskExcel()}
+                disabled={exportingExcel || !historyData || historyData.daysCount === 0}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#1a472a] to-[#236139] px-3.5 py-1.5 text-xs font-bold text-amber-50 shadow-sm transition hover:brightness-110 disabled:opacity-50"
+              >
+                {exportingExcel ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <FileSpreadsheet className="h-3.5 w-3.5 text-amber-200" />
+                )}
+                Exportar Relatório Excel (.xlsx)
+              </button>
+            </div>
+          </section>
+
+          {historyError && (
+            <div className="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs font-semibold text-rose-800">
+              {historyError}
             </div>
           )}
 
-          {/* ================= SUB-ABA 3: PRODUTIVIDADE & REJEIÇÕES ================= */}
-          {subView === "agents" && (
-            <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-              <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-                <div>
-                  <h3 className="text-base font-bold text-slate-900">
-                    Produtividade Individual &amp; Chamadas Rejeitadas / Não Atendidas no
-                    Ramal
-                  </h3>
-                  <p className="text-xs text-slate-500">
-                    Métricas calculadas em dias úteis ativos (≥{data.minDurationSec}s).
-                    Ramais duplicados (Jonas e Marlisson) já consolidados automaticamente.
+          {historyLoading && !historyData ? (
+            <div className="flex items-center justify-center gap-2 rounded-2xl border border-slate-200 bg-white py-14 text-sm font-semibold text-slate-500">
+              <Loader2 className="h-5 w-5 animate-spin text-navy-800" />
+              Carregando histórico gravado no Supabase...
+            </div>
+          ) : !historyData || historyData.daysCount === 0 ? (
+            <div className="rounded-2xl border border-emerald-200 bg-emerald-50/50 p-6 text-center">
+              <CheckCircle2 className="mx-auto h-9 w-9 text-emerald-600" />
+              <h4 className="mt-3 text-sm font-extrabold text-slate-900">
+                Captura Automática Configurada e Ativa no Supabase!
+              </h4>
+              <p className="mx-auto mt-1.5 max-w-xl text-xs leading-relaxed text-slate-600">
+                Os dados da TV Workdesk são gravados automaticamente{" "}
+                <strong>somente de Segunda a Sexta-feira, das 07:00 às 23:59 (Brasília)</strong>,
+                a cada 15 minutos + fechamento final às 23:59. Assim que iniciar o próximo
+                dia útil, cada dia ficará registrado aqui para você consultar e exportar em
+                Excel quando quiser.
+              </p>
+              <div className="mt-4 inline-flex items-center gap-2 rounded-xl border border-emerald-200 bg-white px-4 py-2 font-mono text-xs font-bold text-emerald-800">
+                <Database className="h-4 w-4" />
+                Regra ativa: {historyData?.captureRule || "Seg–Sex · 07:00 às 23:59 (Brasília)"}
+              </div>
+            </div>
+          ) : (
+            <>
+              {/* 5 KPIs Consolidados do Período */}
+              <section className="grid grid-cols-2 gap-3.5 sm:grid-cols-3 xl:grid-cols-5">
+                <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                    Atendidas ({historyData.daysCount}d)
+                  </span>
+                  <div className="mt-1.5 font-mono text-2xl font-extrabold text-navy-900">
+                    {historyData.kpis.totalAnswered.toLocaleString("pt-BR")}
+                  </div>
+                  <p className="mt-1 text-[11px] text-slate-500">
+                    Média:{" "}
+                    <strong className="font-mono text-slate-800">
+                      {historyData.kpis.avgDailyAnswered.toFixed(1)}/dia
+                    </strong>
                   </p>
                 </div>
 
-                <label className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700">
-                  <input
-                    type="checkbox"
-                    checked={showOtherAgents}
-                    onChange={(e) => setShowOtherAgents(e.target.checked)}
-                    className="rounded accent-navy-900"
-                  />
-                  Mostrar Plantão (PL) e Apoio
-                </label>
-              </div>
+                <div className="rounded-2xl border border-rose-200 bg-white p-4 shadow-sm">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-rose-700">
+                    Abandonadas
+                  </span>
+                  <div className="mt-1.5 font-mono text-2xl font-extrabold text-rose-700">
+                    {historyData.kpis.abandonRate.toFixed(1)}%
+                  </div>
+                  <p className="mt-1 text-[11px] text-slate-500">
+                    Total:{" "}
+                    <strong className="font-mono text-rose-700">
+                      {historyData.kpis.totalAbandoned.toLocaleString("pt-BR")} lig.
+                    </strong>
+                  </p>
+                </div>
 
-              <div className="mt-4 overflow-x-auto">
-                <table className="w-full min-w-[920px] border-collapse text-xs">
-                  <thead>
-                    <tr className="border-b border-slate-200 bg-slate-50 text-left text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                      <th className="px-3 py-2.5">Colaborador</th>
-                      <th className="px-2 py-2.5 text-center">Dias Úteis</th>
-                      <th className="px-2 py-2.5 text-right">Atendidas</th>
-                      <th className="px-2 py-2.5 text-right">Lig./Dia</th>
-                      <th className="px-2 py-2.5 text-right">Voz/Dia</th>
-                      <th className="px-2 py-2.5 text-right">Ocup. Voz</th>
-                      <th className="px-2 py-2.5 text-right">TMA</th>
-                      <th className="px-2 py-2.5 text-right">≥30 min</th>
-                      <th className="px-2 py-2.5 text-right">10–29s (Ramal)</th>
-                      <th className="px-3 py-2.5 text-right text-rose-700">
-                        Tocou Ramal s/ Atend. (≥10s / ≥20s)
-                      </th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {filteredAgents.map((ag) => {
-                      const highMissed = ag.missedOnRamalGe20 >= 5;
-                      const medMissed =
-                        ag.missedOnRamalGe10 >= 4 && ag.missedOnRamalGe20 < 5;
-                      const highDrops = ag.shortRamalDrops10to29 >= 5;
-                      const lowOcc = ag.category === "cc_team" && ag.occupancyPct > 0 && ag.occupancyPct < 24;
+                <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                    TMA Médio
+                  </span>
+                  <div className="mt-1.5 font-mono text-2xl font-extrabold text-slate-900">
+                    {formatSecAsMmSs(historyData.kpis.avgTalkSec)}
+                  </div>
+                  <p className="mt-1 text-[11px] text-slate-500">
+                    TME fila:{" "}
+                    <strong className="font-mono">
+                      {formatSecAsMmSs(historyData.kpis.avgQueueSec)}
+                    </strong>
+                  </p>
+                </div>
 
-                      return (
-                        <tr
-                          key={`${ag.category}-${ag.agentName}`}
-                          className={`hover:bg-slate-50/80 ${
-                            highMissed ? "bg-rose-50/40" : ""
-                          }`}
-                        >
-                          <td className="px-3 py-2.5 font-semibold text-slate-900">
-                            <div className="flex items-center gap-2">
-                              <span>{ag.agentName}</span>
-                              {ag.category !== "cc_team" && (
-                                <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-bold text-slate-500">
-                                  {ag.category === "plantao" ? "PL" : "Apoio"}
-                                </span>
-                              )}
-                            </div>
-                          </td>
-                          <td className="px-2 py-2.5 text-center font-mono text-slate-600">
-                            {ag.activeWeekdays}
-                          </td>
-                          <td className="px-2 py-2.5 text-right font-mono font-semibold text-slate-800">
-                            {ag.totalAnswered}
-                          </td>
-                          <td className="px-2 py-2.5 text-right font-mono font-bold text-navy-900">
-                            {ag.callsPerWeekday.toFixed(1)}
-                          </td>
-                          <td className="px-2 py-2.5 text-right font-mono text-slate-700">
-                            {ag.talkHoursPerWeekday.toFixed(2)}h
-                          </td>
-                          <td className="px-2 py-2.5 text-right">
-                            <span
-                              className={`inline-block rounded-md px-1.5 py-0.5 font-mono font-bold ${
-                                lowOcc
-                                  ? "bg-amber-100 text-amber-800"
-                                  : "bg-slate-100 text-slate-700"
+                <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                    Pico Máx. Fila
+                  </span>
+                  <div className="mt-1.5 font-mono text-2xl font-extrabold text-amber-700">
+                    {historyData.kpis.maxPeakQueue}
+                  </div>
+                  <p className="mt-1 text-[11px] text-slate-500">
+                    Maior espera:{" "}
+                    <strong className="font-mono">
+                      {formatSecAsMmSs(historyData.kpis.maxQueueSec)}
+                    </strong>
+                  </p>
+                </div>
+
+                <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                    Tickets / Chat
+                  </span>
+                  <div className="mt-1.5 font-mono text-2xl font-extrabold text-emerald-700">
+                    {historyData.kpis.totalClosed.toLocaleString("pt-BR")}
+                  </div>
+                  <p className="mt-1 text-[11px] text-slate-500">
+                    de {historyData.kpis.totalTickets.toLocaleString("pt-BR")} recebidos
+                  </p>
+                </div>
+              </section>
+
+              {/* Curva Hora a Hora Consolidada (07h–23h) */}
+              <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h4 className="text-sm font-bold text-slate-900">
+                      Curva Média Hora a Hora (Seg–Sex · 07h às 23h)
+                    </h4>
+                    <p className="text-xs text-slate-500">
+                      Média real acumulada dos {historyData.daysCount} dia(s) úteis gravados
+                      pelo painel Workdesk.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const wdDemand: Record<number, number> = { ...settings.hourlyDemand };
+                      for (const hb of historyData.hourlyAvg) {
+                        if (hb.hour >= 7 && hb.hour <= 19) {
+                          wdDemand[hb.hour] = Math.round(hb.avgCount);
+                        }
+                      }
+                      onApplyRealDemandToSchedule(wdDemand, settings.saturdayHourlyDemand);
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 px-3 py-1.5 text-xs font-bold text-emerald-800 hover:bg-emerald-100"
+                  >
+                    <Sparkles className="h-3.5 w-3.5" />
+                    Aplicar Curva na Escala
+                  </button>
+                </div>
+
+                <div className="mt-4 flex h-44 items-end gap-1.5 border-b border-slate-200 pb-1">
+                  {historyData.hourlyAvg.map((hb) => {
+                    const pct = Math.min(100, (hb.avgCount / historyHourlyMax) * 100);
+                    return (
+                      <div
+                        key={hb.hour}
+                        className="flex h-full flex-1 flex-col items-center justify-end"
+                        title={`${hb.label} · Média: ${hb.avgCount.toFixed(1)} | Máx: ${hb.maxCount} | Total: ${hb.totalCount}`}
+                      >
+                        <span className="mb-1 font-mono text-[10px] font-bold text-navy-900">
+                          {hb.avgCount > 0 ? hb.avgCount.toFixed(0) : ""}
+                        </span>
+                        <div className="flex h-[82%] w-full max-w-[28px] flex-col justify-end overflow-hidden rounded-t bg-slate-100">
+                          <div
+                            style={{ height: `${pct}%` }}
+                            className="w-full rounded-t bg-navy-900"
+                          />
+                        </div>
+                        <span className="mt-1 font-mono text-[10px] font-semibold text-slate-600">
+                          {hb.label}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+
+              {/* Fechamento Diário + Ranking por Operador */}
+              <section className="grid grid-cols-1 gap-5 xl:grid-cols-12">
+                {/* Tabela Diária */}
+                <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm xl:col-span-7">
+                  <h4 className="text-sm font-bold text-slate-900">
+                    Histórico Diário Gravado (Clique no dia para ver amostras 15 min)
+                  </h4>
+                  <div className="mt-3 overflow-x-auto">
+                    <table className="w-full min-w-[540px] border-collapse text-xs">
+                      <thead>
+                        <tr className="border-b border-slate-200 bg-slate-50 text-left text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                          <th className="px-3 py-2">Data</th>
+                          <th className="px-2 py-2 text-right">Receb.</th>
+                          <th className="px-2 py-2 text-right">Atend.</th>
+                          <th className="px-2 py-2 text-right">Aband.</th>
+                          <th className="px-2 py-2 text-right">TMA</th>
+                          <th className="px-2 py-2 text-center">Pico Fila</th>
+                          <th className="px-3 py-2 text-right">Capturas</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {[...historyData.daily].reverse().map((d) => {
+                          const isSelected = historyData.intradayDate === d.snapshotDate;
+                          return (
+                            <tr
+                              key={d.snapshotDate}
+                              onClick={() => setSelectedSampleDate(d.snapshotDate)}
+                              className={`cursor-pointer transition hover:bg-slate-50 ${
+                                isSelected ? "bg-navy-50/70" : ""
                               }`}
                             >
-                              {ag.occupancyPct.toFixed(1)}%
+                              <td className="px-3 py-2 font-mono font-bold text-slate-900">
+                                {d.dayMonth}{" "}
+                                <span className="font-sans text-[11px] font-medium text-slate-500">
+                                  ({d.weekdayLabel})
+                                </span>
+                              </td>
+                              <td className="px-2 py-2 text-right font-mono text-slate-700">
+                                {d.received}
+                              </td>
+                              <td className="px-2 py-2 text-right font-mono font-bold text-navy-900">
+                                {d.answered}
+                              </td>
+                              <td className="px-2 py-2 text-right font-mono text-rose-700">
+                                {d.abandoned} ({d.abandonRate.toFixed(0)}%)
+                              </td>
+                              <td className="px-2 py-2 text-right font-mono text-slate-700">
+                                {formatSecAsMmSs(d.avgTalkSec)}
+                              </td>
+                              <td className="px-2 py-2 text-center font-mono font-bold text-amber-700">
+                                {d.peakQueue}
+                              </td>
+                              <td className="px-3 py-2 text-right font-mono text-slate-500">
+                                {d.samplesCount}x
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
+                {/* Ranking Operadores */}
+                <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm xl:col-span-5">
+                  <h4 className="text-sm font-bold text-slate-900">
+                    Produção Consolidada por Operador
+                  </h4>
+                  <div className="mt-3 overflow-x-auto">
+                    <table className="w-full border-collapse text-xs">
+                      <thead>
+                        <tr className="border-b border-slate-200 bg-slate-50 text-left text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                          <th className="px-2.5 py-2">Operador</th>
+                          <th className="px-2 py-2 text-right">Atend.</th>
+                          <th className="px-2 py-2 text-right">Lig./Dia</th>
+                          <th className="px-2 py-2 text-right">TMA</th>
+                          <th className="px-2.5 py-2 text-right">&gt;9m</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {historyData.operators.map((op) => (
+                          <tr key={op.operatorKey} className="hover:bg-slate-50">
+                            <td className="px-2.5 py-2 font-semibold text-slate-900">
+                              {op.operatorName}
+                            </td>
+                            <td className="px-2 py-2 text-right font-mono font-bold text-navy-900">
+                              {op.totalAnswered}
+                            </td>
+                            <td className="px-2 py-2 text-right font-mono text-slate-700">
+                              {op.avgAnsweredPerDay.toFixed(1)}
+                            </td>
+                            <td className="px-2 py-2 text-right font-mono text-slate-700">
+                              {formatSecAsMmSs(op.avgTalkSec)}
+                            </td>
+                            <td className="px-2.5 py-2 text-right font-mono">
+                              {op.totalOverdue > 0 ? (
+                                <span className="rounded bg-rose-100 px-1.5 py-0.5 font-bold text-rose-700">
+                                  {op.totalOverdue}
+                                </span>
+                              ) : (
+                                <span className="text-emerald-600">0</span>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </section>
+
+              {/* Linha Intraday (Amostras 15 min do dia selecionado) */}
+              {historyData.intradaySamples.length > 0 && (
+                <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+                  <h4 className="text-sm font-bold text-slate-900">
+                    Linha do Tempo Intraday (Amostras a cada 15 min — {historyData.intradayDate})
+                  </h4>
+                  <div className="mt-3 overflow-x-auto">
+                    <table className="w-full min-w-[640px] border-collapse text-xs">
+                      <thead>
+                        <tr className="border-b border-slate-200 bg-slate-50 text-left text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                          <th className="px-3 py-2">Hora (BRT)</th>
+                          <th className="px-2 py-2 text-center">Fila</th>
+                          <th className="px-2 py-2 text-center">Falando</th>
+                          <th className="px-2 py-2 text-center">Online / Pausa</th>
+                          <th className="px-2 py-2 text-right">Atend. Acum.</th>
+                          <th className="px-3 py-2 text-right">Aband. Acum.</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {historyData.intradaySamples.map((s) => (
+                          <tr key={s.capturedAt} className="hover:bg-slate-50">
+                            <td className="px-3 py-1.5 font-mono font-bold text-slate-800">
+                              {s.timeLabel}
+                            </td>
+                            <td className="px-2 py-1.5 text-center font-mono font-bold text-rose-700">
+                              {s.waitingCalls}
+                            </td>
+                            <td className="px-2 py-1.5 text-center font-mono text-emerald-700">
+                              {s.talkingCalls}
+                            </td>
+                            <td className="px-2 py-1.5 text-center font-mono text-slate-600">
+                              {s.onlineCount} / {s.pausedCount}
+                            </td>
+                            <td className="px-2 py-1.5 text-right font-mono font-semibold text-navy-900">
+                              {s.answeredCum}
+                            </td>
+                            <td className="px-3 py-1.5 text-right font-mono text-rose-600">
+                              {s.abandonedCum}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </section>
+              )}
+            </>
+          )}
+        </div>
+      )}
+
+      {/* ================= SUB-ABA 3: OTIMIZADOR (ENTRADAS, SAÍDAS & PAUSAS NR-17) ================= */}
+      {subView === "optimizer" && optimizationPlan && (
+        <div className="space-y-5">
+          <section className="rounded-2xl border border-amber-300/70 bg-gradient-to-r from-[#171127] via-[#1f1635] to-[#171127] p-5 text-amber-50 shadow-sm">
+            <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+              <div>
+                <h3 className="flex items-center gap-2 text-base font-extrabold text-amber-100">
+                  <Wand2 className="h-4 w-4 text-amber-300" />
+                  Otimizador Automático de Entradas, Saídas &amp; Pausas 10-20-10
+                </h3>
+                <p className="mt-1 text-xs text-amber-200/80">
+                  Respeita <strong>NR-17</strong> (pausas 10-20-10 fora da 1ª e da última hora),{" "}
+                  <strong>zero choque de pausas</strong> no dia,{" "}
+                  <strong>Fábio, Nanda e Marlisson</strong> no fechamento às 19:00 e{" "}
+                  <strong>Maria Fernanda até no máx. 18:20</strong> (faculdade).
+                </p>
+              </div>
+
+              {onApplyOptimizationAll && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={applyingOptimization}
+                    onClick={() => {
+                      if (
+                        window.confirm(
+                          "Aplicar somente as pausas 10-20-10 NR-17 sem choque para toda a equipe (mantendo os horários atuais de entrada/saída)?"
+                        )
+                      ) {
+                        void onApplyOptimizationAll("pauses_only");
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-3.5 py-2 text-xs font-extrabold text-white shadow-sm transition hover:bg-emerald-600 disabled:opacity-60"
+                  >
+                    {applyingOptimization ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Coffee className="h-3.5 w-3.5" />
+                    )}
+                    Aplicar Pausas Anti-Pico (Todos)
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={applyingOptimization}
+                    onClick={() => {
+                      if (
+                        window.confirm(
+                          `Aplicar os novos horários de entrada/saída + pausas NR-17 Seg–Sex para os ${optimizationPlan.items.length} operadores de voz?`
+                        )
+                      ) {
+                        void onApplyOptimizationAll("shifts_and_pauses");
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-amber-400 px-3.5 py-2 text-xs font-extrabold text-[#171127] shadow-sm transition hover:bg-amber-300 disabled:opacity-60"
+                  >
+                    <Sparkles className="h-3.5 w-3.5" />
+                    Aplicar Entradas + Pausas (Seg–Sex)
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={applyingOptimization}
+                    onClick={() => {
+                      if (
+                        window.confirm(
+                          "Aplicar a otimização de Sábado (2 aberturas às 07:00, restante às 08:00 e pausas escalonadas)?"
+                        )
+                      ) {
+                        void onApplyOptimizationAll("saturday_only");
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-amber-300/40 bg-white/10 px-3 py-2 text-xs font-bold text-amber-100 transition hover:bg-white/20 disabled:opacity-60"
+                  >
+                    Otimizar Sábados
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+              <div className="rounded-xl border border-white/10 bg-white/[0.06] p-3">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-amber-200/70">
+                  Horas com Déficit (Erlang-C)
+                </span>
+                <div className="mt-1 flex items-center gap-2 font-mono text-xl font-extrabold">
+                  <span className="text-rose-300">
+                    {optimizationPlan.metrics.currentDeficitHours}h
+                  </span>
+                  <ArrowRight className="h-4 w-4 text-amber-300" />
+                  <span className="text-emerald-300">
+                    {optimizationPlan.metrics.suggestedDeficitHours}h
+                  </span>
+                </div>
+                <p className="mt-0.5 text-[11px] text-amber-200/75">
+                  {optimizationPlan.changedShiftsCount} ajuste(s) sugerido(s) de entrada/saída
+                </p>
+              </div>
+
+              <div className="rounded-xl border border-white/10 bg-white/[0.06] p-3">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-amber-200/70">
+                  Choque de Pausas (Dia Todo)
+                </span>
+                <div className="mt-1 flex items-center gap-2 font-mono text-xl font-extrabold">
+                  <span className="text-rose-300">
+                    {optimizationPlan.metrics.currentOverlapMinutesAllDay}m
+                  </span>
+                  <ArrowRight className="h-4 w-4 text-amber-300" />
+                  <span className="text-emerald-300">
+                    {optimizationPlan.metrics.suggestedOverlapMinutesAllDay}m
+                  </span>
+                </div>
+                <p className="mt-0.5 text-[11px] text-amber-200/75">
+                  Máx. simultâneo: {optimizationPlan.metrics.currentMaxSimultaneousAllDay} →{" "}
+                  <strong>{optimizationPlan.metrics.suggestedMaxSimultaneousAllDay} op.</strong>{" "}
+                  {optimizationPlan.metrics.nr17Compliant ? "· NR-17 OK ✓" : ""}
+                </p>
+              </div>
+
+              <div className="rounded-xl border border-white/10 bg-white/[0.06] p-3">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-amber-200/70">
+                  Pausas Simultâneas no Pico
+                </span>
+                <div className="mt-1 flex items-center gap-2 font-mono text-xl font-extrabold">
+                  <span className="text-rose-300">
+                    {optimizationPlan.metrics.currentPeakMaxSimultaneousPauses} op.
+                  </span>
+                  <ArrowRight className="h-4 w-4 text-amber-300" />
+                  <span className="text-emerald-300">
+                    {optimizationPlan.metrics.suggestedPeakMaxSimultaneousPauses} op.
+                  </span>
+                </div>
+                <p className="mt-0.5 text-[11px] text-amber-200/75">
+                  NR-17 estrita (fora da 1ª e última hora da jornada)
+                </p>
+              </div>
+
+              <div className="rounded-xl border border-emerald-400/35 bg-emerald-500/15 p-3">
+                <span className="flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-emerald-200">
+                  <Utensils className="h-3 w-3" />
+                  Almoço Ideal da Gestão
+                </span>
+                <div className="mt-1 font-mono text-base font-extrabold text-white">
+                  {optimizationPlan.lunchSuggestion.best1hRange} (1h)
+                </div>
+                <p className="mt-0.5 text-[11px] text-emerald-100/90">
+                  Janela 2h: <strong>{optimizationPlan.lunchSuggestion.best2hRange}</strong> ·
+                  Abandono {optimizationPlan.lunchSuggestion.avgAbandonInWindow.toFixed(1)}%
+                </p>
+              </div>
+            </div>
+          </section>
+
+          {/* Tabela Comparativa Hora a Hora */}
+          <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+            <h4 className="flex items-center gap-2 text-sm font-bold text-slate-900">
+              <BarChart3 className="h-4 w-4 text-navy-900" />
+              Simulação Hora a Hora — Cobertura &amp; Pausas (Antes vs. Sugestão)
+            </h4>
+            <div className="mt-3 overflow-x-auto">
+              <table className="w-full min-w-[760px] border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-slate-200 bg-slate-50 text-left text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                    <th className="px-3 py-2.5">Hora</th>
+                    <th className="px-3 py-2.5 text-right">Demanda Real</th>
+                    <th className="px-3 py-2.5 text-right">Abandono</th>
+                    <th className="px-3 py-2.5 text-center">Meta Erlang-C</th>
+                    <th className="px-3 py-2.5 text-center">Ativos Atual</th>
+                    <th className="px-3 py-2.5 text-center">Ativos Sugerido</th>
+                    <th className="px-3 py-2.5 text-center">Pausas (Antes → Depois)</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {optimizationPlan.hourlyComparison
+                    .filter((p) => p.hour <= 18)
+                    .map((p) => {
+                      const improved = p.suggestedAgentsOnline > p.currentAgentsOnline + 0.1;
+                      const stillDeficit =
+                        p.erlangTarget > 0 && p.suggestedAgentsOnline + 0.45 < p.erlangTarget;
+                      return (
+                        <tr
+                          key={p.hour}
+                          className={p.isPeakHour ? "bg-rose-50/35" : "hover:bg-slate-50"}
+                        >
+                          <td className="px-3 py-2 font-mono font-bold text-slate-900">
+                            <span className="inline-flex items-center gap-1.5">
+                              {p.label}
+                              {p.isPeakHour && (
+                                <span className="rounded bg-rose-100 px-1.5 py-0.5 text-[9px] font-extrabold uppercase text-rose-700">
+                                  Pico
+                                </span>
+                              )}
                             </span>
                           </td>
-                          <td className="px-2 py-2.5 text-right font-mono font-bold">
+                          <td className="px-3 py-2 text-right font-mono font-semibold text-slate-800">
+                            {p.realDemand.toFixed(1)} lig/h
+                          </td>
+                          <td className="px-3 py-2 text-right font-mono">
                             <span
-                              className={
-                                ag.tmaSec > 720
-                                  ? "text-rose-700"
-                                  : ag.tmaSec > 630
-                                    ? "text-amber-700"
-                                    : "text-emerald-700"
-                              }
+                              className={`rounded px-1.5 py-0.5 font-bold ${
+                                p.realAbandonRate >= 17
+                                  ? "bg-rose-100 text-rose-700"
+                                  : p.realAbandonRate < 7
+                                    ? "bg-emerald-50 text-emerald-700"
+                                    : "text-slate-600"
+                              }`}
                             >
-                              {formatSecAsMmSs(ag.tmaSec)}
+                              {p.realAbandonRate.toFixed(1)}%
                             </span>
                           </td>
-                          <td className="px-2 py-2.5 text-right font-mono text-slate-600">
-                            {ag.longCalls30m}
+                          <td className="px-3 py-2 text-center font-mono font-bold text-navy-900">
+                            {p.erlangTarget} op.
                           </td>
-                          <td className="px-2 py-2.5 text-right font-mono">
+                          <td className="px-3 py-2 text-center font-mono text-slate-600">
+                            {p.currentAgentsOnline.toFixed(1)}
+                          </td>
+                          <td className="px-3 py-2 text-center font-mono font-bold">
                             <span
-                              className={
-                                highDrops
-                                  ? "rounded bg-amber-100 px-1.5 py-0.5 font-bold text-amber-800"
-                                  : "text-slate-500"
-                              }
+                              className={`rounded-md px-2 py-0.5 ${
+                                stillDeficit
+                                  ? "bg-amber-100 text-amber-800"
+                                  : improved
+                                    ? "bg-emerald-100 text-emerald-800"
+                                    : "text-slate-800"
+                              }`}
                             >
-                              {ag.shortRamalDrops10to29}
+                              {p.suggestedAgentsOnline.toFixed(1)}
                             </span>
                           </td>
-                          <td className="px-3 py-2.5 text-right font-mono">
-                            {ag.missedOnRamalGe10 === 0 ? (
-                              <span className="text-emerald-600">0</span>
-                            ) : (
-                              <span
-                                className={`inline-flex items-center gap-1 rounded-lg px-2 py-0.5 font-bold ${
-                                  highMissed
-                                    ? "bg-rose-100 text-rose-800"
-                                    : medMissed
-                                      ? "bg-amber-100 text-amber-800"
-                                      : "bg-slate-100 text-slate-700"
-                                }`}
-                                title={`Tempo médio tocando: ${formatSecAsMmSs(ag.avgMissedRingSec)} | Máx: ${formatSecAsMmSs(ag.maxMissedRingSec)}`}
-                              >
-                                {ag.missedOnRamalGe10} ({ag.missedOnRamalGe20} ≥20s · máx{" "}
-                                {formatSecAsMmSs(ag.maxMissedRingSec)})
-                              </span>
-                            )}
+                          <td className="px-3 py-2 text-center font-mono">
+                            <span className="text-slate-500">{p.currentPausesInHour}</span>
+                            <span className="mx-1.5 text-slate-400">→</span>
+                            <span
+                              className={`font-bold ${
+                                p.suggestedPausesInHour < p.currentPausesInHour
+                                  ? "text-emerald-700"
+                                  : "text-slate-700"
+                              }`}
+                            >
+                              {p.suggestedPausesInHour}
+                            </span>
                           </td>
                         </tr>
                       );
                     })}
-                  </tbody>
-                </table>
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          {/* Tabela Individual por Operador */}
+          <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+            <h4 className="flex items-center gap-2 text-sm font-bold text-slate-900">
+              <Users className="h-4 w-4 text-navy-900" />
+              Sugestão Individual — Entrada, Saída &amp; Pausas 10-20-10 ({optimizationPlan.items.length} operadores)
+            </h4>
+            <div className="mt-3 overflow-x-auto">
+              <table className="w-full min-w-[960px] border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-slate-200 bg-slate-50 text-left text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                    <th className="px-3 py-2.5">Operador</th>
+                    <th className="px-2 py-2.5">Seg–Sex (Atual → Sugerido)</th>
+                    <th className="px-2 py-2.5">Sábado</th>
+                    <th className="px-2 py-2.5">Pausas NR-17 Sugeridas</th>
+                    <th className="px-2 py-2.5">Motivo da Central</th>
+                    <th className="px-3 py-2.5 text-right">Aplicar</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {optimizationPlan.items.map((item) => {
+                    const isBusy =
+                      applyingSingleId === item.agentId || applyingOptimization;
+                    return (
+                      <tr
+                        key={item.agentId}
+                        className={`hover:bg-slate-50/80 ${
+                          item.changedWeekday ? "bg-amber-50/30" : ""
+                        }`}
+                      >
+                        <td className="px-3 py-2.5">
+                          <p className="font-bold text-slate-900">{item.agentName}</p>
+                          <div className="flex flex-wrap items-center gap-1">
+                            <span className="text-[10px] font-medium capitalize text-slate-500">
+                              {item.period}
+                            </span>
+                            {item.constraintTag && (
+                              <span className="rounded bg-indigo-50 px-1.5 py-0.5 text-[9px] font-bold text-indigo-700 ring-1 ring-indigo-200">
+                                {item.constraintTag}
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                        <td className="px-2 py-2.5 font-mono">
+                          {item.changedWeekday ? (
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-slate-400 line-through">
+                                {item.currentStart}–{item.currentEnd}
+                              </span>
+                              <ArrowRight className="h-3 w-3 text-amber-600" />
+                              <span className="rounded bg-amber-100 px-1.5 py-0.5 font-bold text-amber-900">
+                                {item.suggestedStart}–{item.suggestedEnd}
+                              </span>
+                            </div>
+                          ) : (
+                            <span className="font-semibold text-emerald-700">
+                              {item.currentStart}–{item.currentEnd} (ok)
+                            </span>
+                          )}
+                        </td>
+                        <td className="px-2 py-2.5 font-mono text-[11px]">
+                          {item.changedSaturday ? (
+                            <span className="rounded bg-sky-50 px-1.5 py-0.5 font-semibold text-sky-800">
+                              {item.currentSatStart} → {item.suggestedSatStart}–{item.suggestedSatEnd}
+                            </span>
+                          ) : (
+                            <span className="text-slate-500">
+                              {item.currentSatStart}–{item.currentSatEnd}
+                            </span>
+                          )}
+                        </td>
+                        <td className="px-2 py-2.5 font-mono text-[11px] text-sky-800">
+                          {formatPauseBlocksSummary(
+                            item.changedWeekday ? item.suggestedStart : item.currentStart,
+                            item.changedWeekday
+                              ? item.suggestedPausesForNewShift
+                              : item.suggestedPausesForCurrentShift
+                          )}
+                        </td>
+                        <td className="max-w-[240px] px-2 py-2.5 text-[11px] leading-snug text-slate-600">
+                          {item.reason}
+                        </td>
+                        <td className="px-3 py-2.5 text-right">
+                          {onApplyOptimizationSingle && (
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={async () => {
+                                  setApplyingSingleId(item.agentId);
+                                  try {
+                                    await onApplyOptimizationSingle(
+                                      item.agentId,
+                                      "pauses_only"
+                                    );
+                                  } finally {
+                                    setApplyingSingleId(null);
+                                  }
+                                }}
+                                className="rounded-lg border border-emerald-300 bg-emerald-50 px-2 py-1 text-[11px] font-bold text-emerald-800 hover:bg-emerald-100 disabled:opacity-50"
+                              >
+                                Pausas
+                              </button>
+                              {item.changedWeekday && (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={async () => {
+                                    setApplyingSingleId(item.agentId);
+                                    try {
+                                      await onApplyOptimizationSingle(
+                                        item.agentId,
+                                        "shift_and_pauses"
+                                      );
+                                    } finally {
+                                      setApplyingSingleId(null);
+                                    }
+                                  }}
+                                  className="rounded-lg bg-navy-900 px-2 py-1 text-[11px] font-bold text-white hover:bg-navy-800 disabled:opacity-50"
+                                >
+                                  Turno+Pausas
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </div>
+      )}
+
+      {/* ================= SUB-ABA 4: PREVISÃO & BASE HISTÓRICA ================= */}
+      {subView === "forecast" && telephonyBaseData && (
+        <div className="space-y-4">
+          <section className="grid grid-cols-1 gap-4 md:grid-cols-3">
+            <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                Média Histórica Base (Seg–Sex)
+              </span>
+              <div className="mt-1.5 font-mono text-2xl font-extrabold text-slate-900">
+                {telephonyBaseData.forecast.historicalAvgWeekdayTotal.toFixed(0)} lig./dia
               </div>
-            </section>
-          )}
+              <p className="mt-1 text-xs text-slate-500">
+                Referência histórica acumulada para dimensionamento da escala
+              </p>
+            </div>
 
-          {/* ================= SUB-ABA 3: PREVISÃO DE DEMANDA ================= */}
-          {subView === "forecast" && (
-            <div className="space-y-4">
-              <section className="grid grid-cols-1 gap-4 md:grid-cols-3">
-                <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
-                  <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                    Média Histórica (Seg–Sex)
-                  </span>
-                  <div className="mt-1.5 font-mono text-2xl font-extrabold text-slate-900">
-                    {data.forecast.historicalAvgWeekdayTotal.toFixed(0)} lig./dia
-                  </div>
-                  <p className="mt-1 text-xs text-slate-500">
-                    Base de {data.kpis.normalWeekdaysCount} dias úteis normais (≥
-                    {data.minDurationSec}s)
-                  </p>
-                </div>
+            <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                Ritmo Recente
+              </span>
+              <div className="mt-1.5 font-mono text-2xl font-extrabold text-navy-900">
+                {telephonyBaseData.forecast.recentAvgWeekdayTotal.toFixed(0)} lig./dia
+              </div>
+              <p className="mt-1 text-xs text-slate-500">
+                Atualiza automaticamente conforme o histórico Workdesk acumula
+              </p>
+            </div>
 
-                <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
-                  <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                    Ritmo Recente (Últimos 5 Dias Úteis)
-                  </span>
-                  <div className="mt-1.5 font-mono text-2xl font-extrabold text-navy-900">
-                    {data.forecast.recentAvgWeekdayTotal.toFixed(0)} lig./dia
-                  </div>
-                  <p className="mt-1 text-xs text-slate-500">
-                    Captura aceleração sazonal (ex: dezembro / Natal)
-                  </p>
-                </div>
+            <div className="rounded-2xl border border-emerald-200 bg-emerald-50/50 p-4 shadow-sm">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-600">
+                Tendência Projetada
+              </span>
+              <div className="mt-1.5 font-mono text-2xl font-extrabold text-emerald-700">
+                {telephonyBaseData.forecast.trendMultiplier >= 1 ? "+" : ""}
+                {((telephonyBaseData.forecast.trendMultiplier - 1) * 100).toFixed(1)}%
+              </div>
+              <p className="mt-1 text-xs text-slate-600">
+                Base 55% dia da semana + 45% tendência recente
+              </p>
+            </div>
+          </section>
 
+          <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+            <h3 className="flex items-center gap-2 text-base font-bold text-slate-900">
+              <Calendar className="h-4 w-4 text-navy-900" />
+              Previsão para os Próximos 7 Dias Operacionais
+            </h3>
+            <p className="mt-0.5 text-xs text-slate-500">
+              Headcount em voz recomendado para TMA {settings.tmaMinutes} min e ocupação
+              sustentável.
+            </p>
+
+            <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-7">
+              {telephonyBaseData.forecast.days.map((f) => (
                 <div
-                  className={`rounded-2xl border p-4 shadow-sm ${
-                    data.forecast.trendMultiplier >= 1.1
-                      ? "border-rose-200 bg-rose-50/50"
-                      : "border-emerald-200 bg-emerald-50/50"
+                  key={f.date}
+                  className={`rounded-2xl border p-3.5 ${
+                    f.riskLevel === "alto"
+                      ? "border-rose-200 bg-rose-50/40"
+                      : f.riskLevel === "medio"
+                        ? "border-amber-200 bg-amber-50/40"
+                        : "border-emerald-200 bg-emerald-50/40"
                   }`}
                 >
-                  <span className="text-[11px] font-bold uppercase tracking-wider text-slate-600">
-                    Tendência Projetada
-                  </span>
-                  <div
-                    className={`mt-1.5 font-mono text-2xl font-extrabold ${
-                      data.forecast.trendMultiplier >= 1.1
-                        ? "text-rose-700"
-                        : "text-emerald-700"
-                    }`}
-                  >
-                    {data.forecast.trendMultiplier >= 1 ? "+" : ""}
-                    {((data.forecast.trendMultiplier - 1) * 100).toFixed(1)}%
-                  </div>
-                  <p className="mt-1 text-xs text-slate-600">
-                    Peso 55% histórico por dia da semana + 45% tendência recente
-                  </p>
-                </div>
-              </section>
-
-              <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-                <h3 className="flex items-center gap-2 text-base font-bold text-slate-900">
-                  <Calendar className="h-4 w-4 text-navy-900" />
-                  Previsão para os Próximos 7 Dias Operacionais
-                </h3>
-                <p className="mt-0.5 text-xs text-slate-500">
-                  Recomendação de operadores em voz calculada para manter ocupação
-                  saudável (45%) e TMA de 10 min sem fila estourar.
-                </p>
-
-                <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-7">
-                  {data.forecast.days.map((f) => (
-                    <div
-                      key={f.date}
-                      className={`rounded-2xl border p-3.5 ${
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-bold text-slate-900">
+                      {f.weekdayLabel} {f.dayMonth}
+                    </span>
+                    <span
+                      className={`rounded-full px-2 py-0.5 text-[10px] font-bold uppercase ${
                         f.riskLevel === "alto"
-                          ? "border-rose-200 bg-rose-50/40"
+                          ? "bg-rose-100 text-rose-700"
                           : f.riskLevel === "medio"
-                            ? "border-amber-200 bg-amber-50/40"
-                            : "border-emerald-200 bg-emerald-50/40"
+                            ? "bg-amber-100 text-amber-800"
+                            : "bg-emerald-100 text-emerald-800"
                       }`}
                     >
-                      <div className="flex items-center justify-between">
-                        <span className="text-xs font-bold text-slate-900">
-                          {f.weekdayLabel} {f.dayMonth}
-                        </span>
-                        <span
-                          className={`rounded-full px-2 py-0.5 text-[10px] font-bold uppercase ${
-                            f.riskLevel === "alto"
-                              ? "bg-rose-100 text-rose-700"
-                              : f.riskLevel === "medio"
-                                ? "bg-amber-100 text-amber-800"
-                                : "bg-emerald-100 text-emerald-800"
-                          }`}
-                        >
-                          {f.riskLevel}
-                        </span>
-                      </div>
-
-                      <div className="mt-2.5 font-mono text-2xl font-extrabold text-navy-900">
-                        {f.trendTotal}
-                      </div>
-                      <div className="text-[11px] text-slate-500">
-                        lig. previstas (base {f.baselineTotal})
-                      </div>
-
-                      <div className="mt-2.5 space-y-1 border-t border-slate-200/70 pt-2 text-[11px]">
-                        <div className="flex justify-between">
-                          <span className="text-slate-500">Pico {f.peakHourLabel}:</span>
-                          <strong className="font-mono text-slate-800">
-                            ~{f.peakHourCalls}/h
-                          </strong>
-                        </div>
-                        <div className="flex justify-between">
-                          <span className="text-slate-500">Ideal em voz:</span>
-                          <strong className="font-mono text-navy-900">
-                            {f.recommendedVoiceAgents} op.
-                          </strong>
-                        </div>
-                      </div>
+                      {f.riskLevel}
+                    </span>
+                  </div>
+                  <div className="mt-2.5 font-mono text-2xl font-extrabold text-navy-900">
+                    {f.trendTotal}
+                  </div>
+                  <div className="text-[11px] text-slate-500">
+                    lig. previstas (base {f.baselineTotal})
+                  </div>
+                  <div className="mt-2.5 space-y-1 border-t border-slate-200/70 pt-2 text-[11px]">
+                    <div className="flex justify-between">
+                      <span className="text-slate-500">Pico {f.peakHourLabel}:</span>
+                      <strong className="font-mono text-slate-800">
+                        ~{f.peakHourCalls}/h
+                      </strong>
                     </div>
-                  ))}
-                </div>
-              </section>
-            </div>
-          )}
-
-          {/* ================= SUB-ABA 4: HISTÓRICO DE IMPORTAÇÕES ================= */}
-          {subView === "imports" && (
-            <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-              <h3 className="text-base font-bold text-slate-900">
-                Relatórios Importados no Banco ({data.imports.length})
-              </h3>
-              <p className="text-xs text-slate-500">
-                Cada arquivo fica salvo no Supabase com deduplicação por protocolo. Você
-                pode subir relatórios diários ou semanais sem medo de duplicar dados.
-              </p>
-
-              <div className="mt-4 space-y-2.5">
-                {data.imports.map((imp) => (
-                  <div
-                    key={imp.id}
-                    className="flex flex-col gap-2 rounded-xl border border-slate-200 bg-slate-50/70 px-4 py-3 sm:flex-row sm:items-center sm:justify-between"
-                  >
-                    <div className="flex items-start gap-3">
-                      <div className="mt-0.5 rounded-lg bg-white p-2 text-navy-900 shadow-sm">
-                        {imp.fileType === "pdf" ? (
-                          <FileText className="h-4 w-4 text-rose-600" />
-                        ) : (
-                          <FileSpreadsheet className="h-4 w-4 text-emerald-700" />
-                        )}
-                      </div>
-                      <div className="text-xs">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-bold text-slate-900">{imp.fileName}</span>
-                          <span
-                            className={`rounded-full px-2 py-0.5 text-[10px] font-bold uppercase ${
-                              imp.callType === "abandoned"
-                                ? "bg-rose-100 text-rose-700"
-                                : imp.callType === "mixed"
-                                  ? "bg-indigo-100 text-indigo-700"
-                                  : "bg-emerald-100 text-emerald-700"
-                            }`}
-                          >
-                            {imp.callType === "abandoned"
-                              ? "Desistentes"
-                              : imp.callType === "mixed"
-                                ? "Misto"
-                                : "Atendidas"}
-                          </span>
-                        </div>
-                        <p className="mt-0.5 text-[11px] text-slate-500">
-                          Período:{" "}
-                          <strong>
-                            {imp.periodStart ? formatBrDate(imp.periodStart) : "—"} até{" "}
-                            {imp.periodEnd ? formatBrDate(imp.periodEnd) : "—"}
-                          </strong>{" "}
-                          · Enviado por <strong>{imp.uploadedBy}</strong>
-                        </p>
-                      </div>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-3 text-xs">
-                      <div className="flex items-center gap-1.5 rounded-lg bg-white px-2.5 py-1 font-mono text-[11px] font-semibold text-emerald-700 shadow-sm">
-                        <CheckCircle2 className="h-3.5 w-3.5" />
-                        {imp.validRowsGe10.toLocaleString("pt-BR")} válidas (≥10s)
-                      </div>
-                      <span className="font-mono text-[11px] text-slate-400">
-                        {imp.shortRowsLt10} curtas (&lt;10s)
-                      </span>
-                      {isManager && (
-                        <button
-                          type="button"
-                          disabled={deletingImportId === imp.id}
-                          onClick={() => void handleDeleteImport(imp.id, imp.fileName)}
-                          title="Excluir importação e suas chamadas"
-                          className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600 disabled:opacity-50"
-                        >
-                          {deletingImportId === imp.id ? (
-                            <Loader2 className="h-4 w-4 animate-spin" />
-                          ) : (
-                            <Trash2 className="h-4 w-4" />
-                          )}
-                        </button>
-                      )}
+                    <div className="flex justify-between">
+                      <span className="text-slate-500">Ideal em voz:</span>
+                      <strong className="font-mono text-navy-900">
+                        {f.recommendedVoiceAgents} op.
+                      </strong>
                     </div>
                   </div>
-                ))}
-              </div>
-            </section>
-          )}
-        </>
+                </div>
+              ))}
+            </div>
+          </section>
+        </div>
       )}
     </div>
   );
