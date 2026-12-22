@@ -6,6 +6,7 @@ import {
 } from "@/lib/shiftLatenessAudit";
 import { formatBrDate } from "@/lib/scheduleEngine";
 import {
+  ALL_ROUTABLE_ALERT_TYPES,
   VOLDEMORT_BOT_DESCRIPTION,
   type DiscordAlertLogItem,
   type DiscordAlertSeverity,
@@ -15,6 +16,7 @@ import {
   type DiscordDeliveryMode,
   type DiscordManagerLink,
   type DiscordOperatorLink,
+  type DiscordRoutableAlertType,
 } from "@/types/discord";
 import {
   WORKDESK_TV_PUBLIC_URL,
@@ -190,6 +192,7 @@ function formatMmSs(sec: number): string {
 
 export function normalizeDiscordManagerList(raw: unknown): DiscordManagerLink[] {
   if (!Array.isArray(raw)) return [];
+  const validSet = new Set<string>(ALL_ROUTABLE_ALERT_TYPES);
   const out: DiscordManagerLink[] = [];
   for (const item of raw) {
     if (!item || typeof item !== "object") continue;
@@ -197,7 +200,24 @@ export function normalizeDiscordManagerList(raw: unknown): DiscordManagerLink[] 
     const name = String(obj.name || "").trim();
     const discordUserId = String(obj.discordUserId || "").trim();
     if (!name && !discordUserId) continue;
-    out.push({ name: name || "Gestor", discordUserId });
+
+    let alerts: DiscordRoutableAlertType[] | undefined = undefined;
+    if (Array.isArray(obj.alerts)) {
+      const cleaned = Array.from(
+        new Set(
+          obj.alerts
+            .map((a) => String(a || "").trim())
+            .filter((a): a is DiscordRoutableAlertType => validSet.has(a))
+        )
+      );
+      alerts = cleaned;
+    }
+
+    out.push({
+      name: name || "Gestor",
+      discordUserId,
+      ...(alerts !== undefined ? { alerts } : {}),
+    });
   }
   return out;
 }
@@ -231,7 +251,7 @@ export async function loadDiscordConfig(
     queueChannelId: (row?.queue_channel_id || "").trim(),
     summaryChannelId: (row?.summary_channel_id || "").trim(),
     managerDiscordIds: normalizeDiscordManagerList(row?.manager_discord_ids),
-    alert7minEnabled: row?.alert_7min_enabled ?? false,
+    alert7minEnabled: row?.alert_7min_enabled ?? true,
     alert9minEnabled: row?.alert_9min_enabled ?? false,
     alertQueueEnabled: row?.alert_queue_enabled ?? false,
     alertRechamadoEnabled: row?.alert_rechamado_enabled ?? false,
@@ -378,14 +398,38 @@ function getValidManagerRecipientIds(cfg: DiscordBotConfigInternal): string[] {
   );
 }
 
+function getValidManagerRecipientIdsForAlert(
+  cfg: DiscordBotConfigInternal,
+  alertType: DiscordAlertType
+): string[] {
+  if (alertType === "test") {
+    return getValidManagerRecipientIds(cfg);
+  }
+  return Array.from(
+    new Set(
+      cfg.managerDiscordIds
+        .filter((m) => {
+          if (!isValidSnowflake(m.discordUserId)) return false;
+          if (m.alerts === undefined) return true;
+          return m.alerts.includes(alertType as DiscordRoutableAlertType);
+        })
+        .map((m) => m.discordUserId.trim())
+    )
+  );
+}
+
 function hasAnyTransport(
   cfg: DiscordBotConfigInternal,
-  channelId: string
+  channelId: string,
+  alertType?: DiscordAlertType
 ): boolean {
+  const dmRecipients = alertType
+    ? getValidManagerRecipientIdsForAlert(cfg, alertType)
+    : getValidManagerRecipientIds(cfg);
   const canDm =
     (cfg.deliveryMode === "dm" || cfg.deliveryMode === "both") &&
     Boolean(cfg.botToken) &&
-    getValidManagerRecipientIds(cfg).length > 0;
+    dmRecipients.length > 0;
   const canChannel =
     (cfg.deliveryMode === "channel" || cfg.deliveryMode === "both") &&
     Boolean(
@@ -565,11 +609,12 @@ async function postToDiscordBotChannel(params: {
 export async function sendDiscordMessage(params: {
   cfg: DiscordBotConfigInternal;
   channelId: string;
+  alertType?: DiscordAlertType;
   content?: string;
   embed: DiscordEmbed;
   buttons?: Array<{ type: 1; components: DiscordButton[] }>;
 }): Promise<{ ok: boolean; messageId: string | null; error: string | null }> {
-  const { cfg, channelId, content, embed, buttons } = params;
+  const { cfg, channelId, alertType, content, embed, buttons } = params;
 
   const finalEmbed: DiscordEmbed = {
     ...embed,
@@ -583,9 +628,11 @@ export async function sendDiscordMessage(params: {
   let lastMessageId: string | null = null;
   const errors: string[] = [];
 
-  // 1) Envio no PRIVADO (DM) para cada destinatário configurado (Yuri, etc.)
+  // 1) Envio no PRIVADO (DM) filtrando pelas preferências individuais de cada gestor
   if ((cfg.deliveryMode === "dm" || cfg.deliveryMode === "both") && cfg.botToken) {
-    const recipients = getValidManagerRecipientIds(cfg);
+    const recipients = alertType
+      ? getValidManagerRecipientIdsForAlert(cfg, alertType)
+      : getValidManagerRecipientIds(cfg);
     for (const userId of recipients) {
       const dm = await openDiscordDmChannel(cfg.botToken, userId);
       if (!dm.ok || !dm.channelId) {
@@ -710,8 +757,8 @@ async function claimAndSendAlert(params: {
   } = params;
 
   const channelId = resolveChannelForType(cfg, alertType);
-  if (!hasAnyTransport(cfg, channelId)) {
-    return { sent: false, skipped: true, error: "Transporte Discord não configurado." };
+  if (!hasAnyTransport(cfg, channelId, alertType)) {
+    return { sent: false, skipped: true, error: null };
   }
 
   const logId = `dsc-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -745,6 +792,7 @@ async function claimAndSendAlert(params: {
   const sendRes = await sendDiscordMessage({
     cfg,
     channelId,
+    alertType,
     content,
     embed,
     buttons: buildActionButtons({ operatorName, operatorLink }),
@@ -1431,7 +1479,11 @@ export async function evaluateAndDispatchDiscordAlerts(
         sentCount += 1;
         recordSentEvent("talk_9m", op.normalizedKey);
       } else if (res.skipped) skippedCount += 1;
-    } else if (liveTalk >= warnSec && liveTalk < critSec && cfg.alert7minEnabled) {
+    } else if (
+      liveTalk >= warnSec &&
+      (!cfg.alert9minEnabled || liveTalk < critSec) &&
+      cfg.alert7minEnabled
+    ) {
       const res = await claimAndSendAlert({
         supabase,
         cfg,
@@ -1997,6 +2049,9 @@ export async function sendVoldemortDiscordTest(
         {
           name: "Alertas Ativos (Modo Focado)",
           value: [
+            cfg.alert7minEnabled
+              ? `✅ Telefone Vermelho (${cfg.talkWarnMin}m+)`
+              : "⏸️ Telefone Vermelho",
             cfg.alertPauseOverrunEnabled
               ? `✅ Pausas estouradas (+${cfg.pauseOverrunGraceMin}m)`
               : "⏸️ Pausas estouradas",

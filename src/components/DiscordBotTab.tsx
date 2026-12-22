@@ -17,13 +17,30 @@ import {
   Users,
 } from "lucide-react";
 import {
+  DEFAULT_MANAGER_ALERTS,
   VOLDEMORT_BOT_DESCRIPTION,
   type DiscordAlertType,
   type DiscordDashboardResponse,
   type DiscordDeliveryMode,
   type DiscordManagerLink,
   type DiscordOperatorLink,
+  type DiscordRoutableAlertType,
 } from "@/types/discord";
+
+const PRIMARY_MANAGER_ALERT_CHIPS: Array<[DiscordRoutableAlertType, string]> = [
+  ["talk_7m", "🔴 Tel. Vermelho"],
+  ["pause_overrun", "⏰ Estouro Pausa"],
+  ["pause_audit", "🔙 Volta >5m"],
+  ["shift_late", "🕐 Atraso"],
+  ["weekly_late_report", "📊 Semanal"],
+];
+
+const EXTRA_MANAGER_ALERT_CHIPS: Array<[DiscordRoutableAlertType, string]> = [
+  ["talk_9m", "🚨 >9m"],
+  ["rechamado", "🟣 Rechamado"],
+  ["queue", "⏳ Fila"],
+  ["daily_map", "🗺️ Mapa"],
+];
 import type { CallCenterAgent } from "@/types/schedule";
 
 interface DiscordBotTabProps {
@@ -122,7 +139,7 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
   const [queueChannelId, setQueueChannelId] = useState("");
   const [summaryChannelId, setSummaryChannelId] = useState("");
   const [managers, setManagers] = useState<DiscordManagerLink[]>([]);
-  const [alert7min, setAlert7min] = useState(false);
+  const [alert7min, setAlert7min] = useState(true);
   const [alert9min, setAlert9min] = useState(false);
   const [alertQueue, setAlertQueue] = useState(false);
   const [alertRechamado, setAlertRechamado] = useState(false);
@@ -379,7 +396,7 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
                 )}
               </div>
               <p className="mt-1 whitespace-pre-line text-xs text-emerald-100/80">
-                <em>&ldquo;Eu estou sempre observando...&rdquo;</em> · <strong>Modo Focado (Zero Poluição):</strong> envia apenas <strong>Pausas Estouradas</strong>, <strong>Demora &gt; 5m para voltar após bater ponto</strong>, <strong>Atrasos na Entrada (&gt; {shiftLateToleranceMin}m)</strong> e o <strong>Relatório Semanal toda sexta</strong>.
+                <em>&ldquo;Eu estou sempre observando...&rdquo;</em> · <strong>Modo Focado (Zero Poluição):</strong> envia <strong>Telefone Vermelho (7m+)</strong>, <strong>Pausas Estouradas</strong>, <strong>Demora &gt; 5m para voltar após ponto</strong>, <strong>Atrasos na Entrada (&gt; {shiftLateToleranceMin}m)</strong> e o <strong>Relatório Semanal toda sexta</strong> — você escolhe exatamente o que cada gestor recebe.
               </p>
             </div>
           </div>
@@ -522,9 +539,10 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
       )}
 
       {/* KPIs de Hoje */}
-      <section className="grid grid-cols-2 gap-3 sm:grid-cols-5">
+      <section className="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-6">
         {[
           ["Enviados Hoje", data?.todayStats.sent ?? 0, "text-emerald-700"],
+          ["Tel. Vermelho", data?.todayStats.talk7m ?? 0, "text-orange-700"],
           ["Estouro Pausa", data?.todayStats.pauseOverrun ?? 0, "text-rose-700"],
           ["Volta > 5m", data?.todayStats.pauseAudit ?? 0, "text-emerald-800"],
           ["Atrasos Hoje", data?.todayStats.shiftLate ?? 0, "text-amber-700"],
@@ -735,6 +753,7 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
                 </p>
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                   {[
+                    [`🔴 Telefone Vermelho (${talkWarnMin}m+)`, alert7min, setAlert7min],
                     ["⏰ Pausas estouradas (10/20/Banh.)", alertPauseOverrun, setAlertPauseOverrun],
                     ["🔙 Demora > 5m p/ voltar após ponto", alertPauseAudit, setAlertPauseAudit],
                     [`🕐 Atraso na entrada (> ${shiftLateToleranceMin}m)`, alertShiftLate, setAlertShiftLate],
@@ -771,7 +790,21 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
                   />
                 </label>
 
-                <div className="grid grid-cols-3 gap-2">
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-600">
+                      Tel. Verm. (m)
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={30}
+                      value={talkWarnMin}
+                      disabled={!isAdmin}
+                      onChange={(e) => setTalkWarnMin(Number(e.target.value) || 7)}
+                      className="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-xs"
+                    />
+                  </div>
                   <div>
                     <label className="block text-[10px] font-bold text-slate-600">
                       Estouro +(m)
@@ -845,7 +878,6 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
                       </label>
                       <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
                         {[
-                          ["Telefone Vermelho (7m+)", alert7min, setAlert7min],
                           ["Ligações Críticas (>9m)", alert9min, setAlert9min],
                           ["Rechamados em Linha", alertRechamado, setAlertRechamado],
                           ["Clientes em Fila", alertQueue, setAlertQueue],
@@ -994,19 +1026,26 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
                   )}
                 </div>
 
-                {/* Destinatários no Privado (DM) / Gestores */}
+                {/* Destinatários no Privado (DM) / Gestores com roteamento individual */}
                 <div className="pt-1">
                   <div className="mb-1.5 flex items-center justify-between">
                     <span className="text-[10px] font-bold uppercase tracking-wider text-slate-600">
                       {deliveryMode === "dm"
-                        ? "Destinatários no Privado (DM) — seu Discord User ID"
-                        : "Gestores (DM e @menção nos alertas críticos)"}
+                        ? "Destinatários no Privado (DM) — o que cada pessoa recebe"
+                        : "Gestores — alertas individuais e @menção"}
                     </span>
                     {isAdmin && (
                       <button
                         type="button"
                         onClick={() =>
-                          setManagers((cur) => [...cur, { name: "", discordUserId: "" }])
+                          setManagers((cur) => [
+                            ...cur,
+                            {
+                              name: "",
+                              discordUserId: "",
+                              alerts: [...DEFAULT_MANAGER_ALERTS],
+                            },
+                          ])
                         }
                         className="inline-flex items-center gap-1 rounded bg-white px-2 py-0.5 text-[10px] font-bold text-emerald-800 ring-1 ring-emerald-300 hover:bg-emerald-50"
                       >
@@ -1014,52 +1053,113 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
                       </button>
                     )}
                   </div>
-                  <div className="space-y-1.5">
-                    {managers.map((m, idx) => (
-                      <div key={idx} className="flex items-center gap-1.5">
-                        <input
-                          type="text"
-                          value={m.name}
-                          disabled={!isAdmin}
-                          placeholder="Nome"
-                          onChange={(e) =>
-                            setManagers((cur) =>
-                              cur.map((x, i) =>
-                                i === idx ? { ...x, name: e.target.value } : x
-                              )
-                            )
-                          }
-                          className="w-28 rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs"
-                        />
-                        <input
-                          type="text"
-                          value={m.discordUserId}
-                          disabled={!isAdmin}
-                          placeholder="Discord User ID (17-19 dígitos)"
-                          onChange={(e) =>
-                            setManagers((cur) =>
-                              cur.map((x, i) =>
-                                i === idx
-                                  ? { ...x, discordUserId: e.target.value }
-                                  : x
-                              )
-                            )
-                          }
-                          className="flex-1 rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-[11px]"
-                        />
-                        {isAdmin && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setManagers((cur) => cur.filter((_, i) => i !== idx))
-                            }
-                            className="rounded p-1 text-rose-500 hover:bg-rose-50"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
-                        )}
-                      </div>
-                    ))}
+                  <div className="space-y-2">
+                    {managers.map((m, idx) => {
+                      const activeAlerts: DiscordRoutableAlertType[] =
+                        m.alerts !== undefined
+                          ? m.alerts
+                          : [
+                              ...PRIMARY_MANAGER_ALERT_CHIPS.map(([k]) => k),
+                              ...EXTRA_MANAGER_ALERT_CHIPS.map(([k]) => k),
+                            ];
+                      const visibleExtraChips = EXTRA_MANAGER_ALERT_CHIPS.filter(
+                        ([k]) =>
+                          (k === "talk_9m" && alert9min) ||
+                          (k === "rechamado" && alertRechamado) ||
+                          (k === "queue" && alertQueue) ||
+                          (k === "daily_map" && alertDailyMap) ||
+                          activeAlerts.includes(k)
+                      );
+                      const chips = [...PRIMARY_MANAGER_ALERT_CHIPS, ...visibleExtraChips];
+
+                      const toggleAlertForManager = (alertKey: DiscordRoutableAlertType) => {
+                        setManagers((cur) =>
+                          cur.map((x, i) => {
+                            if (i !== idx) return x;
+                            const base =
+                              x.alerts !== undefined
+                                ? x.alerts
+                                : [...DEFAULT_MANAGER_ALERTS];
+                            const next = base.includes(alertKey)
+                              ? base.filter((a) => a !== alertKey)
+                              : [...base, alertKey];
+                            return { ...x, alerts: next };
+                          })
+                        );
+                      };
+
+                      return (
+                        <div
+                          key={idx}
+                          className="space-y-1.5 rounded-lg border border-slate-200 bg-white p-2.5"
+                        >
+                          <div className="flex items-center gap-1.5">
+                            <input
+                              type="text"
+                              value={m.name}
+                              disabled={!isAdmin}
+                              placeholder="Nome"
+                              onChange={(e) =>
+                                setManagers((cur) =>
+                                  cur.map((x, i) =>
+                                    i === idx ? { ...x, name: e.target.value } : x
+                                  )
+                                )
+                              }
+                              className="w-28 rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs font-bold text-slate-900"
+                            />
+                            <input
+                              type="text"
+                              value={m.discordUserId}
+                              disabled={!isAdmin}
+                              placeholder="Discord User ID (17-19 dígitos)"
+                              onChange={(e) =>
+                                setManagers((cur) =>
+                                  cur.map((x, i) =>
+                                    i === idx
+                                      ? { ...x, discordUserId: e.target.value }
+                                      : x
+                                  )
+                                )
+                              }
+                              className="flex-1 rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-[11px]"
+                            />
+                            {isAdmin && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setManagers((cur) => cur.filter((_, i) => i !== idx))
+                                }
+                                className="rounded p-1 text-rose-500 hover:bg-rose-50"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                          </div>
+                          <div className="flex flex-wrap gap-1">
+                            {chips.map(([alertKey, label]) => {
+                              const selected = activeAlerts.includes(alertKey);
+                              return (
+                                <button
+                                  key={alertKey}
+                                  type="button"
+                                  disabled={!isAdmin}
+                                  onClick={() => toggleAlertForManager(alertKey)}
+                                  className={`rounded-full border px-2 py-0.5 text-[10px] font-bold transition ${
+                                    selected
+                                      ? "border-emerald-400 bg-emerald-100 text-emerald-900"
+                                      : "border-slate-200 bg-slate-50 text-slate-400 hover:border-slate-300 hover:text-slate-600"
+                                  } disabled:cursor-default`}
+                                >
+                                  {selected ? "✓ " : ""}
+                                  {label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })}
                   </div>
                 </div>
               </div>

@@ -22,9 +22,40 @@ export type DiscordAlertType =
 
 export type DiscordAlertSeverity = "info" | "warning" | "critical";
 
+export type DiscordRoutableAlertType =
+  | "talk_7m"
+  | "pause_overrun"
+  | "pause_audit"
+  | "shift_late"
+  | "weekly_late_report"
+  | "talk_9m"
+  | "rechamado"
+  | "queue"
+  | "daily_map";
+
+export const ALL_ROUTABLE_ALERT_TYPES: DiscordRoutableAlertType[] = [
+  "talk_7m",
+  "pause_overrun",
+  "pause_audit",
+  "shift_late",
+  "weekly_late_report",
+  "talk_9m",
+  "rechamado",
+  "queue",
+  "daily_map",
+];
+
+export const DEFAULT_MANAGER_ALERTS: DiscordRoutableAlertType[] = [
+  "pause_overrun",
+  "pause_audit",
+  "shift_late",
+  "weekly_late_report",
+];
+
 export interface DiscordManagerLink {
   name: string;
   discordUserId: string;
+  alerts?: DiscordRoutableAlertType[];
 }
 
 export interface DiscordOperatorLink {
