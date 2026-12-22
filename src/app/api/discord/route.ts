@@ -8,6 +8,7 @@ import {
   normalizeDiscordManagerList,
   sendDailyMapToDiscord,
   sendVoldemortDiscordTest,
+  upsertLivePanelsToDiscord,
 } from "@/lib/discordVoldemort";
 import {
   fetchWorkdeskLiveSnapshot,
@@ -66,6 +67,7 @@ export async function PUT(request: NextRequest) {
     const body = (await request.json()) as {
       enabled?: boolean;
       deliveryMode?: "dm" | "channel" | "both";
+      livePanelEnabled?: boolean;
       botToken?: string;
       clearBotToken?: boolean;
       webhookUrl?: string;
@@ -87,6 +89,8 @@ export async function PUT(request: NextRequest) {
       talkWarnMin?: number;
       talkCritMin?: number;
       pauseOverrunGraceMin?: number;
+      rechamadoMinCount?: number;
+      rechamadoCooldownMin?: number;
       operatorLinks?: DiscordOperatorLink[];
     };
 
@@ -121,6 +125,7 @@ export async function PUT(request: NextRequest) {
       id: "default",
       enabled: Boolean(body.enabled),
       delivery_mode: deliveryMode,
+      live_panel_enabled: body.livePanelEnabled !== false,
       bot_token: nextBotToken,
       webhook_url: nextWebhookUrl,
       default_channel_id: (body.defaultChannelId || "").trim() || null,
@@ -128,20 +133,28 @@ export async function PUT(request: NextRequest) {
       queue_channel_id: (body.queueChannelId || "").trim() || null,
       summary_channel_id: (body.summaryChannelId || "").trim() || null,
       manager_discord_ids: normalizeDiscordManagerList(body.managerDiscordIds),
-      alert_7min_enabled: body.alert7minEnabled !== false,
+      alert_7min_enabled: Boolean(body.alert7minEnabled),
       alert_9min_enabled: body.alert9minEnabled !== false,
-      alert_queue_enabled: body.alertQueueEnabled !== false,
+      alert_queue_enabled: Boolean(body.alertQueueEnabled),
       alert_rechamado_enabled: body.alertRechamadoEnabled !== false,
       alert_pause_overrun_enabled: body.alertPauseOverrunEnabled !== false,
       alert_pause_audit_enabled: body.alertPauseAuditEnabled !== false,
-      alert_daily_map_enabled: body.alertDailyMapEnabled !== false,
-      queue_min_waiting: Math.max(1, Math.min(20, Number(body.queueMinWaiting ?? 1))),
-      queue_cooldown_min: Math.max(1, Math.min(60, Number(body.queueCooldownMin ?? 5))),
+      alert_daily_map_enabled: Boolean(body.alertDailyMapEnabled),
+      queue_min_waiting: Math.max(1, Math.min(20, Number(body.queueMinWaiting ?? 3))),
+      queue_cooldown_min: Math.max(1, Math.min(60, Number(body.queueCooldownMin ?? 15))),
       talk_warn_min: Math.max(1, Math.min(30, Number(body.talkWarnMin ?? 7))),
       talk_crit_min: Math.max(2, Math.min(60, Number(body.talkCritMin ?? 9))),
       pause_overrun_grace_min: Math.max(
         0,
         Math.min(15, Number(body.pauseOverrunGraceMin ?? 1))
+      ),
+      rechamado_min_count: Math.max(
+        2,
+        Math.min(10, Number(body.rechamadoMinCount ?? 3))
+      ),
+      rechamado_cooldown_min: Math.max(
+        5,
+        Math.min(180, Number(body.rechamadoCooldownMin ?? 60))
       ),
       updated_at: new Date().toISOString(),
     };
@@ -242,6 +255,24 @@ export async function POST(request: NextRequest) {
         );
       }
       return NextResponse.json({ ok: true });
+    }
+
+    if (body?.action === "refresh_live_panel") {
+      const live = await fetchWorkdeskLiveSnapshot();
+      const res = await upsertLivePanelsToDiscord(supabase, live, {
+        forceRecreate: true,
+      });
+      if (res.updated === 0 && res.created === 0) {
+        return NextResponse.json(
+          {
+            error:
+              res.errors.join(" | ") ||
+              "Não foi possível criar/atualizar o Painel Vivo no Discord.",
+          },
+          { status: 400 }
+        );
+      }
+      return NextResponse.json({ ok: true, result: res });
     }
 
     return NextResponse.json({ error: "Ação inválida." }, { status: 400 });

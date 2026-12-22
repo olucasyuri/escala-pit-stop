@@ -36,6 +36,7 @@ export interface DiscordOperatorLink {
 export interface DiscordBotConfigPublic {
   enabled: boolean;
   deliveryMode: DiscordDeliveryMode;
+  livePanelEnabled: boolean;
   hasBotToken: boolean;
   botTokenHint: string | null;
   hasWebhookUrl: boolean;
@@ -57,6 +58,8 @@ export interface DiscordBotConfigPublic {
   talkWarnMin: number;
   talkCritMin: number;
   pauseOverrunGraceMin: number;
+  rechamadoMinCount: number;
+  rechamadoCooldownMin: number;
   updatedAt: string | null;
 }
 
@@ -79,6 +82,10 @@ export interface DiscordAlertLogItem {
 
 export interface DiscordDashboardResponse {
   config: DiscordBotConfigPublic;
+  livePanelStatus: {
+    activeTargets: number;
+    lastUpdatedAt: string | null;
+  };
   operatorLinks: DiscordOperatorLink[];
   recentLogs: DiscordAlertLogItem[];
   todayStats: {

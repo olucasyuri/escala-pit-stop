@@ -36,6 +36,7 @@ const dmChannelCache = new Map<string, string>();
 export interface DiscordBotConfigInternal {
   enabled: boolean;
   deliveryMode: DiscordDeliveryMode;
+  livePanelEnabled: boolean;
   botToken: string | null;
   webhookUrl: string | null;
   defaultChannelId: string;
@@ -55,6 +56,8 @@ export interface DiscordBotConfigInternal {
   talkWarnMin: number;
   talkCritMin: number;
   pauseOverrunGraceMin: number;
+  rechamadoMinCount: number;
+  rechamadoCooldownMin: number;
   updatedAt: string | null;
 }
 
@@ -62,6 +65,7 @@ interface RawConfigRow {
   id: string;
   enabled: boolean;
   delivery_mode?: string | null;
+  live_panel_enabled?: boolean | null;
   bot_token: string | null;
   webhook_url: string | null;
   default_channel_id: string | null;
@@ -81,7 +85,25 @@ interface RawConfigRow {
   talk_warn_min: number;
   talk_crit_min: number;
   pause_overrun_grace_min?: number | null;
+  rechamado_min_count?: number | null;
+  rechamado_cooldown_min?: number | null;
   updated_at: string | null;
+}
+
+interface RawLivePanelRow {
+  target_key: string;
+  target_type: string;
+  recipient_user_id: string | null;
+  channel_id: string;
+  message_id: string;
+  updated_at: string | null;
+}
+
+interface RecentAlertEvent {
+  alertType: string;
+  operatorKey: string;
+  clientKey: string;
+  createdAtMs: number;
 }
 
 interface RawOperatorLinkRow {
@@ -184,6 +206,7 @@ export async function loadDiscordConfig(
   return {
     enabled: Boolean(row?.enabled ?? false),
     deliveryMode,
+    livePanelEnabled: row?.live_panel_enabled ?? true,
     botToken: (row?.bot_token || "").trim() || envToken,
     webhookUrl: (row?.webhook_url || "").trim() || envWebhook,
     defaultChannelId: (row?.default_channel_id || "").trim() || envChannel,
@@ -191,18 +214,20 @@ export async function loadDiscordConfig(
     queueChannelId: (row?.queue_channel_id || "").trim(),
     summaryChannelId: (row?.summary_channel_id || "").trim(),
     managerDiscordIds: normalizeDiscordManagerList(row?.manager_discord_ids),
-    alert7minEnabled: row?.alert_7min_enabled ?? true,
+    alert7minEnabled: row?.alert_7min_enabled ?? false,
     alert9minEnabled: row?.alert_9min_enabled ?? true,
-    alertQueueEnabled: row?.alert_queue_enabled ?? true,
+    alertQueueEnabled: row?.alert_queue_enabled ?? false,
     alertRechamadoEnabled: row?.alert_rechamado_enabled ?? true,
     alertPauseOverrunEnabled: row?.alert_pause_overrun_enabled ?? true,
     alertPauseAuditEnabled: row?.alert_pause_audit_enabled ?? true,
-    alertDailyMapEnabled: row?.alert_daily_map_enabled ?? true,
-    queueMinWaiting: Math.max(1, Number(row?.queue_min_waiting ?? 1)),
-    queueCooldownMin: Math.max(1, Number(row?.queue_cooldown_min ?? 5)),
+    alertDailyMapEnabled: row?.alert_daily_map_enabled ?? false,
+    queueMinWaiting: Math.max(1, Number(row?.queue_min_waiting ?? 3)),
+    queueCooldownMin: Math.max(1, Number(row?.queue_cooldown_min ?? 15)),
     talkWarnMin: Math.max(1, Number(row?.talk_warn_min ?? 7)),
     talkCritMin: Math.max(2, Number(row?.talk_crit_min ?? 9)),
     pauseOverrunGraceMin: Math.max(0, Number(row?.pause_overrun_grace_min ?? 1)),
+    rechamadoMinCount: Math.max(2, Number(row?.rechamado_min_count ?? 3)),
+    rechamadoCooldownMin: Math.max(5, Number(row?.rechamado_cooldown_min ?? 60)),
     updatedAt: row?.updated_at ?? null,
   };
 }
@@ -213,6 +238,7 @@ export function toPublicDiscordConfig(
   return {
     enabled: cfg.enabled,
     deliveryMode: cfg.deliveryMode,
+    livePanelEnabled: cfg.livePanelEnabled,
     hasBotToken: Boolean(cfg.botToken),
     botTokenHint: maskSecret(cfg.botToken),
     hasWebhookUrl: Boolean(cfg.webhookUrl),
@@ -234,6 +260,8 @@ export function toPublicDiscordConfig(
     talkWarnMin: cfg.talkWarnMin,
     talkCritMin: cfg.talkCritMin,
     pauseOverrunGraceMin: cfg.pauseOverrunGraceMin,
+    rechamadoMinCount: cfg.rechamadoMinCount,
+    rechamadoCooldownMin: cfg.rechamadoCooldownMin,
     updatedAt: cfg.updatedAt,
   };
 }
@@ -820,10 +848,412 @@ export async function sendDailyMapToDiscord(
   });
 }
 
+async function patchDiscordBotMessage(params: {
+  botToken: string;
+  targetChannelId: string;
+  messageId: string;
+  embed: DiscordEmbed;
+  buttons?: Array<{ type: 1; components: DiscordButton[] }>;
+}): Promise<{ ok: boolean; notFound: boolean; error: string | null }> {
+  const { botToken, targetChannelId, messageId, embed, buttons } = params;
+  try {
+    const payload: Record<string, unknown> = {
+      embeds: [embed],
+      components: buttons ?? [],
+    };
+    const res = await fetch(
+      `${DISCORD_API_BASE}/channels/${targetChannelId}/messages/${messageId}`,
+      {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bot ${botToken}`,
+          "User-Agent": "MapaDoMarotoOps-Voldemort (https://escala-pit-stop.vercel.app, 1.0)",
+        },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(10000),
+      }
+    );
+    const txt = await res.text();
+    if (!res.ok) {
+      const notFound = res.status === 404 || txt.includes("10008");
+      return {
+        ok: false,
+        notFound,
+        error: `Discord PATCH HTTP ${res.status}: ${txt.slice(0, 220)}`,
+      };
+    }
+    return { ok: true, notFound: false, error: null };
+  } catch (err) {
+    return {
+      ok: false,
+      notFound: false,
+      error: err instanceof Error ? err.message : "Erro de rede ao editar mensagem.",
+    };
+  }
+}
+
+function buildLivePanelPayload(
+  live: WorkdeskLiveSnapshot,
+  cfg: DiscordBotConfigInternal,
+  linksMap: Map<string, DiscordOperatorLink>
+): { embed: DiscordEmbed; buttons: Array<{ type: 1; components: DiscordButton[] }> } {
+  const clock = getBrtClockInfo();
+  const nowMs = Date.now();
+  const warnSec = cfg.talkWarnMin * 60;
+  const critSec = Math.max(warnSec + 60, cfg.talkCritMin * 60);
+
+  const longCalls = live.telephony.operators
+    .filter((o) => o.status === "talking" && (o.liveTalkSeconds ?? 0) >= warnSec)
+    .sort((a, b) => (b.liveTalkSeconds ?? 0) - (a.liveTalkSeconds ?? 0));
+
+  const activeRechamados: Array<{
+    clientName: string;
+    count: number;
+    callsToday: number;
+    operatorName: string;
+    operatorKey: string;
+    liveTalkSeconds: number | null;
+  }> = [];
+  for (const req of live.requestersList) {
+    if (req.count < 2 && req.callsToday < 2) continue;
+    for (const op of req.activeOperators) {
+      if (!op.inCall) continue;
+      activeRechamados.push({
+        clientName: req.name,
+        count: req.count,
+        callsToday: req.callsToday,
+        operatorName: op.name,
+        operatorKey: op.normalizedKey,
+        liveTalkSeconds: op.liveTalkSeconds,
+      });
+    }
+  }
+
+  const overrunPauses: Array<{
+    name: string;
+    normalizedKey: string;
+    pauseLabel: string;
+    elapsedSec: number;
+    overSec: number;
+    nominalMin: number;
+  }> = [];
+  for (const op of live.telephony.operators) {
+    if (op.status !== "paused" || !op.pauseStartedAt) continue;
+    const startMs = Date.parse(op.pauseStartedAt);
+    if (!Number.isFinite(startMs)) continue;
+    const elapsedSec = Math.max(0, Math.round((nowMs - startMs) / 1000));
+    const limit = getPauseLimitInfo(op.pauseName, cfg.pauseOverrunGraceMin);
+    if (elapsedSec < limit.triggerSec) continue;
+    overrunPauses.push({
+      name: op.name,
+      normalizedKey: op.normalizedKey,
+      pauseLabel: limit.label,
+      elapsedSec,
+      overSec: Math.max(0, elapsedSec - limit.nominalMin * 60),
+      nominalMin: limit.nominalMin,
+    });
+  }
+  overrunPauses.sort((a, b) => b.overSec - a.overSec);
+
+  const waiting = live.telephony.waiting;
+  const maxWait = live.metrics.maxCurrentQueueSeconds;
+  const hasCriticalCall = longCalls.some((o) => (o.liveTalkSeconds ?? 0) >= critSec);
+  const totalIssues =
+    overrunPauses.length +
+    longCalls.length +
+    activeRechamados.length +
+    (waiting >= 3 ? 1 : 0);
+
+  const isCritical = overrunPauses.length > 0 || hasCriticalCall || waiting >= 3;
+  const isAttention = longCalls.length > 0 || activeRechamados.length > 0 || waiting > 0;
+
+  let color = COLORS.emerald;
+  let title = "🟢 PAINEL AO VIVO — OPERAÇÃO LIMPA";
+  if (isCritical) {
+    color = COLORS.talk_9m;
+    title = `🔴 PAINEL AO VIVO — ${totalIssues} DESVIO(S) ATIVO(S)`;
+  } else if (isAttention) {
+    color = COLORS.queue;
+    title = "🟡 PAINEL AO VIVO — ATENÇÃO NA OPERAÇÃO";
+  }
+
+  const statusLine =
+    waiting > 0
+      ? `⏳ **${waiting} na fila** (maior espera \`${formatMmSs(maxWait)}\`) · 🗣️ ${live.telephony.talking} falando · 🟢 ${live.metrics.freeCount} livres · ⏸️ ${live.metrics.pausedCount} pausa`
+      : `✅ **Fila zerada** · 🗣️ ${live.telephony.talking} falando · 🟢 ${live.metrics.freeCount} livres · ⏸️ ${live.metrics.pausedCount} pausa`;
+
+  const dayLine = `📞 ${live.telephony.received} rec · ✅ ${live.telephony.answered} atend · ❌ ${live.telephony.abandoned} abd (${live.telephony.abandonRate}%) · ⏱️ TMA ${formatMmSs(live.telephony.averageTalkSeconds)}`;
+
+  const descriptionLines = [statusLine, dayLine];
+  if (!isCritical && !isAttention) {
+    descriptionLines.push(
+      "\nNenhum desvio ativo no momento. Lord Voldemort segue observando... 🐍"
+    );
+  }
+
+  const fields: DiscordEmbedField[] = [];
+  if (overrunPauses.length > 0) {
+    const val = overrunPauses
+      .slice(0, 6)
+      .map(
+        (p) =>
+          `⏰ **${p.name}** — ${p.pauseLabel}: \`${formatMmSs(p.elapsedSec)}\` (+${formatMmSs(p.overSec)} sobre ${p.nominalMin}m)`
+      )
+      .join("\n")
+      .slice(0, 1000);
+    fields.push({
+      name: `⏰ Pausas Estouradas Agora (${overrunPauses.length})`,
+      value: val,
+      inline: false,
+    });
+  }
+
+  if (longCalls.length > 0) {
+    const val = longCalls
+      .slice(0, 8)
+      .map((o) => {
+        const talkSec = o.liveTalkSeconds ?? 0;
+        const icon = talkSec >= critSec ? "🚨" : "🔴";
+        return `${icon} **${o.name}** — \`${formatMmSs(talkSec)}\` (atend: ${o.answered})`;
+      })
+      .join("\n")
+      .slice(0, 1000);
+    fields.push({
+      name: `📞 Ligações ≥ ${cfg.talkWarnMin} min Agora (${longCalls.length})`,
+      value: val,
+      inline: false,
+    });
+  }
+
+  if (activeRechamados.length > 0) {
+    const val = activeRechamados
+      .slice(0, 6)
+      .map((r) => {
+        const talkStr =
+          r.liveTalkSeconds !== null ? ` · \`${formatMmSs(r.liveTalkSeconds)}\`` : "";
+        return `🟣 **${r.clientName}** (${r.count}x / ${r.callsToday} hoje) — ${r.operatorName}${talkStr}`;
+      })
+      .join("\n")
+      .slice(0, 1000);
+    fields.push({
+      name: `🟣 Rechamados em Linha Agora (${activeRechamados.length})`,
+      value: val,
+      inline: false,
+    });
+  }
+
+  const embed: DiscordEmbed = {
+    title,
+    description: descriptionLines.join("\n").slice(0, 3900),
+    color,
+    fields: fields.length > 0 ? fields : undefined,
+    footer: {
+      text: `Painel Vivo · Atualizado às ${clock.timeHHMM} BRT (1 msg editada — zero spam) 🐍`,
+    },
+    timestamp: new Date(nowMs).toISOString(),
+  };
+
+  // Dynamic action buttons for unique operators currently in alert
+  const orderedAlertOps: string[] = [];
+  const seenOpKeys = new Set<string>();
+  const pushOp = (name: string, key: string) => {
+    if (!key || seenOpKeys.has(key)) return;
+    seenOpKeys.add(key);
+    orderedAlertOps.push(name);
+  };
+  for (const p of overrunPauses) pushOp(p.name, p.normalizedKey);
+  for (const o of longCalls) {
+    if ((o.liveTalkSeconds ?? 0) >= critSec) pushOp(o.name, o.normalizedKey);
+  }
+  for (const r of activeRechamados) pushOp(r.operatorName, r.operatorKey);
+  for (const o of longCalls) {
+    if ((o.liveTalkSeconds ?? 0) < critSec) pushOp(o.name, o.normalizedKey);
+  }
+
+  const opButtons: DiscordButton[] = [];
+  for (const opName of orderedAlertOps) {
+    const link = matchDiscordOperatorLink(opName, linksMap);
+    if (!link || !isValidSnowflake(link.discordUserId)) continue;
+    const shortName = opName.split(" ")[0].slice(0, 18);
+    opButtons.push({
+      type: 2,
+      style: 5,
+      label: `💬 ${shortName}`,
+      url: `https://discord.com/users/${link.discordUserId.trim()}`,
+    });
+    if (opButtons.length >= 8) break;
+  }
+
+  const tvButton: DiscordButton = {
+    type: 2,
+    style: 5,
+    label: "📺 TV ao Vivo",
+    url: WORKDESK_TV_PUBLIC_URL,
+  };
+  const mapButton: DiscordButton = {
+    type: 2,
+    style: 5,
+    label: "🗺️ Mapa do Maroto",
+    url: MAPA_DO_MAROTO_URL,
+  };
+
+  const rows: Array<{ type: 1; components: DiscordButton[] }> = [];
+  if (opButtons.length === 0) {
+    rows.push({ type: 1, components: [tvButton, mapButton] });
+  } else if (opButtons.length <= 4) {
+    rows.push({ type: 1, components: [...opButtons, tvButton] });
+  } else {
+    rows.push({ type: 1, components: opButtons.slice(0, 5) });
+    const row2 = [...opButtons.slice(5, 8), tvButton, mapButton].slice(0, 5);
+    rows.push({ type: 1, components: row2 });
+  }
+
+  return { embed, buttons: rows };
+}
+
+export async function upsertLivePanelsToDiscord(
+  supabase: SupabaseClient,
+  live: WorkdeskLiveSnapshot,
+  options?: { forceRecreate?: boolean }
+): Promise<{ updated: number; created: number; errors: string[] }> {
+  const forceRecreate = Boolean(options?.forceRecreate);
+  const cfg = await loadDiscordConfig(supabase);
+  if (!cfg.botToken) {
+    return {
+      updated: 0,
+      created: 0,
+      errors: ["Bot Token não configurado para o Painel Vivo."],
+    };
+  }
+
+  const targets: Array<{
+    targetKey: string;
+    targetType: "dm" | "channel";
+    recipientUserId: string | null;
+    channelId: string;
+  }> = [];
+
+  if (cfg.deliveryMode === "dm" || cfg.deliveryMode === "both") {
+    for (const userId of getValidManagerRecipientIds(cfg)) {
+      targets.push({
+        targetKey: `dm:${userId}`,
+        targetType: "dm",
+        recipientUserId: userId,
+        channelId: "",
+      });
+    }
+  }
+  if (
+    (cfg.deliveryMode === "channel" || cfg.deliveryMode === "both") &&
+    isValidSnowflake(cfg.defaultChannelId)
+  ) {
+    const chId = cfg.defaultChannelId.trim();
+    targets.push({
+      targetKey: `ch:${chId}`,
+      targetType: "channel",
+      recipientUserId: null,
+      channelId: chId,
+    });
+  }
+
+  if (targets.length === 0) {
+    return {
+      updated: 0,
+      created: 0,
+      errors: ["Nenhum destinatário DM ou canal configurado para o Painel Vivo."],
+    };
+  }
+
+  const [linksMap, existingRes] = await Promise.all([
+    loadOperatorLinksMap(supabase),
+    supabase.from("discord_live_panels").select("*"),
+  ]);
+
+  const existingByKey = new Map<string, RawLivePanelRow>();
+  for (const row of (existingRes.data || []) as RawLivePanelRow[]) {
+    existingByKey.set(row.target_key, row);
+  }
+
+  const { embed, buttons } = buildLivePanelPayload(live, cfg, linksMap);
+  let updated = 0;
+  let created = 0;
+  const errors: string[] = [];
+  const nowIso = new Date().toISOString();
+
+  for (const t of targets) {
+    const existing = existingByKey.get(t.targetKey);
+
+    if (existing && !forceRecreate && existing.channel_id && existing.message_id) {
+      const patchRes = await patchDiscordBotMessage({
+        botToken: cfg.botToken,
+        targetChannelId: existing.channel_id,
+        messageId: existing.message_id,
+        embed,
+        buttons,
+      });
+      if (patchRes.ok) {
+        await supabase
+          .from("discord_live_panels")
+          .update({ updated_at: nowIso })
+          .eq("target_key", t.targetKey);
+        updated += 1;
+        continue;
+      }
+      if (!patchRes.notFound) {
+        errors.push(`${t.targetKey}: ${patchRes.error || "Falha ao editar painel."}`);
+        continue;
+      }
+    }
+
+    let resolvedChannelId = t.channelId;
+    if (t.targetType === "dm" && t.recipientUserId) {
+      const dm = await openDiscordDmChannel(cfg.botToken, t.recipientUserId);
+      if (!dm.ok || !dm.channelId) {
+        errors.push(`${t.targetKey}: ${dm.error || "Erro ao abrir DM."}`);
+        continue;
+      }
+      resolvedChannelId = dm.channelId;
+    }
+
+    const sendRes = await postToDiscordBotChannel({
+      botToken: cfg.botToken,
+      targetChannelId: resolvedChannelId,
+      embed,
+      buttons,
+    });
+    if (!sendRes.ok || !sendRes.messageId) {
+      errors.push(`${t.targetKey}: ${sendRes.error || "Falha ao criar painel."}`);
+      continue;
+    }
+
+    await supabase.from("discord_live_panels").upsert(
+      {
+        target_key: t.targetKey,
+        target_type: t.targetType,
+        recipient_user_id: t.recipientUserId,
+        channel_id: resolvedChannelId,
+        message_id: sendRes.messageId,
+        updated_at: nowIso,
+      },
+      { onConflict: "target_key" }
+    );
+    created += 1;
+  }
+
+  return { updated, created, errors };
+}
+
 export async function evaluateAndDispatchDiscordAlerts(
   supabase: SupabaseClient,
   live: WorkdeskLiveSnapshot
-): Promise<{ checked: boolean; sentCount: number; skippedCount: number }> {
+): Promise<{
+  checked: boolean;
+  sentCount: number;
+  skippedCount: number;
+  livePanelUpdated?: number;
+  livePanelCreated?: number;
+}> {
   const clock = getBrtClockInfo();
   if (!clock.isWithinWindow) {
     return { checked: false, sentCount: 0, skippedCount: 0 };
@@ -839,9 +1269,78 @@ export async function evaluateAndDispatchDiscordAlerts(
     return { checked: false, sentCount: 0, skippedCount: 0 };
   }
 
-  const linksMap = await loadOperatorLinksMap(supabase);
-  const pings = buildManagerPingString(cfg);
+  let livePanelUpdated = 0;
+  let livePanelCreated = 0;
+  if (cfg.livePanelEnabled) {
+    try {
+      const lpRes = await upsertLivePanelsToDiscord(supabase, live, {
+        forceRecreate: false,
+      });
+      livePanelUpdated = lpRes.updated;
+      livePanelCreated = lpRes.created;
+    } catch {
+      // Painel Vivo nunca bloqueia alertas críticos
+    }
+  }
+
   const nowMs = Date.now();
+  const [linksMap, recentRes] = await Promise.all([
+    loadOperatorLinksMap(supabase),
+    supabase
+      .from("discord_alert_log")
+      .select("alert_type,operator_name,client_name,created_at")
+      .in("status", ["sent", "sending"])
+      .gte("created_at", new Date(nowMs - 90 * 60_000).toISOString()),
+  ]);
+
+  const recentEvents: RecentAlertEvent[] = (
+    (recentRes.data || []) as Array<{
+      alert_type: string;
+      operator_name: string | null;
+      client_name: string | null;
+      created_at: string;
+    }>
+  ).map((r) => ({
+    alertType: String(r.alert_type || ""),
+    operatorKey: normalizeWorkdeskOperatorKey(r.operator_name || ""),
+    clientKey: normalizeWorkdeskOperatorKey(r.client_name || "").slice(0, 32),
+    createdAtMs: Date.parse(r.created_at) || 0,
+  }));
+
+  const hasRecentEvent = (params: {
+    types: string[];
+    operatorKey?: string;
+    clientKey?: string;
+    withinMinutes?: number;
+    afterMs?: number;
+  }): boolean => {
+    const cutoffMs =
+      params.afterMs !== undefined
+        ? params.afterMs
+        : nowMs - (params.withinMinutes ?? 15) * 60_000;
+    return recentEvents.some((ev) => {
+      if (!params.types.includes(ev.alertType)) return false;
+      if (ev.createdAtMs < cutoffMs) return false;
+      if (params.operatorKey && ev.operatorKey !== params.operatorKey) return false;
+      if (params.clientKey && ev.clientKey !== params.clientKey) return false;
+      return true;
+    });
+  };
+
+  const recordSentEvent = (
+    alertType: string,
+    operatorKey = "",
+    clientKey = ""
+  ) => {
+    recentEvents.push({
+      alertType,
+      operatorKey,
+      clientKey,
+      createdAtMs: nowMs,
+    });
+  };
+
+  const pings = buildManagerPingString(cfg);
   const nowSec = Math.floor(nowMs / 1000);
   let sentCount = 0;
   let skippedCount = 0;
@@ -849,13 +1348,24 @@ export async function evaluateAndDispatchDiscordAlerts(
   const warnSec = cfg.talkWarnMin * 60;
   const critSec = Math.max(warnSec + 60, cfg.talkCritMin * 60);
 
-  // 1) Telefone Vermelho (>= 7 min) e Ligação Crítica (>= 9 min)
+  // 1) Telefone Vermelho (>= 7 min) e Ligação Crítica (>= 9 min) — MÁXIMO 1 ping por ligação
   for (const op of live.telephony.operators) {
     if (op.status !== "talking") continue;
     const liveTalk = op.liveTalkSeconds ?? 0;
     if (liveTalk < warnSec) continue;
 
-    // Estável durante a mesma ligação (janela de 180s no horário estimado de início)
+    const callStartMs = nowMs - liveTalk * 1000;
+    if (
+      hasRecentEvent({
+        types: ["talk_7m", "talk_9m"],
+        operatorKey: op.normalizedKey,
+        afterMs: callStartMs - 120_000,
+      })
+    ) {
+      skippedCount += 1;
+      continue;
+    }
+
     const callBucket = Math.floor((nowSec - liveTalk) / 180);
     const opLink = matchDiscordOperatorLink(op.name, linksMap);
     const mention =
@@ -888,8 +1398,10 @@ export async function evaluateAndDispatchDiscordAlerts(
           ],
         },
       });
-      if (res.sent) sentCount += 1;
-      else if (res.skipped) skippedCount += 1;
+      if (res.sent) {
+        sentCount += 1;
+        recordSentEvent("talk_9m", op.normalizedKey);
+      } else if (res.skipped) skippedCount += 1;
     } else if (liveTalk >= warnSec && liveTalk < critSec && cfg.alert7minEnabled) {
       const res = await claimAndSendAlert({
         supabase,
@@ -914,8 +1426,10 @@ export async function evaluateAndDispatchDiscordAlerts(
           ],
         },
       });
-      if (res.sent) sentCount += 1;
-      else if (res.skipped) skippedCount += 1;
+      if (res.sent) {
+        sentCount += 1;
+        recordSentEvent("talk_7m", op.normalizedKey);
+      } else if (res.skipped) skippedCount += 1;
     }
   }
 
@@ -931,14 +1445,25 @@ export async function evaluateAndDispatchDiscordAlerts(
       );
       if (alreadyTalking) continue;
 
+      if (
+        hasRecentEvent({
+          types: ["talk_7m", "talk_9m"],
+          operatorKey: ovKey,
+          withinMinutes: 20,
+        })
+      ) {
+        skippedCount += 1;
+        continue;
+      }
+
       const talkMin = ov.talkMinutes ?? Math.round((ov.seconds ?? 540) / 60);
-      const slot10 = Math.floor(nowMs / (10 * 60_000));
+      const slot20 = Math.floor(nowMs / (20 * 60_000));
       const opLink = matchDiscordOperatorLink(ov.name, linksMap);
       const res = await claimAndSendAlert({
         supabase,
         cfg,
         snapshotDate: clock.dateIso,
-        dedupKey: `talk9_ov:${clock.dateIso}:${ovKey}:${slot10}`,
+        dedupKey: `talk9_ov:${clock.dateIso}:${ovKey}:${slot20}`,
         alertType: "talk_9m",
         severity: "critical",
         title: `🚨 ATENDIMENTO > 9 MIN — ${ov.name}`,
@@ -957,78 +1482,106 @@ export async function evaluateAndDispatchDiscordAlerts(
           ],
         },
       });
-      if (res.sent) sentCount += 1;
-      else if (res.skipped) skippedCount += 1;
+      if (res.sent) {
+        sentCount += 1;
+        recordSentEvent("talk_9m", ovKey);
+      } else if (res.skipped) skippedCount += 1;
     }
   }
 
-  // 2) Clientes em Fila
+  // 2) Clientes em Fila — cooldown rolling unificado (sem colisão queue / queue_surge)
   if (cfg.alertQueueEnabled && live.telephony.waiting >= cfg.queueMinWaiting) {
-    const cooldownMs = cfg.queueCooldownMin * 60_000;
-    const slot = Math.floor(nowMs / cooldownMs);
-    const isSurge =
-      live.telephony.waiting >= 3 || live.metrics.maxCurrentQueueSeconds >= 180;
-    const dedupKey = isSurge
-      ? `queue_surge:${clock.dateIso}:${slot}`
-      : `queue:${clock.dateIso}:${slot}`;
+    if (
+      hasRecentEvent({
+        types: ["queue"],
+        withinMinutes: cfg.queueCooldownMin,
+      })
+    ) {
+      skippedCount += 1;
+    } else {
+      const cooldownMs = cfg.queueCooldownMin * 60_000;
+      const slot = Math.floor(nowMs / cooldownMs);
+      const isSurge =
+        live.telephony.waiting >= 3 || live.metrics.maxCurrentQueueSeconds >= 180;
+      const dedupKey = `queue:${clock.dateIso}:${slot}`;
 
-    const pausedNames = live.telephony.operators
-      .filter((o) => o.status === "paused")
-      .map((o) => o.name)
-      .join(", ");
+      const pausedNames = live.telephony.operators
+        .filter((o) => o.status === "paused")
+        .map((o) => o.name)
+        .join(", ");
 
-    const res = await claimAndSendAlert({
-      supabase,
-      cfg,
-      snapshotDate: clock.dateIso,
-      dedupKey,
-      alertType: "queue",
-      severity: isSurge ? "critical" : "warning",
-      title: `⏳ ${live.telephony.waiting} CLIENTE(S) EM FILA NA TV`,
-      summary: `Fila: ${live.telephony.waiting} | Maior espera: ${formatMmSs(live.metrics.maxCurrentQueueSeconds)} | Falando: ${live.telephony.talking} | Livres: ${live.metrics.freeCount}.`,
-      content: isSurge && pings ? pings : undefined,
-      embed: {
-        title: `⏳ ${live.telephony.waiting} CLIENTE(S) EM FILA`,
-        description: isSurge
-          ? "**Atenção imediata:** fila elevada detectada na TV Workdesk."
-          : "Há clientes aguardando atendimento na fila agora.",
-        color: isSurge ? COLORS.talk_9m : COLORS.queue,
-        fields: [
-          { name: "Na Fila", value: `**${live.telephony.waiting}**`, inline: true },
-          {
-            name: "Maior Espera",
-            value: `**${formatMmSs(live.metrics.maxCurrentQueueSeconds)}**`,
-            inline: true,
-          },
-          {
-            name: "Falando / Livres / Pausa",
-            value: `${live.telephony.talking} / ${live.metrics.freeCount} / ${live.metrics.pausedCount}`,
-            inline: true,
-          },
-          ...(pausedNames
-            ? [{ name: "⏸️ Em Pausa Agora", value: pausedNames.slice(0, 400), inline: false }]
-            : []),
-        ],
-      },
-    });
-    if (res.sent) sentCount += 1;
-    else if (res.skipped) skippedCount += 1;
+      const res = await claimAndSendAlert({
+        supabase,
+        cfg,
+        snapshotDate: clock.dateIso,
+        dedupKey,
+        alertType: "queue",
+        severity: isSurge ? "critical" : "warning",
+        title: `⏳ ${live.telephony.waiting} CLIENTE(S) EM FILA NA TV`,
+        summary: `Fila: ${live.telephony.waiting} | Maior espera: ${formatMmSs(live.metrics.maxCurrentQueueSeconds)} | Falando: ${live.telephony.talking} | Livres: ${live.metrics.freeCount}.`,
+        content: isSurge && pings ? pings : undefined,
+        embed: {
+          title: `⏳ ${live.telephony.waiting} CLIENTE(S) EM FILA`,
+          description: isSurge
+            ? "**Atenção imediata:** fila elevada detectada na TV Workdesk."
+            : "Há clientes aguardando atendimento na fila agora.",
+          color: isSurge ? COLORS.talk_9m : COLORS.queue,
+          fields: [
+            { name: "Na Fila", value: `**${live.telephony.waiting}**`, inline: true },
+            {
+              name: "Maior Espera",
+              value: `**${formatMmSs(live.metrics.maxCurrentQueueSeconds)}**`,
+              inline: true,
+            },
+            {
+              name: "Falando / Livres / Pausa",
+              value: `${live.telephony.talking} / ${live.metrics.freeCount} / ${live.metrics.pausedCount}`,
+              inline: true,
+            },
+            ...(pausedNames
+              ? [{ name: "⏸️ Em Pausa Agora", value: pausedNames.slice(0, 400), inline: false }]
+              : []),
+          ],
+        },
+      });
+      if (res.sent) {
+        sentCount += 1;
+        recordSentEvent("queue");
+      } else if (res.skipped) skippedCount += 1;
+    }
   }
 
-  // 3) Rechamados EM LINHA AGORA (cor diferente no bloco da esquerda!)
+  // 3) Rechamados EM LINHA AGORA — filtro mínimo (rechamadoMinCount) + cooldown rolling (60m padrão)
   if (cfg.alertRechamadoEnabled && live.requestersList.length > 0) {
-    const slot15 = Math.floor(nowMs / (15 * 60_000));
+    const cooldownMs = cfg.rechamadoCooldownMin * 60_000;
+    const slotRech = Math.floor(nowMs / cooldownMs);
     for (const req of live.requestersList) {
-      if (req.count < 2 && req.callsToday < 2) continue;
+      if (
+        req.count < cfg.rechamadoMinCount &&
+        req.callsToday < cfg.rechamadoMinCount
+      ) {
+        continue;
+      }
       for (const op of req.activeOperators) {
         if (!op.inCall) continue;
         const normClient = normalizeWorkdeskOperatorKey(req.name).slice(0, 32);
+        if (
+          hasRecentEvent({
+            types: ["rechamado"],
+            operatorKey: op.normalizedKey,
+            clientKey: normClient,
+            withinMinutes: cfg.rechamadoCooldownMin,
+          })
+        ) {
+          skippedCount += 1;
+          continue;
+        }
         const opLink = matchDiscordOperatorLink(op.name, linksMap);
         const res = await claimAndSendAlert({
           supabase,
           cfg,
           snapshotDate: clock.dateIso,
-          dedupKey: `rechamado:${clock.dateIso}:${normClient}:${op.normalizedKey}:${slot15}`,
+          dedupKey: `rechamado:${clock.dateIso}:${normClient}:${op.normalizedKey}:${slotRech}`,
           alertType: "rechamado",
           severity: "warning",
           title: `🟣 RECHAMADO EM LINHA — ${req.name}`,
@@ -1053,8 +1606,10 @@ export async function evaluateAndDispatchDiscordAlerts(
             ],
           },
         });
-        if (res.sent) sentCount += 1;
-        else if (res.skipped) skippedCount += 1;
+        if (res.sent) {
+          sentCount += 1;
+          recordSentEvent("rechamado", op.normalizedKey, normClient);
+        } else if (res.skipped) skippedCount += 1;
       }
     }
   }
@@ -1153,7 +1708,13 @@ export async function evaluateAndDispatchDiscordAlerts(
     }
   }
 
-  return { checked: true, sentCount, skippedCount };
+  return {
+    checked: true,
+    sentCount,
+    skippedCount,
+    livePanelUpdated,
+    livePanelCreated,
+  };
 }
 
 export async function dispatchPauseAuditDiscordAlert(params: {
@@ -1240,11 +1801,12 @@ export async function sendVoldemortDiscordTest(
         {
           name: "Monitoramentos Ativos",
           value: [
-            cfg.alert7minEnabled ? `✅ Telefone Vermelho (${cfg.talkWarnMin}m)` : "⏸️ 7m",
+            cfg.livePanelEnabled ? "✅ Painel Vivo Único (1 msg editada)" : "⏸️ Painel Vivo",
+            cfg.alert7minEnabled ? `✅ Telefone Vermelho (${cfg.talkWarnMin}m)` : "⏸️ 7m (só no Painel Vivo)",
             cfg.alert9minEnabled ? `✅ Crítico (${cfg.talkCritMin}m+)` : "⏸️ 9m",
             cfg.alertPauseOverrunEnabled ? `✅ Estouro de Pausas (+${cfg.pauseOverrunGraceMin}m)` : "⏸️ Estouro de Pausas",
-            cfg.alertQueueEnabled ? `✅ Fila (≥${cfg.queueMinWaiting})` : "⏸️ Fila",
-            cfg.alertRechamadoEnabled ? "✅ Rechamados em linha" : "⏸️ Rechamados",
+            cfg.alertQueueEnabled ? `✅ Fila (≥${cfg.queueMinWaiting})` : "⏸️ Fila (só no Painel Vivo)",
+            cfg.alertRechamadoEnabled ? `✅ Rechamados (≥${cfg.rechamadoMinCount}x / ${cfg.rechamadoCooldownMin}m)` : "⏸️ Rechamados",
             cfg.alertPauseAuditEnabled ? "✅ Pausa × Ponto (>5m)" : "⏸️ Pausa × Ponto",
             cfg.alertDailyMapEnabled ? "✅ Mapa do Dia" : "⏸️ Mapa do Dia",
           ].join("\n"),
@@ -1261,7 +1823,7 @@ export async function getDiscordDashboard(
   supabase: SupabaseClient
 ): Promise<DiscordDashboardResponse> {
   const clock = getBrtClockInfo();
-  const [cfg, operatorLinks, logsRes] = await Promise.all([
+  const [cfg, operatorLinks, logsRes, panelsRes] = await Promise.all([
     loadDiscordConfig(supabase),
     loadOperatorLinksList(supabase),
     supabase
@@ -1269,7 +1831,22 @@ export async function getDiscordDashboard(
       .select("*")
       .order("created_at", { ascending: false })
       .limit(50),
+    supabase.from("discord_live_panels").select("target_key,updated_at"),
   ]);
+
+  const panelRows = (panelsRes.data || []) as Array<{
+    target_key: string;
+    updated_at: string | null;
+  }>;
+  let lastPanelUpdatedAt: string | null = null;
+  for (const p of panelRows) {
+    if (
+      p.updated_at &&
+      (!lastPanelUpdatedAt || Date.parse(p.updated_at) > Date.parse(lastPanelUpdatedAt))
+    ) {
+      lastPanelUpdatedAt = p.updated_at;
+    }
+  }
 
   const rawLogs = (logsRes.data || []) as RawLogRow[];
   const recentLogs: DiscordAlertLogItem[] = rawLogs.map((r) => ({
@@ -1292,6 +1869,10 @@ export async function getDiscordDashboard(
   const todayLogs = recentLogs.filter((l) => l.snapshotDate === clock.dateIso);
   return {
     config: toPublicDiscordConfig(cfg),
+    livePanelStatus: {
+      activeTargets: panelRows.length,
+      lastUpdatedAt: lastPanelUpdatedAt,
+    },
     operatorLinks,
     recentLogs,
     todayStats: {

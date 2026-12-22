@@ -105,6 +105,7 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
   // Editable form state
   const [enabled, setEnabled] = useState(false);
   const [deliveryMode, setDeliveryMode] = useState<DiscordDeliveryMode>("dm");
+  const [livePanelEnabled, setLivePanelEnabled] = useState(true);
   const [botToken, setBotToken] = useState("");
   const [webhookUrl, setWebhookUrl] = useState("");
   const [defaultChannelId, setDefaultChannelId] = useState("");
@@ -112,18 +113,20 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
   const [queueChannelId, setQueueChannelId] = useState("");
   const [summaryChannelId, setSummaryChannelId] = useState("");
   const [managers, setManagers] = useState<DiscordManagerLink[]>([]);
-  const [alert7min, setAlert7min] = useState(true);
+  const [alert7min, setAlert7min] = useState(false);
   const [alert9min, setAlert9min] = useState(true);
-  const [alertQueue, setAlertQueue] = useState(true);
+  const [alertQueue, setAlertQueue] = useState(false);
   const [alertRechamado, setAlertRechamado] = useState(true);
   const [alertPauseOverrun, setAlertPauseOverrun] = useState(true);
   const [alertPauseAudit, setAlertPauseAudit] = useState(true);
-  const [alertDailyMap, setAlertDailyMap] = useState(true);
-  const [queueMinWaiting, setQueueMinWaiting] = useState(1);
-  const [queueCooldownMin, setQueueCooldownMin] = useState(5);
+  const [alertDailyMap, setAlertDailyMap] = useState(false);
+  const [queueMinWaiting, setQueueMinWaiting] = useState(3);
+  const [queueCooldownMin, setQueueCooldownMin] = useState(15);
   const [talkWarnMin, setTalkWarnMin] = useState(7);
   const [talkCritMin, setTalkCritMin] = useState(9);
   const [pauseOverrunGraceMin, setPauseOverrunGraceMin] = useState(1);
+  const [rechamadoMinCount, setRechamadoMinCount] = useState(3);
+  const [rechamadoCooldownMin, setRechamadoCooldownMin] = useState(60);
   const [opLinksDraft, setOpLinksDraft] = useState<Record<string, DiscordOperatorLink>>({});
 
   const activeAgents = useMemo(
@@ -139,6 +142,7 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
       setData(d);
       setEnabled(d.config.enabled);
       setDeliveryMode(d.config.deliveryMode || "dm");
+      setLivePanelEnabled(d.config.livePanelEnabled ?? true);
       setDefaultChannelId(d.config.defaultChannelId);
       setPauseChannelId(d.config.pauseChannelId);
       setQueueChannelId(d.config.queueChannelId);
@@ -160,6 +164,8 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
       setTalkWarnMin(d.config.talkWarnMin);
       setTalkCritMin(d.config.talkCritMin);
       setPauseOverrunGraceMin(d.config.pauseOverrunGraceMin);
+      setRechamadoMinCount(d.config.rechamadoMinCount ?? 3);
+      setRechamadoCooldownMin(d.config.rechamadoCooldownMin ?? 60);
 
       const map: Record<string, DiscordOperatorLink> = {};
       for (const link of d.operatorLinks) {
@@ -214,6 +220,7 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
         body: JSON.stringify({
           enabled,
           deliveryMode,
+          livePanelEnabled,
           botToken: botToken.trim() || undefined,
           webhookUrl: webhookUrl.trim() || undefined,
           defaultChannelId,
@@ -233,6 +240,8 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
           talkWarnMin,
           talkCritMin,
           pauseOverrunGraceMin,
+          rechamadoMinCount,
+          rechamadoCooldownMin,
           operatorLinks: Object.values(opLinksDraft),
         }),
       });
@@ -252,7 +261,7 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
   };
 
   const runAction = async (
-    action: "test" | "scan_now" | "send_daily_map",
+    action: "test" | "scan_now" | "send_daily_map" | "refresh_live_panel",
     successMsg: string
   ) => {
     setBusyAction(action);
@@ -322,6 +331,14 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
                   <Radio className={`h-3 w-3 ${data?.config.enabled ? "animate-pulse" : ""}`} />
                   {data?.config.enabled ? "Ativo no Discord" : "Desativado"}
                 </span>
+                {(data?.livePanelStatus.activeTargets ?? 0) > 0 && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-teal-400/40 bg-teal-500/20 px-2.5 py-0.5 text-[10px] font-bold text-teal-100">
+                    📌 {data?.livePanelStatus.activeTargets} Painel Vivo ativo
+                    {data?.livePanelStatus.lastUpdatedAt
+                      ? ` · ${formatBrtDateTime(data.livePanelStatus.lastUpdatedAt)}`
+                      : ""}
+                  </span>
+                )}
               </div>
               <p className="mt-1 whitespace-pre-line text-xs text-emerald-100/80">
                 <em>&ldquo;Eu estou sempre observando...&rdquo;</em> · Vigia Fila, Rechamados em Linha, Ligações ≥ 7m (telefone vermelho), ≥ 9m, Mapa do Dia e Pausa × Ponto (&gt; 5m) com botão clicável para abrir o Discord da pessoa.
@@ -341,6 +358,24 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
 
             {isAdmin && (
               <>
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={() =>
+                    void runAction(
+                      "refresh_live_panel",
+                      "📌 Painel Vivo criado/atualizado no seu Discord!"
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-amber-300/40 bg-amber-500/25 px-3 py-2 text-xs font-bold text-amber-100 hover:bg-amber-500/40 disabled:opacity-60"
+                >
+                  {busyAction === "refresh_live_panel" ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Radio className="h-3.5 w-3.5" />
+                  )}
+                  📌 Painel Vivo Agora
+                </button>
                 <button
                   type="button"
                   disabled={busyAction !== null}
@@ -656,17 +691,33 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
 
               {/* Gatilhos + Gestores */}
               <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/70 p-4">
+                <label className="flex cursor-pointer items-center justify-between gap-2 rounded-lg border border-emerald-300 bg-emerald-50/90 px-3 py-2.5 text-xs font-extrabold text-emerald-950">
+                  <div>
+                    <span>📌 Painel Vivo Único (1 msg que se auto-edita a cada 1 min — Zero Spam)</span>
+                    <p className="mt-0.5 text-[10px] font-medium text-emerald-800">
+                      Mostra ligações ≥ {talkWarnMin}m, rechamados ≥ 2x, pausas estouradas e fila sem poluir o privado.
+                    </p>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={livePanelEnabled}
+                    disabled={!isAdmin}
+                    onChange={(e) => setLivePanelEnabled(e.target.checked)}
+                    className="h-4 w-4 shrink-0 accent-emerald-600"
+                  />
+                </label>
+
                 <p className="text-[11px] font-bold uppercase tracking-wider text-slate-600">
-                  O que Lord Voldemort vigia
+                  Notificações Sonoras (nova msg — somente exceções)
                 </p>
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                   {[
-                    ["Telefone Vermelho (7m+)", alert7min, setAlert7min],
+                    ["Telefone Vermelho (7m+ — se off, só no Painel)", alert7min, setAlert7min],
                     ["Ligações Críticas (>9m)", alert9min, setAlert9min],
                     ["Estouro de Pausas (10/20/Banh.)", alertPauseOverrun, setAlertPauseOverrun],
                     ["Rechamados em Linha", alertRechamado, setAlertRechamado],
                     ["Pausa × Ponto (>5m)", alertPauseAudit, setAlertPauseAudit],
-                    ["Clientes em Fila", alertQueue, setAlertQueue],
+                    ["Clientes em Fila (se off, só no Painel)", alertQueue, setAlertQueue],
                     ["Mapa do Dia (12h/15h/18:30)", alertDailyMap, setAlertDailyMap],
                   ].map(([lbl, checked, setter]) => (
                     <label
@@ -689,7 +740,7 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
                   ))}
                 </div>
 
-                <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-7">
                   <div>
                     <label className="block text-[10px] font-bold text-slate-600">
                       Aviso Lig. (m)
@@ -742,13 +793,13 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
                       max={20}
                       value={queueMinWaiting}
                       disabled={!isAdmin}
-                      onChange={(e) => setQueueMinWaiting(Number(e.target.value) || 1)}
+                      onChange={(e) => setQueueMinWaiting(Number(e.target.value) || 3)}
                       className="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-xs"
                     />
                   </div>
                   <div>
                     <label className="block text-[10px] font-bold text-slate-600">
-                      Cooldown (m)
+                      Cooldown Fila (m)
                     </label>
                     <input
                       type="number"
@@ -756,7 +807,39 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
                       max={60}
                       value={queueCooldownMin}
                       disabled={!isAdmin}
-                      onChange={(e) => setQueueCooldownMin(Number(e.target.value) || 5)}
+                      onChange={(e) => setQueueCooldownMin(Number(e.target.value) || 15)}
+                      className="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-600">
+                      Recham. mín. (x)
+                    </label>
+                    <input
+                      type="number"
+                      min={2}
+                      max={10}
+                      value={rechamadoMinCount}
+                      disabled={!isAdmin}
+                      onChange={(e) =>
+                        setRechamadoMinCount(Math.max(2, Number(e.target.value) || 3))
+                      }
+                      className="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-600">
+                      Cooldown Rech. (m)
+                    </label>
+                    <input
+                      type="number"
+                      min={5}
+                      max={180}
+                      value={rechamadoCooldownMin}
+                      disabled={!isAdmin}
+                      onChange={(e) =>
+                        setRechamadoCooldownMin(Math.max(5, Number(e.target.value) || 60))
+                      }
                       className="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-xs"
                     />
                   </div>
