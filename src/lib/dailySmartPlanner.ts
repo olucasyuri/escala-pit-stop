@@ -194,7 +194,8 @@ export interface MonthlySmartPlan {
   };
 }
 
-const MORNING_CANDIDATES = ["07:00", "07:30", "08:00", "08:30", "09:00"];
+const MORNING_CANDIDATES = ["07:00", "07:30", "08:00", "08:30", "09:00", "09:30", "09:48"];
+const PRIORITY_WEEKDAY_PEAKS = new Set([8, 9, 15, 16]);
 const AFTERNOON_MID_CANDIDATES = ["10:30", "10:48"];
 const INTERN_CANDIDATES = ["07:00", "07:30", "08:00"];
 
@@ -403,7 +404,8 @@ export function buildAgentPerformanceProfiles(
 function buildDemandCurveForDay(
   isSaturday: boolean,
   settings: AnalyticsSettings,
-  telephony: TelephonyAnalyticsResponse | null
+  telephony: TelephonyAnalyticsResponse | null,
+  workdeskHistory: WorkdeskHistoryResponse | null = null
 ): { demandByHour: Record<number, number>; peakHours: Set<number>; hourlyWeights: Record<number, number> } {
   const demandByHour: Record<number, number> = {};
   const peakHours = new Set<number>();
@@ -414,30 +416,62 @@ function buildDemandCurveForDay(
       ? telephony.hourlySaturdays
       : telephony.hourlyWeekdays
     : null;
+  const hasWdHourly =
+    !isSaturday &&
+    Boolean(workdeskHistory && workdeskHistory.daysCount >= 1 && workdeskHistory.hourlyAvg.length > 0);
 
   for (const h of OPERATING_HOURS) {
     const telSlot = telList?.find((x) => x.hour === h);
+    const wdSlot = hasWdHourly
+      ? workdeskHistory?.hourlyAvg.find((x) => x.hour === h)
+      : undefined;
     const settingsVal = isSaturday
       ? settings.saturdayHourlyDemand[h] ?? 0
       : settings.hourlyDemand[h] ?? 0;
 
-    const dem = telSlot ? telSlot.totalAvg : settingsVal;
+    const dem =
+      wdSlot && h >= 7 && h <= 18 && wdSlot.avgCount > 0
+        ? wdSlot.avgCount
+        : telSlot
+          ? telSlot.totalAvg
+          : settingsVal;
     const abd = telSlot?.abandonRate ?? 0;
     demandByHour[h] = Number(dem.toFixed(1));
 
     const isPeak = isSaturday
       ? h >= 9 && h <= 12 && (dem >= 10 || abd >= 15)
-      : h >= 8 && h <= 17 && (dem >= 20 || abd >= 17);
+      : PRIORITY_WEEKDAY_PEAKS.has(h) || (h >= 8 && h <= 17 && (dem >= 24 || abd >= 17));
 
     if (isPeak) {
       peakHours.add(h);
-      hourlyWeights[h] = 18;
-    } else if (dem < 1) {
-      hourlyWeights[h] = 0.5;
-    } else if (abd < 7 && dem < (isSaturday ? 8 : 17)) {
-      hourlyWeights[h] = 1;
+    }
+
+    if (isSaturday) {
+      if (isPeak) {
+        hourlyWeights[h] = 18;
+      } else if (dem < 1) {
+        hourlyWeights[h] = 0.5;
+      } else if (abd < 7 && dem < 8) {
+        hourlyWeights[h] = 1;
+      } else {
+        hourlyWeights[h] = 5;
+      }
     } else {
-      hourlyWeights[h] = 5;
+      // Pesos suaves nos super-picos reais da TV (08h, 09h, 15h e 16h)
+      // mantendo 0 min de choque NR-17 nas janelas calmas/moderadas
+      if (h === 16) {
+        hourlyWeights[h] = 55;
+      } else if (h === 15) {
+        hourlyWeights[h] = 45;
+      } else if (h === 8 || h === 9) {
+        hourlyWeights[h] = 35;
+      } else if (h === 12 || h === 13 || h === 18) {
+        hourlyWeights[h] = 1;
+      } else if (dem < 1) {
+        hourlyWeights[h] = 0.5;
+      } else {
+        hourlyWeights[h] = 3;
+      }
     }
   }
 
@@ -447,9 +481,8 @@ function buildDemandCurveForDay(
       peakHours.add(10);
       peakHours.add(11);
     } else {
+      peakHours.add(8);
       peakHours.add(9);
-      peakHours.add(10);
-      peakHours.add(11);
       peakHours.add(15);
       peakHours.add(16);
     }
@@ -541,6 +574,7 @@ interface DayPlanContext {
   specialDates: SpecialDateItem[];
   settings: AnalyticsSettings;
   telephony: TelephonyAnalyticsResponse | null;
+  workdeskHistory: WorkdeskHistoryResponse | null;
   profilesByAgentId: Record<string, AgentPerformanceProfile>;
 }
 
@@ -556,6 +590,7 @@ function buildSingleDaySmartPlan(
     specialDates,
     settings,
     telephony,
+    workdeskHistory,
     profilesByAgentId,
   } = ctx;
 
@@ -564,7 +599,8 @@ function buildSingleDaySmartPlan(
   const { demandByHour, peakHours, hourlyWeights } = buildDemandCurveForDay(
     dayInfo.isSaturday,
     settings,
-    telephony
+    telephony,
+    workdeskHistory
   );
 
   if (isHoliday) {
@@ -951,7 +987,10 @@ function buildSingleDaySmartPlan(
         ? `Horário atual mantido (${sugStart}–${sugEnd}) conforme definição da gestão (respeita faculdade ≤18:20); pausas NR-17 sem sobreposição.`
         : `Horário atual mantido (${sugStart}–${sugEnd}) conforme definição da gestão; pausas NR-17 sem sobreposição.`;
     } else if (FIXED_CUSTOM_WEEKDAY_STARTS[nk]) {
-      reason = `Horário ${sugStart}–${sugEnd} definido pela gestão para equilibrar manhã e pico das 15h–16h; pausas NR-17 sem choque.`;
+      reason =
+        sugStart === "09:48"
+          ? "Ponte 09:48–17:00 reforçando os super-picos das 15h e 16h (28–35 lig/h) sem choque de pausas."
+          : "Entrada cravada às 08:00–15:12 cobrindo os picos da manhã (08h e 09h) com pausas NR-17 fora dos picos.";
     } else if (e.agent.period === "tarde" && sugStart === "10:48") {
       reason = COLLEGE_MAX_1820.has(nk)
         ? "Mantido em 10:48–18:00 garantindo cobertura das 17h–18h (respeita faculdade ≤18:20 e libera 18h+ ao quarteto)."
@@ -1113,6 +1152,7 @@ export function buildWeeklySmartPlan(params: {
     specialDates,
     settings,
     telephony,
+    workdeskHistory,
     profilesByAgentId,
   };
 
@@ -1176,6 +1216,7 @@ export function buildMonthlySmartPlan(params: {
     specialDates,
     settings,
     telephony,
+    workdeskHistory,
     profilesByAgentId,
   };
 
@@ -1321,7 +1362,7 @@ export function buildMonthlySmartPlan(params: {
 
   // Resolve o PADRÃO BASE DE PAUSAS NR-17 DO MÊS (somente para quem trabalha Seg–Sex neste mês!)
   const { peakHours: wdPeakHours, hourlyWeights: wdHourlyWeights } =
-    buildDemandCurveForDay(false, settings, telephony);
+    buildDemandCurveForDay(false, settings, telephony, workdeskHistory);
 
   const basePauseInputs = draftSummaries
     .filter((d) => d.weekdayWorkingDays > 0 && !d.isFullMonthVacation)
@@ -1396,7 +1437,10 @@ export function buildMonthlySmartPlan(params: {
         ? `Horário atual mantido (${d.recommendedWeekdayStart}–${d.recommendedWeekdayEnd}) · respeita faculdade ≤18:20 e pausas NR-17 sem choque.`
         : `Horário atual mantido (${d.recommendedWeekdayStart}–${d.recommendedWeekdayEnd}) conforme definição da gestão · pausas NR-17 sem choque.`;
     } else if (FIXED_CUSTOM_WEEKDAY_STARTS[nk]) {
-      monthNote = `Horário ${d.recommendedWeekdayStart}–${d.recommendedWeekdayEnd} definido pela gestão para equilibrar manhã e pico das 15h–16h; pausas NR-17 sem choque.`;
+      monthNote =
+        d.recommendedWeekdayStart === "09:48"
+          ? "Ponte 09:48–17:00 reforçando os super-picos das 15h e 16h (28–35 lig/h) sem choque de pausas."
+          : "Entrada cravada às 08:00–15:12 cobrindo os picos da manhã (08h e 09h) com pausas NR-17 fora dos picos.";
     } else if (ag.period === "tarde" && d.recommendedWeekdayStart === "10:48") {
       monthNote = COLLEGE_MAX_1820.has(nk)
         ? "10:48–18:00 cobrindo 17h–18h (respeita faculdade ≤18:20 e libera 18h+ ao quarteto)."

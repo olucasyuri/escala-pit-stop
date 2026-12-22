@@ -89,7 +89,7 @@ export interface AgentCoachingInsight {
   suggestedNoteContent: string;
 }
 
-const MORNING_CANDIDATES = ["07:00", "07:30", "08:00", "08:30", "09:00"];
+const MORNING_CANDIDATES = ["07:00", "07:30", "08:00", "08:30", "09:00", "09:30", "09:48"];
 const AFTERNOON_MID_CANDIDATES = ["10:30", "10:48"];
 const INTERN_CANDIDATES = ["07:00", "07:30", "08:00"];
 
@@ -102,8 +102,11 @@ export const FIXED_CLOSERS_19 = new Set(["fabio", "nanda", "marlisson"]);
 export const FIXED_CLOSERS_1820 = new Set(["jonas"]);
 export const FIXED_CURRENT_SCHEDULE = new Set(["santos", "mariafernanda"]);
 export const FIXED_CUSTOM_WEEKDAY_STARTS: Record<string, string> = {
-  tony: "08:00",
-  emanuel: "09:00",
+  maiconfelipe: "08:00",
+  fabricia: "08:00",
+  henrique: "08:00",
+  tony: "09:48",
+  emanuel: "09:48",
 };
 export const COLLEGE_MAX_1820 = new Set(["mariafernanda"]);
 
@@ -461,7 +464,7 @@ export function buildOptimizedPausesForAgents(
       if (!hasCollision(bi)) continue;
       const oldS = blocks[bi].start;
       unplace(bi);
-      const ok = tryPlaceZeroCollision(bi, 7, new Set([bi]), { left: 2500 });
+      const ok = tryPlaceZeroCollision(bi, 7, new Set([bi]), { left: 4000 });
       if (ok) {
         anyFixed = true;
       } else {

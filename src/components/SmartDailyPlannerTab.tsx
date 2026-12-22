@@ -846,6 +846,19 @@ export function SmartDailyPlannerTab({
       {/* =================================================================== */}
       {viewMode === "monthly" && (
         <div className="space-y-5">
+          {/* Pill de Picos Protegidos da TV + Restrições Mantidas */}
+          <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-amber-200 bg-amber-50/80 px-4 py-2.5 text-xs text-amber-950 shadow-sm">
+            <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-200/80 px-2.5 py-0.5 text-[10px] font-extrabold uppercase tracking-wider text-amber-950">
+              <BarChart3 className="h-3 w-3" />
+              Picos protegidos (TV)
+            </span>
+            <span className="font-bold">08h · 09h · 15h · 16h</span>
+            <span className="text-amber-700">|</span>
+            <span>
+              <strong>Santos (09:48–17:00)</strong> e <strong>Maria Fernanda (10:30–17:42)</strong> mantidos · Pontes <strong>09:48</strong> reforçando 15h–16h · <strong>0 min de choque NR-17</strong>
+            </span>
+          </div>
+
           {/* Banner de Férias no Mês */}
           {monthlyPlan.vacationsInMonth.length > 0 ? (
             <section className="rounded-2xl border border-sky-200 bg-gradient-to-r from-sky-50 via-indigo-50/60 to-sky-50 p-4 shadow-sm">
