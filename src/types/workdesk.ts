@@ -18,6 +18,8 @@ export interface WorkdeskTvOperator {
   answered: number;
   overdue: number;
   averageTalkSeconds: number | null;
+  pauseName?: string | null;
+  pauseStartedAt?: string | null;
 }
 
 export interface WorkdeskHourlyBucket {

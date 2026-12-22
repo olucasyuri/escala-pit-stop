@@ -7,6 +7,7 @@ import {
   fetchWorkdeskLiveSnapshot,
   getBrtClockInfo,
   persistWorkdeskSnapshotIfAllowed,
+  syncWorkdeskPauseEvents,
 } from "@/lib/workdeskTv";
 import type { WorkdeskTvLiveResponse } from "@/types/workdesk";
 
@@ -32,6 +33,13 @@ export async function GET() {
         capture = await persistWorkdeskSnapshotIfAllowed(supabase, live, {
           alwaysInsertSample: false,
         });
+        if (capture.isWithinWindow) {
+          try {
+            await syncWorkdeskPauseEvents(supabase, live);
+          } catch {
+            // silencioso para não interromper painel ao vivo
+          }
+        }
       } catch {
         const clock = getBrtClockInfo();
         capture = {

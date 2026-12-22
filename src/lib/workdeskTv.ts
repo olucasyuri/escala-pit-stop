@@ -179,6 +179,14 @@ export async function fetchWorkdeskLiveSnapshot(): Promise<WorkdeskLiveSnapshot>
       Number.isFinite(Number(o.averageTalkSeconds))
         ? Number(o.averageTalkSeconds)
         : null;
+    const pauseName =
+      typeof o.pauseName === "string" && o.pauseName.trim()
+        ? o.pauseName.trim()
+        : null;
+    const pauseStartedAt =
+      typeof o.pauseStartedAt === "string" && o.pauseStartedAt.trim()
+        ? o.pauseStartedAt.trim()
+        : null;
     return {
       name: cleanWorkdeskOperatorDisplayName(rawName),
       normalizedKey: normalizeWorkdeskOperatorKey(rawName),
@@ -187,6 +195,8 @@ export async function fetchWorkdeskLiveSnapshot(): Promise<WorkdeskLiveSnapshot>
       answered: Math.max(0, Math.round(num(o.answered, 0))),
       overdue: Math.max(0, Math.round(num(o.overdue, 0))),
       averageTalkSeconds: avgTalk,
+      pauseName,
+      pauseStartedAt,
     };
   });
 
@@ -274,7 +284,7 @@ export async function fetchWorkdeskLiveSnapshot(): Promise<WorkdeskLiveSnapshot>
 export async function persistWorkdeskSnapshotIfAllowed(
   supabase: SupabaseClient,
   live: WorkdeskLiveSnapshot,
-  options: { alwaysInsertSample?: boolean } = {}
+  options: { alwaysInsertSample?: boolean; skipIntradaySample?: boolean } = {}
 ): Promise<WorkdeskCaptureWindowInfo> {
   const clock = getBrtClockInfo();
   const baseInfo: WorkdeskCaptureWindowInfo = {
@@ -370,8 +380,8 @@ export async function persistWorkdeskSnapshotIfAllowed(
     }
   }
 
-  // Insert intraday sample (always on pg_cron sync, or at most once every 10 min on live polling)
-  let shouldInsertSample = Boolean(options.alwaysInsertSample);
+  // Insert intraday sample (always on pg_cron_15m sync, skip on 1m pause poll unless >= 14 min elapsed)
+  let shouldInsertSample = Boolean(options.alwaysInsertSample) && !options.skipIntradaySample;
   if (!shouldInsertSample) {
     const lastSampleRes = await supabase
       .from("workdesk_intraday_samples")
@@ -384,7 +394,8 @@ export async function persistWorkdeskSnapshotIfAllowed(
     const lastAt = lastSampleRes.data?.captured_at
       ? Date.parse(String(lastSampleRes.data.captured_at))
       : 0;
-    if (!lastAt || Date.now() - lastAt >= 10 * 60 * 1000) {
+    const minIntervalMs = options.skipIntradaySample ? 14 * 60 * 1000 : 10 * 60 * 1000;
+    if (!lastAt || Date.now() - lastAt >= minIntervalMs) {
       shouldInsertSample = true;
     }
   }
@@ -412,5 +423,221 @@ export async function persistWorkdeskSnapshotIfAllowed(
   return {
     ...baseInfo,
     savedToHistory: true,
+  };
+}
+
+export function isNr17PauseName(
+  pauseName: string | null | undefined,
+  durationSec?: number | null
+): boolean {
+  const norm = String(pauseName || "")
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .trim();
+
+  const nonNr17Keywords = [
+    "banheiro",
+    "wc",
+    "agua",
+    "feedback",
+    "reuniao",
+    "treinamento",
+    "sistema",
+    "ti ",
+    "ti|",
+    "particular",
+    "almoco_gestao",
+    "chamado",
+  ];
+  for (const kw of nonNr17Keywords) {
+    if (norm.includes(kw)) return false;
+  }
+
+  const nr17Keywords = [
+    "10",
+    "20",
+    "lanche",
+    "intervalo",
+    "nr17",
+    "nr-17",
+    "pausa 1",
+    "pausa 2",
+    "descanso",
+    "refeicao",
+  ];
+  for (const kw of nr17Keywords) {
+    if (norm.includes(kw)) return true;
+  }
+
+  if (!norm || norm === "em pausa" || norm === "pausa") {
+    return (durationSec ?? 0) >= 480;
+  }
+  return false;
+}
+
+export async function syncWorkdeskPauseEvents(
+  supabase: SupabaseClient,
+  live: WorkdeskLiveSnapshot
+): Promise<{
+  brtDate: string;
+  openCount: number;
+  closedNowCount: number;
+  touchedOperatorKeys: string[];
+}> {
+  const clock = getBrtClockInfo();
+  if (!clock.isWithinWindow) {
+    return {
+      brtDate: clock.dateIso,
+      openCount: 0,
+      closedNowCount: 0,
+      touchedOperatorKeys: [],
+    };
+  }
+
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+
+  // Compute yesterday ISO for safe rollover cleanup
+  const [y, m, d] = clock.dateIso.split("-").map(Number);
+  const yDt = new Date(Date.UTC(y, (m || 1) - 1, (d || 1) - 1));
+  const yesterdayIso = `${yDt.getUTCFullYear()}-${String(yDt.getUTCMonth() + 1).padStart(
+    2,
+    "0"
+  )}-${String(yDt.getUTCDate()).padStart(2, "0")}`;
+
+  const openRes = await supabase
+    .from("workdesk_pause_events")
+    .select("id,operator_key,pause_started_at,pause_name,last_seen_at")
+    .in("snapshot_date", [clock.dateIso, yesterdayIso])
+    .is("pause_ended_at", null);
+
+  const openRows = (openRes.data || []) as Array<{
+    id: string;
+    operator_key: string;
+    pause_started_at: string;
+    pause_name: string;
+    last_seen_at: string;
+  }>;
+
+  const openByKey = new Map<string, typeof openRows>();
+  for (const row of openRows) {
+    const arr = openByKey.get(row.operator_key) ?? [];
+    arr.push(row);
+    openByKey.set(row.operator_key, arr);
+  }
+
+  const seenOperatorKeys = new Set<string>();
+  const touchedKeys = new Set<string>();
+  let openCount = 0;
+  let closedNowCount = 0;
+
+  for (const op of live.telephony.operators) {
+    seenOperatorKeys.add(op.normalizedKey);
+    const existingList = openByKey.get(op.normalizedKey) ?? [];
+
+    if (op.status === "paused" && op.pauseStartedAt) {
+      const startMs = Date.parse(op.pauseStartedAt);
+      const validStartIso = Number.isFinite(startMs)
+        ? new Date(startMs).toISOString()
+        : op.pauseStartedAt;
+      const startBrtDate = Number.isFinite(startMs)
+        ? getBrtClockInfo(new Date(startMs)).dateIso
+        : clock.dateIso;
+
+      // Close any DIFFERENT open event for the same operator
+      for (const ex of existingList) {
+        const exMs = Date.parse(ex.pause_started_at);
+        const curMs = Date.parse(validStartIso);
+        if (Math.abs(exMs - curMs) > 2000) {
+          const dur = Number.isFinite(exMs)
+            ? Math.max(0, Math.round((nowMs - exMs) / 1000))
+            : null;
+          await supabase
+            .from("workdesk_pause_events")
+            .update({
+              pause_ended_at: nowIso,
+              duration_sec: dur,
+              is_nr17_pause: isNr17PauseName(ex.pause_name, dur),
+              updated_at: nowIso,
+            })
+            .eq("id", ex.id);
+          closedNowCount += 1;
+          touchedKeys.add(op.normalizedKey);
+        }
+      }
+
+      const elapsedSec = Number.isFinite(startMs)
+        ? Math.max(0, Math.round((nowMs - startMs) / 1000))
+        : 0;
+      const pauseLabel = op.pauseName || "Em pausa";
+      const eventId = `${op.normalizedKey}__${validStartIso}`;
+
+      await supabase.from("workdesk_pause_events").upsert(
+        {
+          id: eventId,
+          snapshot_date: startBrtDate,
+          operator_key: op.normalizedKey,
+          operator_name: op.name,
+          pause_name: pauseLabel,
+          is_nr17_pause: isNr17PauseName(pauseLabel, elapsedSec),
+          pause_started_at: validStartIso,
+          last_seen_at: nowIso,
+          updated_at: nowIso,
+        },
+        { onConflict: "operator_key,pause_started_at" }
+      );
+      openCount += 1;
+      touchedKeys.add(op.normalizedKey);
+    } else if (existingList.length > 0) {
+      // Operator left paused status -> close open event(s)
+      for (const ex of existingList) {
+        const exMs = Date.parse(ex.pause_started_at);
+        const dur = Number.isFinite(exMs)
+          ? Math.max(0, Math.round((nowMs - exMs) / 1000))
+          : null;
+        await supabase
+          .from("workdesk_pause_events")
+          .update({
+            pause_ended_at: nowIso,
+            duration_sec: dur,
+            is_nr17_pause: isNr17PauseName(ex.pause_name, dur),
+            updated_at: nowIso,
+          })
+          .eq("id", ex.id);
+        closedNowCount += 1;
+        touchedKeys.add(op.normalizedKey);
+      }
+    }
+  }
+
+  // Close stale open rows for operators that disappeared from the TV feed (> 3 min)
+  for (const row of openRows) {
+    if (seenOperatorKeys.has(row.operator_key)) continue;
+    const lastSeenMs = Date.parse(row.last_seen_at || "");
+    if (Number.isFinite(lastSeenMs) && nowMs - lastSeenMs > 3 * 60 * 1000) {
+      const exMs = Date.parse(row.pause_started_at);
+      const dur = Number.isFinite(exMs)
+        ? Math.max(0, Math.round((lastSeenMs - exMs) / 1000))
+        : null;
+      await supabase
+        .from("workdesk_pause_events")
+        .update({
+          pause_ended_at: row.last_seen_at || nowIso,
+          duration_sec: dur,
+          is_nr17_pause: isNr17PauseName(row.pause_name, dur),
+          updated_at: nowIso,
+        })
+        .eq("id", row.id);
+      closedNowCount += 1;
+      touchedKeys.add(row.operator_key);
+    }
+  }
+
+  return {
+    brtDate: clock.dateIso,
+    openCount,
+    closedNowCount,
+    touchedOperatorKeys: Array.from(touchedKeys),
   };
 }

@@ -45,6 +45,7 @@ export type AppSectionId =
   | "holidays"
   | "telephony"
   | "rhid"
+  | "pause_audit"
   | "vacations"
   | "absences"
   | "people"

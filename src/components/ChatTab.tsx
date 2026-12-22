@@ -1345,9 +1345,12 @@ export function ChatTab({
               </div>
             ) : (
               visibleMessages.map((msg, idx) => {
+                const isVoldemort =
+                  msg.senderUsername.toLowerCase() === "lord_voldemort";
                 const isMine =
+                  !isVoldemort &&
                   msg.senderUsername.toLowerCase() ===
-                  currentUser.username.toLowerCase();
+                    currentUser.username.toLowerCase();
                 const cat = CHAT_CATEGORY_META[msg.category];
                 const house = HOGWARTS_HOUSES[msg.senderHouse];
                 const prev = visibleMessages[idx - 1];
@@ -1484,20 +1487,37 @@ export function ChatTab({
                         {/* Balão da mensagem */}
                         <div
                           className={`rounded-2xl border px-3.5 py-2.5 shadow-sm ${
-                            isMine
-                              ? "border-amber-400/40 bg-[#1a132b] text-amber-50"
-                              : `bg-white text-stone-900 ${cat.bubbleBorderClass}`
+                            isVoldemort
+                              ? "border-emerald-500/70 bg-gradient-to-br from-[#071c14] via-[#0b2a1e] to-[#081c14] text-emerald-50 ring-1 ring-emerald-400/20"
+                              : isMine
+                                ? "border-amber-400/40 bg-[#1a132b] text-amber-50"
+                                : `bg-white text-stone-900 ${cat.bubbleBorderClass}`
                           }`}
                         >
                           {/* Cabeçalho remetente + categoria + fixada */}
                           {(!isMine ||
+                            isVoldemort ||
                             msg.category !== "geral" ||
                             msg.pinned) && (
                             <div className="mb-1 flex flex-wrap items-center gap-1.5">
-                              {!isMine && (
-                                <span className="text-xs font-bold text-stone-900">
-                                  {house.emoji} {msg.senderName}
-                                </span>
+                              {isVoldemort ? (
+                                <>
+                                  <span className="inline-flex h-5 w-5 items-center justify-center rounded-full border border-emerald-400/50 bg-emerald-950 text-xs">
+                                    🐍
+                                  </span>
+                                  <span className="text-xs font-extrabold text-emerald-200">
+                                    Lord Voldemort
+                                  </span>
+                                  <span className="inline-flex items-center rounded-full border border-emerald-400/40 bg-emerald-500/20 px-2 py-0.5 text-[10px] font-bold text-emerald-200">
+                                    Assistente · Auditoria
+                                  </span>
+                                </>
+                              ) : (
+                                !isMine && (
+                                  <span className="text-xs font-bold text-stone-900">
+                                    {house.emoji} {msg.senderName}
+                                  </span>
+                                )
                               )}
                               {msg.category !== "geral" && (
                                 <span

@@ -23,6 +23,7 @@ import {
   Palmtree,
   PhoneCall,
   RefreshCw,
+  ShieldAlert,
   ShieldCheck,
   Sparkles,
   UserMinus,
@@ -57,6 +58,7 @@ import { ChangePasswordModal } from "@/components/ChangePasswordModal";
 import { ChatTab } from "@/components/ChatTab";
 import { NotificationBell } from "@/components/NotificationBell";
 import { RhidAttendanceTab } from "@/components/RhidAttendanceTab";
+import { PauseAuditTab } from "@/components/PauseAuditTab";
 import { UserManagementTab } from "@/components/UserManagementTab";
 import { HOGWARTS_HOUSES, type AuthUser } from "@/lib/hogwartsTheme";
 import {
@@ -175,6 +177,11 @@ const SECTION_META: Record<
   rhid: {
     title: "Ponto & Banco de Horas (RHiD)",
     subtitle: "Registros reais de batida de ponto, atrasos e saldo acumulado do Banco de Horas via Control iD",
+  },
+  pause_audit: {
+    title: "Pausa × Ponto — Lord Voldemort (TV × RHiD)",
+    subtitle:
+      "Auditoria em tempo real (1 min) com tolerância de 2 min e alertas no Corujal para Yuri, Zenaide, Fernanda e Jannekeli",
   },
   vacations: {
     title: "Férias da Equipe — Expresso de Hogwarts",
@@ -496,9 +503,11 @@ export function EscalaApp({
           const channelLabel =
             item.channelKey === "geral"
               ? "Alinhamento Geral"
-              : item.channelKey.startsWith("grp:")
-                ? "Grupo do Corujal"
-                : "Mensagem Direta";
+              : item.channelKey === "grp:voldemort-alertas"
+                ? "🐍 Lord Voldemort · Pausa × Ponto"
+                : item.channelKey.startsWith("grp:")
+                  ? "Grupo do Corujal"
+                  : "Mensagem Direta";
 
           const previewText =
             item.lastHasImage && !item.lastBody
@@ -1868,6 +1877,12 @@ export function EscalaApp({
           label: "Ponto & Banco (RHiD)",
           icon: <Fingerprint className="h-4 w-4" />,
         },
+        {
+          id: "pause_audit",
+          label: "Pausa × Ponto",
+          icon: <ShieldAlert className="h-4 w-4" />,
+          badge: { text: "Voldemort", tone: "rose" },
+        },
       ],
     },
     {
@@ -2444,6 +2459,17 @@ export function EscalaApp({
             <RhidAttendanceTab
               agents={workspace.agents}
               controlDeskMembers={workspace.controlDeskMembers}
+            />
+          )}
+
+          {activeTab === "pause_audit" && (
+            <PauseAuditTab
+              isAdmin={currentUser.isAdmin}
+              onOpenVoldemortChat={() => {
+                setChatTargetChannel("grp:voldemort-alertas");
+                setActiveTab("chat");
+              }}
+              onToast={showToast}
             />
           )}
 

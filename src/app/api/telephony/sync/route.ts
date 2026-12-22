@@ -2,18 +2,21 @@ import { NextRequest, NextResponse } from "next/server";
 import { unstable_noStore as noStore } from "next/cache";
 import { getServerSessionUser } from "@/lib/authSession";
 import { createNoStoreSupabaseClient } from "@/lib/supabase";
+import { auditPauseEventsWithRhid } from "@/lib/pausePointAudit";
 import {
   WORKDESK_CAPTURE_RULE_LABEL,
   WORKDESK_SYNC_SECRET,
   fetchWorkdeskLiveSnapshot,
   getBrtClockInfo,
   persistWorkdeskSnapshotIfAllowed,
+  syncWorkdeskPauseEvents,
 } from "@/lib/workdeskTv";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const fetchCache = "force-no-store";
 export const preferredRegion = "gru1";
+export const maxDuration = 30;
 
 function isAuthorized(request: NextRequest): boolean {
   const headerKey = request.headers.get("x-workdesk-sync-key")?.trim();
@@ -28,6 +31,19 @@ async function handleSync(request: NextRequest) {
   noStore();
   if (!isAuthorized(request)) {
     return NextResponse.json({ error: "Não autorizado." }, { status: 401 });
+  }
+
+  let mode: "pauses" | "full" = "full";
+  if (request.method === "POST") {
+    try {
+      const body = (await request.json()) as { mode?: string };
+      if (body?.mode === "pauses") mode = "pauses";
+    } catch {
+      // sem body JSON -> modo full
+    }
+  } else {
+    const qMode = request.nextUrl.searchParams.get("mode");
+    if (qMode === "pauses") mode = "pauses";
   }
 
   const clock = getBrtClockInfo();
@@ -52,13 +68,47 @@ async function handleSync(request: NextRequest) {
   try {
     const live = await fetchWorkdeskLiveSnapshot();
     const capture = await persistWorkdeskSnapshotIfAllowed(supabase, live, {
-      alwaysInsertSample: true,
+      alwaysInsertSample: mode !== "pauses",
+      skipIntradaySample: mode === "pauses",
     });
+
+    let pauseEvents = {
+      brtDate: clock.dateIso,
+      openCount: 0,
+      closedNowCount: 0,
+      touchedOperatorKeys: [] as string[],
+    };
+    try {
+      pauseEvents = await syncWorkdeskPauseEvents(supabase, live);
+    } catch {
+      // mantém sync da TV mesmo se tabela de pausas oscilar
+    }
+
+    let pauseAudit = {
+      checkedCount: 0,
+      alertsSent: 0,
+      rhidError: null as string | null,
+    };
+    try {
+      pauseAudit = await auditPauseEventsWithRhid(supabase, pauseEvents.brtDate, {
+        sendAlerts: true,
+        onlyRecentMinutes: mode === "pauses" ? 30 : undefined,
+      });
+    } catch (auditErr) {
+      pauseAudit.rhidError =
+        auditErr instanceof Error ? auditErr.message : "Erro na auditoria RHiD.";
+    }
 
     return NextResponse.json({
       ok: true,
       skipped: false,
+      mode,
       capture,
+      pauseEvents: {
+        openCount: pauseEvents.openCount,
+        closedNowCount: pauseEvents.closedNowCount,
+      },
+      pauseAudit,
       summary: {
         received: live.telephony.received,
         answered: live.telephony.answered,
