@@ -3,6 +3,7 @@ import { unstable_noStore as noStore } from "next/cache";
 import { getServerSessionUser } from "@/lib/authSession";
 import { createNoStoreSupabaseClient } from "@/lib/supabase";
 import { auditPauseEventsWithRhid } from "@/lib/pausePointAudit";
+import { evaluateAndDispatchDiscordAlerts } from "@/lib/discordVoldemort";
 import {
   WORKDESK_CAPTURE_RULE_LABEL,
   WORKDESK_SYNC_SECRET,
@@ -99,6 +100,13 @@ async function handleSync(request: NextRequest) {
         auditErr instanceof Error ? auditErr.message : "Erro na auditoria RHiD.";
     }
 
+    let discordAlerts = { checked: false, sentCount: 0, skippedCount: 0 };
+    try {
+      discordAlerts = await evaluateAndDispatchDiscordAlerts(supabase, live);
+    } catch {
+      // Discord nunca bloqueia sync da TV
+    }
+
     return NextResponse.json({
       ok: true,
       skipped: false,
@@ -109,6 +117,7 @@ async function handleSync(request: NextRequest) {
         closedNowCount: pauseEvents.closedNowCount,
       },
       pauseAudit,
+      discordAlerts,
       summary: {
         received: live.telephony.received,
         answered: live.telephony.answered,

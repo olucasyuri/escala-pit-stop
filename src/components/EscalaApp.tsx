@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   BarChart3,
+  Bot,
   CalendarDays,
   CheckCircle2,
   Clock,
@@ -59,6 +60,7 @@ import { ChatTab } from "@/components/ChatTab";
 import { NotificationBell } from "@/components/NotificationBell";
 import { RhidAttendanceTab } from "@/components/RhidAttendanceTab";
 import { PauseAuditTab } from "@/components/PauseAuditTab";
+import { DiscordBotTab } from "@/components/DiscordBotTab";
 import { UserManagementTab } from "@/components/UserManagementTab";
 import { HOGWARTS_HOUSES, type AuthUser } from "@/lib/hogwartsTheme";
 import {
@@ -182,6 +184,11 @@ const SECTION_META: Record<
     title: "Pausa × Ponto — Lord Voldemort (TV × RHiD)",
     subtitle:
       "Auditoria em tempo real (1 min) com tolerância de 5 min e alertas no Corujal para Yuri, Zenaide, Fernanda e Jannekeli",
+  },
+  discord_bot: {
+    title: "Bot Discord — Lord Voldemort",
+    subtitle:
+      "Eu estou sempre observando... Vigilância automática de Fila, Rechamados em Linha, 7m/9m, Mapa do Dia e Pausa × Ponto",
   },
   vacations: {
     title: "Férias da Equipe — Expresso de Hogwarts",
@@ -1883,6 +1890,12 @@ export function EscalaApp({
           icon: <ShieldAlert className="h-4 w-4" />,
           badge: { text: "Voldemort", tone: "rose" },
         },
+        {
+          id: "discord_bot",
+          label: "Bot Discord",
+          icon: <Bot className="h-4 w-4" />,
+          badge: { text: "Live", tone: "navy" },
+        },
       ],
     },
     {
@@ -2469,6 +2482,14 @@ export function EscalaApp({
                 setChatTargetChannel("grp:voldemort-alertas");
                 setActiveTab("chat");
               }}
+              onToast={showToast}
+            />
+          )}
+
+          {activeTab === "discord_bot" && (
+            <DiscordBotTab
+              isAdmin={currentUser.isAdmin}
+              agents={workspace.agents}
               onToast={showToast}
             />
           )}

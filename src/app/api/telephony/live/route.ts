@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { unstable_noStore as noStore } from "next/cache";
 import { getServerSessionUser } from "@/lib/authSession";
 import { createNoStoreSupabaseClient } from "@/lib/supabase";
+import { evaluateAndDispatchDiscordAlerts } from "@/lib/discordVoldemort";
 import {
   WORKDESK_CAPTURE_RULE_LABEL,
   fetchWorkdeskLiveSnapshot,
@@ -36,6 +37,11 @@ export async function GET() {
         if (capture.isWithinWindow) {
           try {
             await syncWorkdeskPauseEvents(supabase, live);
+          } catch {
+            // silencioso para não interromper painel ao vivo
+          }
+          try {
+            await evaluateAndDispatchDiscordAlerts(supabase, live);
           } catch {
             // silencioso para não interromper painel ao vivo
           }

@@ -1,0 +1,240 @@
+import { NextRequest, NextResponse } from "next/server";
+import { unstable_noStore as noStore } from "next/cache";
+import { getServerSessionUser } from "@/lib/authSession";
+import { createNoStoreSupabaseClient } from "@/lib/supabase";
+import {
+  evaluateAndDispatchDiscordAlerts,
+  getDiscordDashboard,
+  normalizeDiscordManagerList,
+  sendDailyMapToDiscord,
+  sendVoldemortDiscordTest,
+} from "@/lib/discordVoldemort";
+import {
+  fetchWorkdeskLiveSnapshot,
+  normalizeWorkdeskOperatorKey,
+} from "@/lib/workdeskTv";
+import type { DiscordOperatorLink } from "@/types/discord";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+export const fetchCache = "force-no-store";
+export const preferredRegion = "gru1";
+export const maxDuration = 30;
+
+export async function GET() {
+  noStore();
+  const user = getServerSessionUser();
+  if (!user) {
+    return NextResponse.json({ error: "Não autenticado." }, { status: 401 });
+  }
+  const supabase = createNoStoreSupabaseClient();
+  if (!supabase) {
+    return NextResponse.json({ error: "Supabase não configurado." }, { status: 500 });
+  }
+  try {
+    const dashboard = await getDiscordDashboard(supabase);
+    return NextResponse.json(dashboard, {
+      status: 200,
+      headers: { "Cache-Control": "no-store" },
+    });
+  } catch (err) {
+    return NextResponse.json(
+      { error: err instanceof Error ? err.message : "Erro ao carregar Bot Discord." },
+      { status: 500 }
+    );
+  }
+}
+
+export async function PUT(request: NextRequest) {
+  noStore();
+  const user = getServerSessionUser();
+  if (!user) {
+    return NextResponse.json({ error: "Não autenticado." }, { status: 401 });
+  }
+  if (!user.isAdmin) {
+    return NextResponse.json(
+      { error: "Apenas administradores podem alterar o Bot Discord." },
+      { status: 403 }
+    );
+  }
+  const supabase = createNoStoreSupabaseClient();
+  if (!supabase) {
+    return NextResponse.json({ error: "Supabase não configurado." }, { status: 500 });
+  }
+
+  try {
+    const body = (await request.json()) as {
+      enabled?: boolean;
+      botToken?: string;
+      clearBotToken?: boolean;
+      webhookUrl?: string;
+      clearWebhookUrl?: boolean;
+      defaultChannelId?: string;
+      pauseChannelId?: string;
+      queueChannelId?: string;
+      summaryChannelId?: string;
+      managerDiscordIds?: unknown;
+      alert7minEnabled?: boolean;
+      alert9minEnabled?: boolean;
+      alertQueueEnabled?: boolean;
+      alertRechamadoEnabled?: boolean;
+      alertPauseAuditEnabled?: boolean;
+      alertDailyMapEnabled?: boolean;
+      queueMinWaiting?: number;
+      queueCooldownMin?: number;
+      talkWarnMin?: number;
+      talkCritMin?: number;
+      operatorLinks?: DiscordOperatorLink[];
+    };
+
+    const existingRes = await supabase
+      .from("discord_bot_config")
+      .select("bot_token,webhook_url")
+      .eq("id", "default")
+      .maybeSingle();
+    const existing = (existingRes.data || null) as {
+      bot_token?: string | null;
+      webhook_url?: string | null;
+    } | null;
+
+    const nextBotToken = body.clearBotToken
+      ? null
+      : body.botToken && body.botToken.trim()
+        ? body.botToken.trim()
+        : existing?.bot_token ?? null;
+
+    const nextWebhookUrl = body.clearWebhookUrl
+      ? null
+      : body.webhookUrl && body.webhookUrl.trim()
+        ? body.webhookUrl.trim()
+        : existing?.webhook_url ?? null;
+
+    const payload = {
+      id: "default",
+      enabled: Boolean(body.enabled),
+      bot_token: nextBotToken,
+      webhook_url: nextWebhookUrl,
+      default_channel_id: (body.defaultChannelId || "").trim() || null,
+      pause_channel_id: (body.pauseChannelId || "").trim() || null,
+      queue_channel_id: (body.queueChannelId || "").trim() || null,
+      summary_channel_id: (body.summaryChannelId || "").trim() || null,
+      manager_discord_ids: normalizeDiscordManagerList(body.managerDiscordIds),
+      alert_7min_enabled: body.alert7minEnabled !== false,
+      alert_9min_enabled: body.alert9minEnabled !== false,
+      alert_queue_enabled: body.alertQueueEnabled !== false,
+      alert_rechamado_enabled: body.alertRechamadoEnabled !== false,
+      alert_pause_audit_enabled: body.alertPauseAuditEnabled !== false,
+      alert_daily_map_enabled: body.alertDailyMapEnabled !== false,
+      queue_min_waiting: Math.max(1, Math.min(20, Number(body.queueMinWaiting ?? 1))),
+      queue_cooldown_min: Math.max(1, Math.min(60, Number(body.queueCooldownMin ?? 5))),
+      talk_warn_min: Math.max(1, Math.min(30, Number(body.talkWarnMin ?? 7))),
+      talk_crit_min: Math.max(2, Math.min(60, Number(body.talkCritMin ?? 9))),
+      updated_at: new Date().toISOString(),
+    };
+
+    const up = await supabase
+      .from("discord_bot_config")
+      .upsert(payload, { onConflict: "id" });
+    if (up.error) {
+      return NextResponse.json({ error: up.error.message }, { status: 500 });
+    }
+
+    if (Array.isArray(body.operatorLinks)) {
+      const nowIso = new Date().toISOString();
+      const rows = body.operatorLinks
+        .filter((l) => l.operatorName && l.discordUserId && l.discordUserId.trim())
+        .map((l) => ({
+          operator_key:
+            l.operatorKey || normalizeWorkdeskOperatorKey(l.operatorName),
+          operator_name: l.operatorName.trim(),
+          discord_user_id: l.discordUserId.trim(),
+          discord_handle: (l.discordHandle || "").trim() || null,
+          updated_at: nowIso,
+        }));
+
+      // Remove vínculos que o usuário deixou em branco
+      const submittedEmptyKeys = body.operatorLinks
+        .filter((l) => l.operatorName && (!l.discordUserId || !l.discordUserId.trim()))
+        .map((l) => l.operatorKey || normalizeWorkdeskOperatorKey(l.operatorName));
+
+      if (submittedEmptyKeys.length > 0) {
+        await supabase
+          .from("discord_operator_links")
+          .delete()
+          .in("operator_key", submittedEmptyKeys);
+      }
+
+      if (rows.length > 0) {
+        await supabase
+          .from("discord_operator_links")
+          .upsert(rows, { onConflict: "operator_key" });
+      }
+    }
+
+    const dashboard = await getDiscordDashboard(supabase);
+    return NextResponse.json(dashboard, { status: 200 });
+  } catch (err) {
+    return NextResponse.json(
+      { error: err instanceof Error ? err.message : "Erro ao salvar configuração." },
+      { status: 500 }
+    );
+  }
+}
+
+export async function POST(request: NextRequest) {
+  noStore();
+  const user = getServerSessionUser();
+  if (!user) {
+    return NextResponse.json({ error: "Não autenticado." }, { status: 401 });
+  }
+  if (!user.isAdmin) {
+    return NextResponse.json(
+      { error: "Apenas administradores podem acionar ações do Bot Discord." },
+      { status: 403 }
+    );
+  }
+  const supabase = createNoStoreSupabaseClient();
+  if (!supabase) {
+    return NextResponse.json({ error: "Supabase não configurado." }, { status: 500 });
+  }
+
+  try {
+    const body = (await request.json()) as { action?: string };
+
+    if (body?.action === "test") {
+      const res = await sendVoldemortDiscordTest(supabase, user.displayName);
+      if (!res.ok) {
+        return NextResponse.json(
+          { error: res.error || "Falha ao enviar teste no Discord." },
+          { status: 400 }
+        );
+      }
+      return NextResponse.json({ ok: true });
+    }
+
+    if (body?.action === "scan_now") {
+      const live = await fetchWorkdeskLiveSnapshot();
+      const res = await evaluateAndDispatchDiscordAlerts(supabase, live);
+      return NextResponse.json({ ok: true, result: res });
+    }
+
+    if (body?.action === "send_daily_map") {
+      const live = await fetchWorkdeskLiveSnapshot();
+      const res = await sendDailyMapToDiscord(supabase, live, true);
+      if (!res.sent) {
+        return NextResponse.json(
+          { error: res.error || "Falha ao enviar Mapa do Dia." },
+          { status: 400 }
+        );
+      }
+      return NextResponse.json({ ok: true });
+    }
+
+    return NextResponse.json({ error: "Ação inválida." }, { status: 400 });
+  } catch (err) {
+    return NextResponse.json(
+      { error: err instanceof Error ? err.message : "Erro ao executar ação." },
+      { status: 500 }
+    );
+  }
+}

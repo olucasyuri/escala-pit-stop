@@ -18,8 +18,25 @@ export interface WorkdeskTvOperator {
   answered: number;
   overdue: number;
   averageTalkSeconds: number | null;
+  liveTalkSeconds?: number | null;
   pauseName?: string | null;
   pauseStartedAt?: string | null;
+}
+
+export interface WorkdeskRequesterOperator {
+  name: string;
+  normalizedKey: string;
+  inCall: boolean;
+  inChat: boolean;
+  liveTalkSeconds: number | null;
+}
+
+export interface WorkdeskRequester {
+  name: string;
+  count: number;
+  callsToday: number;
+  activeTicketCount: number;
+  activeOperators: WorkdeskRequesterOperator[];
 }
 
 export interface WorkdeskHourlyBucket {
@@ -65,8 +82,9 @@ export interface WorkdeskLiveSnapshot {
     maxQueueSeconds: number;
   };
   hourly: WorkdeskHourlyBucket[];
-  overdueOperators: Array<{ name: string; seconds?: number; count?: number }>;
+  overdueOperators: Array<{ name: string; seconds?: number; talkMinutes?: number; count?: number }>;
   requestersWaiting: number;
+  requestersList: WorkdeskRequester[];
 }
 
 export interface WorkdeskCaptureWindowInfo {

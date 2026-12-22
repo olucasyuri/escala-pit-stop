@@ -1,0 +1,951 @@
+"use client";
+
+import React, { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  BellRing,
+  Bot,
+  CheckCircle2,
+  Copy,
+  ExternalLink,
+  HelpCircle,
+  Loader2,
+  Map as MapIcon,
+  Plus,
+  Radio,
+  Save,
+  Trash2,
+  Users,
+} from "lucide-react";
+import {
+  VOLDEMORT_BOT_DESCRIPTION,
+  type DiscordAlertType,
+  type DiscordDashboardResponse,
+  type DiscordManagerLink,
+  type DiscordOperatorLink,
+} from "@/types/discord";
+import type { CallCenterAgent } from "@/types/schedule";
+
+interface DiscordBotTabProps {
+  isAdmin: boolean;
+  agents: CallCenterAgent[];
+  onToast: (message: string) => void;
+}
+
+function normalizeOpKey(raw: string): string {
+  return raw
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/\bsoftcom\b/g, "")
+    .replace(/[^a-z0-9]/g, "")
+    .trim();
+}
+
+function formatBrtDateTime(iso: string): string {
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return "—";
+  return dt.toLocaleString("pt-BR", {
+    timeZone: "America/Sao_Paulo",
+    day: "2-digit",
+    month: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  });
+}
+
+const ALERT_TYPE_META: Record<
+  DiscordAlertType,
+  { label: string; cls: string }
+> = {
+  talk_7m: {
+    label: "7 min (Vermelho)",
+    cls: "bg-orange-100 text-orange-800 border-orange-200",
+  },
+  talk_9m: {
+    label: "9 min (Crítico)",
+    cls: "bg-rose-100 text-rose-800 border-rose-300",
+  },
+  queue: {
+    label: "Fila",
+    cls: "bg-amber-100 text-amber-900 border-amber-300",
+  },
+  rechamado: {
+    label: "Rechamado",
+    cls: "bg-purple-100 text-purple-800 border-purple-200",
+  },
+  pause_audit: {
+    label: "Pausa × Ponto",
+    cls: "bg-emerald-100 text-emerald-800 border-emerald-200",
+  },
+  daily_map: {
+    label: "Mapa do Dia",
+    cls: "bg-teal-100 text-teal-800 border-teal-200",
+  },
+  test: {
+    label: "Teste",
+    cls: "bg-sky-100 text-sky-800 border-sky-200",
+  },
+};
+
+export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) {
+  const [data, setData] = useState<DiscordDashboardResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [showGuide, setShowGuide] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  // Editable form state
+  const [enabled, setEnabled] = useState(false);
+  const [botToken, setBotToken] = useState("");
+  const [webhookUrl, setWebhookUrl] = useState("");
+  const [defaultChannelId, setDefaultChannelId] = useState("");
+  const [pauseChannelId, setPauseChannelId] = useState("");
+  const [queueChannelId, setQueueChannelId] = useState("");
+  const [summaryChannelId, setSummaryChannelId] = useState("");
+  const [managers, setManagers] = useState<DiscordManagerLink[]>([]);
+  const [alert7min, setAlert7min] = useState(true);
+  const [alert9min, setAlert9min] = useState(true);
+  const [alertQueue, setAlertQueue] = useState(true);
+  const [alertRechamado, setAlertRechamado] = useState(true);
+  const [alertPauseAudit, setAlertPauseAudit] = useState(true);
+  const [alertDailyMap, setAlertDailyMap] = useState(true);
+  const [queueMinWaiting, setQueueMinWaiting] = useState(1);
+  const [queueCooldownMin, setQueueCooldownMin] = useState(5);
+  const [talkWarnMin, setTalkWarnMin] = useState(7);
+  const [talkCritMin, setTalkCritMin] = useState(9);
+  const [opLinksDraft, setOpLinksDraft] = useState<Record<string, DiscordOperatorLink>>({});
+
+  const activeAgents = useMemo(
+    () =>
+      agents
+        .filter((a) => a.active)
+        .sort((a, b) => a.name.localeCompare(b.name, "pt-BR")),
+    [agents]
+  );
+
+  const hydrateFromDashboard = useCallback(
+    (d: DiscordDashboardResponse) => {
+      setData(d);
+      setEnabled(d.config.enabled);
+      setDefaultChannelId(d.config.defaultChannelId);
+      setPauseChannelId(d.config.pauseChannelId);
+      setQueueChannelId(d.config.queueChannelId);
+      setSummaryChannelId(d.config.summaryChannelId);
+      setManagers(
+        d.config.managerDiscordIds.length > 0
+          ? d.config.managerDiscordIds
+          : [
+              { name: "Yuri", discordUserId: "" },
+              { name: "Zenaide", discordUserId: "" },
+              { name: "Fernanda", discordUserId: "" },
+              { name: "Jannekeli", discordUserId: "" },
+            ]
+      );
+      setAlert7min(d.config.alert7minEnabled);
+      setAlert9min(d.config.alert9minEnabled);
+      setAlertQueue(d.config.alertQueueEnabled);
+      setAlertRechamado(d.config.alertRechamadoEnabled);
+      setAlertPauseAudit(d.config.alertPauseAuditEnabled);
+      setAlertDailyMap(d.config.alertDailyMapEnabled);
+      setQueueMinWaiting(d.config.queueMinWaiting);
+      setQueueCooldownMin(d.config.queueCooldownMin);
+      setTalkWarnMin(d.config.talkWarnMin);
+      setTalkCritMin(d.config.talkCritMin);
+
+      const map: Record<string, DiscordOperatorLink> = {};
+      for (const link of d.operatorLinks) {
+        map[link.operatorKey] = link;
+      }
+      for (const ag of activeAgents) {
+        const key = normalizeOpKey(ag.name);
+        if (!map[key]) {
+          map[key] = {
+            operatorKey: key,
+            operatorName: ag.name,
+            discordUserId: "",
+            discordHandle: "",
+          };
+        }
+      }
+      setOpLinksDraft(map);
+
+      if (d.config.hasBotToken || d.config.hasWebhookUrl) {
+        setShowGuide(false);
+      }
+    },
+    [activeAgents]
+  );
+
+  const loadDashboard = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await fetch(`/api/discord?t=${Date.now()}`, { cache: "no-store" });
+      const json = (await res.json()) as DiscordDashboardResponse & { error?: string };
+      if (!res.ok) throw new Error(json.error || `HTTP ${res.status}`);
+      hydrateFromDashboard(json);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Erro ao carregar Bot Discord.");
+    } finally {
+      setLoading(false);
+    }
+  }, [hydrateFromDashboard]);
+
+  useEffect(() => {
+    void loadDashboard();
+  }, [loadDashboard]);
+
+  const handleSave = async () => {
+    setSaving(true);
+    setError(null);
+    try {
+      const res = await fetch("/api/discord", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          enabled,
+          botToken: botToken.trim() || undefined,
+          webhookUrl: webhookUrl.trim() || undefined,
+          defaultChannelId,
+          pauseChannelId,
+          queueChannelId,
+          summaryChannelId,
+          managerDiscordIds: managers,
+          alert7minEnabled: alert7min,
+          alert9minEnabled: alert9min,
+          alertQueueEnabled: alertQueue,
+          alertRechamadoEnabled: alertRechamado,
+          alertPauseAuditEnabled: alertPauseAudit,
+          alertDailyMapEnabled: alertDailyMap,
+          queueMinWaiting,
+          queueCooldownMin,
+          talkWarnMin,
+          talkCritMin,
+          operatorLinks: Object.values(opLinksDraft),
+        }),
+      });
+      const json = (await res.json()) as DiscordDashboardResponse & { error?: string };
+      if (!res.ok) throw new Error(json.error || `HTTP ${res.status}`);
+      setBotToken("");
+      setWebhookUrl("");
+      hydrateFromDashboard(json);
+      onToast("🐍 Configuração do Bot Lord Voldemort salva!");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Erro ao salvar.";
+      setError(msg);
+      onToast(msg);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const runAction = async (
+    action: "test" | "scan_now" | "send_daily_map",
+    successMsg: string
+  ) => {
+    setBusyAction(action);
+    setError(null);
+    try {
+      const res = await fetch("/api/discord", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action }),
+      });
+      const json = (await res.json()) as { ok?: boolean; error?: string; result?: { sentCount?: number } };
+      if (!res.ok || !json.ok) {
+        throw new Error(json.error || `HTTP ${res.status}`);
+      }
+      if (action === "scan_now") {
+        onToast(`TV varrida! Alertas disparados no Discord: ${json.result?.sentCount ?? 0}`);
+      } else {
+        onToast(successMsg);
+      }
+      await loadDashboard();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Falha na ação.";
+      setError(msg);
+      onToast(msg);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleCopyDescription = async () => {
+    try {
+      await navigator.clipboard.writeText(VOLDEMORT_BOT_DESCRIPTION);
+      onToast("Descrição oficial do Lord Voldemort copiada!");
+    } catch {
+      onToast("Não foi possível copiar automaticamente.");
+    }
+  };
+
+  const configuredCount = useMemo(
+    () =>
+      Object.values(opLinksDraft).filter((l) => /^\d{15,22}$/.test(l.discordUserId.trim()))
+        .length,
+    [opLinksDraft]
+  );
+
+  return (
+    <div className="space-y-5">
+      {/* Banner Principal Slytherin + Discord */}
+      <section className="rounded-2xl border border-emerald-500/40 bg-gradient-to-r from-[#071a14] via-[#131d2f] to-[#071a14] p-5 text-white shadow-sm">
+        <div className="flex flex-col gap-4 xl:flex-row xl:items-center xl:justify-between">
+          <div className="flex items-start gap-3.5">
+            <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl border border-emerald-400/50 bg-[#0d2b20] text-2xl shadow-inner">
+              🐍
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-base font-extrabold tracking-tight">
+                  Lord Voldemort — Bot Discord Oficial
+                </h2>
+                <span
+                  className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[10px] font-extrabold uppercase tracking-wider ${
+                    data?.config.enabled
+                      ? "border-emerald-400/50 bg-emerald-500/25 text-emerald-200"
+                      : "border-slate-500/40 bg-slate-700/50 text-slate-200"
+                  }`}
+                >
+                  <Radio className={`h-3 w-3 ${data?.config.enabled ? "animate-pulse" : ""}`} />
+                  {data?.config.enabled ? "Ativo no Discord" : "Desativado"}
+                </span>
+              </div>
+              <p className="mt-1 whitespace-pre-line text-xs text-emerald-100/80">
+                <em>&ldquo;Eu estou sempre observando...&rdquo;</em> · Vigia Fila, Rechamados em Linha, Ligações ≥ 7m (telefone vermelho), ≥ 9m, Mapa do Dia e Pausa × Ponto (&gt; 5m) com botão clicável para abrir o Discord da pessoa.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowGuide((v) => !v)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-white/20 bg-white/10 px-3 py-2 text-xs font-bold text-slate-100 hover:bg-white/20"
+            >
+              <HelpCircle className="h-3.5 w-3.5" />
+              {showGuide ? "Ocultar Passo a Passo" : "Como Configurar"}
+            </button>
+
+            {isAdmin && (
+              <>
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={() =>
+                    void runAction("scan_now", "TV varrida e alertas processados!")
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-300/40 bg-indigo-500/25 px-3 py-2 text-xs font-bold text-indigo-100 hover:bg-indigo-500/40 disabled:opacity-60"
+                >
+                  {busyAction === "scan_now" ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Bot className="h-3.5 w-3.5" />
+                  )}
+                  Varrer TV Agora
+                </button>
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={() =>
+                    void runAction("send_daily_map", "Mapa do Dia enviado no Discord!")
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-teal-300/40 bg-teal-500/25 px-3 py-2 text-xs font-bold text-teal-100 hover:bg-teal-500/40 disabled:opacity-60"
+                >
+                  {busyAction === "send_daily_map" ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <MapIcon className="h-3.5 w-3.5" />
+                  )}
+                  Enviar Mapa do Dia
+                </button>
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={() =>
+                    void runAction("test", "🐍 Teste do Lord Voldemort enviado no Discord!")
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-3.5 py-2 text-xs font-extrabold text-[#071a14] hover:bg-emerald-400 disabled:opacity-60"
+                >
+                  {busyAction === "test" ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <BellRing className="h-3.5 w-3.5" />
+                  )}
+                  Testar no Discord
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      </section>
+
+      {error && (
+        <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs font-semibold text-rose-800">
+          {error}
+        </div>
+      )}
+
+      {/* Passo a passo para criar o bot Lord Voldemort no Discord Developer Portal */}
+      {showGuide && (
+        <section className="rounded-2xl border border-indigo-200 bg-indigo-50/70 p-5 shadow-sm">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-extrabold text-indigo-950">
+                Guia Rápido (2 min) — Criar o Bot Lord Voldemort com Botões Clicáveis
+              </h3>
+              <p className="mt-0.5 text-xs text-indigo-900/75">
+                Usar o <strong>Bot Token</strong> (em vez de apenas Webhook) libera as caixas de botão clicáveis <strong>&ldquo;💬 Abrir Discord de Maria Fernanda&rdquo;</strong> em todo alerta!
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => void handleCopyDescription()}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-300 bg-white px-3 py-1.5 text-xs font-bold text-indigo-900 hover:bg-indigo-100"
+            >
+              <Copy className="h-3.5 w-3.5" />
+              Copiar Descrição Oficial
+            </button>
+          </div>
+          <ol className="mt-3 grid grid-cols-1 gap-3 text-xs text-indigo-950 md:grid-cols-3">
+            <li className="rounded-xl border border-indigo-200 bg-white p-3">
+              <strong className="block text-indigo-900">1. Criar o Bot</strong>
+              Acesse{" "}
+              <a
+                href="https://discord.com/developers/applications"
+                target="_blank"
+                rel="noreferrer"
+                className="font-bold text-indigo-700 underline"
+              >
+                discord.com/developers/applications
+              </a>{" "}
+              → <em>New Application</em> → nome <strong>Lord Voldemort</strong> → cole a descrição oficial e suba o avatar.
+            </li>
+            <li className="rounded-xl border border-indigo-200 bg-white p-3">
+              <strong className="block text-indigo-900">2. Pegar Token e Convidar</strong>
+              Em <em>Bot</em> → clique em <em>Reset Token</em> e copie o token. Em <em>OAuth2 → URL Generator</em> marque <strong>bot</strong> + <strong>Send Messages</strong> + <strong>Embed Links</strong> e convide para o seu servidor.
+            </li>
+            <li className="rounded-xl border border-indigo-200 bg-white p-3">
+              <strong className="block text-indigo-900">3. Copiar IDs e Ativar</strong>
+              No Discord, ative <em>Configurações → Avançado → Modo Desenvolvedor</em>. Clique com o botão direito no canal (e em cada pessoa) → <strong>Copiar ID</strong>. Cole abaixo, marque <strong>Ativo</strong> e salve!
+            </li>
+          </ol>
+        </section>
+      )}
+
+      {/* KPIs de Hoje */}
+      <section className="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-6">
+        {[
+          ["Enviados Hoje", data?.todayStats.sent ?? 0, "text-emerald-700"],
+          ["7m Vermelho", data?.todayStats.talk7m ?? 0, "text-orange-700"],
+          ["9m Crítico", data?.todayStats.talk9m ?? 0, "text-rose-700"],
+          ["Fila", data?.todayStats.queue ?? 0, "text-amber-700"],
+          ["Rechamados", data?.todayStats.rechamado ?? 0, "text-purple-700"],
+          ["Pausa × Ponto", data?.todayStats.pauseAudit ?? 0, "text-emerald-800"],
+        ].map(([label, val, cls]) => (
+          <div key={String(label)} className="rounded-2xl border border-slate-200 bg-white p-3.5 shadow-sm">
+            <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+              {label}
+            </span>
+            <p className={`mt-1 font-mono text-2xl font-extrabold ${cls}`}>{val}</p>
+          </div>
+        ))}
+      </section>
+
+      {loading && !data ? (
+        <div className="flex items-center justify-center gap-2 rounded-2xl border border-slate-200 bg-white py-12 text-xs text-slate-500">
+          <Loader2 className="h-4 w-4 animate-spin" />
+          Carregando configurações do Lord Voldemort...
+        </div>
+      ) : (
+        <>
+          {/* Configuração de Conexão & Regras */}
+          <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">
+                  Conexão &amp; Regras de Vigilância
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Token salvo com segurança no servidor (nunca exposto no navegador). Reaproveita o monitoramento de 1 min e 30s já ativo no site.
+                </p>
+              </div>
+              {isAdmin && (
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => void handleSave()}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#0d2b20] px-4 py-2 text-xs font-extrabold text-emerald-100 hover:bg-[#144030] disabled:opacity-60"
+                >
+                  {saving ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Save className="h-3.5 w-3.5" />
+                  )}
+                  Salvar Configurações
+                </button>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+              <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/70 p-4">
+                <label className="flex cursor-pointer items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-bold text-slate-800">
+                  <span>Ativar disparos automáticos no Discord</span>
+                  <input
+                    type="checkbox"
+                    checked={enabled}
+                    disabled={!isAdmin}
+                    onChange={(e) => setEnabled(e.target.checked)}
+                    className="h-4 w-4 accent-emerald-600"
+                  />
+                </label>
+
+                <div>
+                  <label className="mb-1 block text-[11px] font-bold text-slate-700">
+                    Bot Token (Recomendado — libera botões clicáveis){" "}
+                    {data?.config.hasBotToken && (
+                      <span className="ml-1 rounded bg-emerald-100 px-1.5 py-0.5 font-mono text-[10px] text-emerald-800">
+                        Salvo: {data.config.botTokenHint}
+                      </span>
+                    )}
+                  </label>
+                  <input
+                    type="password"
+                    value={botToken}
+                    disabled={!isAdmin}
+                    onChange={(e) => setBotToken(e.target.value)}
+                    placeholder={
+                      data?.config.hasBotToken
+                        ? "Deixe em branco para manter o token atual"
+                        : "Cole aqui o Token do Bot Discord..."
+                    }
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs"
+                  />
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-[11px] font-bold text-slate-700">
+                    Canal Principal (Channel ID){" "}
+                    <span className="font-normal text-slate-400">obrigatório no modo Bot</span>
+                  </label>
+                  <input
+                    type="text"
+                    value={defaultChannelId}
+                    disabled={!isAdmin}
+                    onChange={(e) => setDefaultChannelId(e.target.value)}
+                    placeholder="Ex: 1234567890123456789"
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs"
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                  <div>
+                    <label className="mb-1 block text-[10px] font-bold text-slate-600">
+                      Canal Pausa × Ponto (opc.)
+                    </label>
+                    <input
+                      type="text"
+                      value={pauseChannelId}
+                      disabled={!isAdmin}
+                      onChange={(e) => setPauseChannelId(e.target.value)}
+                      placeholder="Mesmo do principal"
+                      className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-[11px]"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[10px] font-bold text-slate-600">
+                      Canal Fila/Rechamado (opc.)
+                    </label>
+                    <input
+                      type="text"
+                      value={queueChannelId}
+                      disabled={!isAdmin}
+                      onChange={(e) => setQueueChannelId(e.target.value)}
+                      placeholder="Mesmo do principal"
+                      className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-[11px]"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[10px] font-bold text-slate-600">
+                      Canal Mapa do Dia (opc.)
+                    </label>
+                    <input
+                      type="text"
+                      value={summaryChannelId}
+                      disabled={!isAdmin}
+                      onChange={(e) => setSummaryChannelId(e.target.value)}
+                      placeholder="Mesmo do principal"
+                      className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-[11px]"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-[11px] font-bold text-slate-700">
+                    Webhook URL (Opcional / Fallback){" "}
+                    {data?.config.hasWebhookUrl && (
+                      <span className="ml-1 rounded bg-sky-100 px-1.5 py-0.5 font-mono text-[10px] text-sky-800">
+                        Salvo: {data.config.webhookHint}
+                      </span>
+                    )}
+                  </label>
+                  <input
+                    type="password"
+                    value={webhookUrl}
+                    disabled={!isAdmin}
+                    onChange={(e) => setWebhookUrl(e.target.value)}
+                    placeholder="https://discord.com/api/webhooks/..."
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-[11px]"
+                  />
+                </div>
+              </div>
+
+              {/* Gatilhos + Gestores */}
+              <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/70 p-4">
+                <p className="text-[11px] font-bold uppercase tracking-wider text-slate-600">
+                  O que Lord Voldemort vigia
+                </p>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  {[
+                    ["Telefone Vermelho (7m)", alert7min, setAlert7min],
+                    ["Ligações Críticas (>9m)", alert9min, setAlert9min],
+                    ["Clientes em Fila", alertQueue, setAlertQueue],
+                    ["Rechamados em Linha", alertRechamado, setAlertRechamado],
+                    ["Pausa × Ponto (>5m)", alertPauseAudit, setAlertPauseAudit],
+                    ["Mapa do Dia (12h/15h/18:30)", alertDailyMap, setAlertDailyMap],
+                  ].map(([lbl, checked, setter]) => (
+                    <label
+                      key={String(lbl)}
+                      className="flex cursor-pointer items-center gap-2 rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs font-semibold text-slate-800"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={Boolean(checked)}
+                        disabled={!isAdmin}
+                        onChange={(e) =>
+                          (setter as React.Dispatch<React.SetStateAction<boolean>>)(
+                            e.target.checked
+                          )
+                        }
+                        className="h-3.5 w-3.5 accent-emerald-600"
+                      />
+                      <span>{String(lbl)}</span>
+                    </label>
+                  ))}
+                </div>
+
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-600">
+                      Aviso Lig. (min)
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={30}
+                      value={talkWarnMin}
+                      disabled={!isAdmin}
+                      onChange={(e) => setTalkWarnMin(Number(e.target.value) || 7)}
+                      className="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-600">
+                      Crítico (min)
+                    </label>
+                    <input
+                      type="number"
+                      min={2}
+                      max={60}
+                      value={talkCritMin}
+                      disabled={!isAdmin}
+                      onChange={(e) => setTalkCritMin(Number(e.target.value) || 9)}
+                      className="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-600">
+                      Fila mín.
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={20}
+                      value={queueMinWaiting}
+                      disabled={!isAdmin}
+                      onChange={(e) => setQueueMinWaiting(Number(e.target.value) || 1)}
+                      className="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-600">
+                      Cooldown Fila (m)
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={60}
+                      value={queueCooldownMin}
+                      disabled={!isAdmin}
+                      onChange={(e) => setQueueCooldownMin(Number(e.target.value) || 5)}
+                      className="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-xs"
+                    />
+                  </div>
+                </div>
+
+                {/* Gestores para @menção */}
+                <div className="pt-1">
+                  <div className="mb-1.5 flex items-center justify-between">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-slate-600">
+                      Gestores (@menção nos alertas críticos)
+                    </span>
+                    {isAdmin && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setManagers((cur) => [...cur, { name: "", discordUserId: "" }])
+                        }
+                        className="inline-flex items-center gap-1 rounded bg-white px-2 py-0.5 text-[10px] font-bold text-emerald-800 ring-1 ring-emerald-300 hover:bg-emerald-50"
+                      >
+                        <Plus className="h-3 w-3" /> Adicionar
+                      </button>
+                    )}
+                  </div>
+                  <div className="space-y-1.5">
+                    {managers.map((m, idx) => (
+                      <div key={idx} className="flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          value={m.name}
+                          disabled={!isAdmin}
+                          placeholder="Nome"
+                          onChange={(e) =>
+                            setManagers((cur) =>
+                              cur.map((x, i) =>
+                                i === idx ? { ...x, name: e.target.value } : x
+                              )
+                            )
+                          }
+                          className="w-28 rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs"
+                        />
+                        <input
+                          type="text"
+                          value={m.discordUserId}
+                          disabled={!isAdmin}
+                          placeholder="Discord User ID (17-19 dígitos)"
+                          onChange={(e) =>
+                            setManagers((cur) =>
+                              cur.map((x, i) =>
+                                i === idx
+                                  ? { ...x, discordUserId: e.target.value }
+                                  : x
+                              )
+                            )
+                          }
+                          className="flex-1 rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-[11px]"
+                        />
+                        {isAdmin && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setManagers((cur) => cur.filter((_, i) => i !== idx))
+                            }
+                            className="rounded p-1 text-rose-500 hover:bg-rose-50"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          {/* Vínculo Operadores → Botão "Abrir Discord" */}
+          <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-5 py-4">
+              <div>
+                <h3 className="flex items-center gap-2 text-sm font-bold text-slate-900">
+                  <Users className="h-4 w-4 text-indigo-600" />
+                  Vínculo dos Operadores → Botão &ldquo;Abrir Discord&rdquo; ({configuredCount}/{activeAgents.length})
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Cole o <strong>User ID numérico</strong> do Discord de cada operador. Assim todo alerta traz um botão clicável que abre a conversa direta com a pessoa.
+                </p>
+              </div>
+              {isAdmin && (
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => void handleSave()}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-navy-900 px-3 py-1.5 text-xs font-bold text-white hover:bg-navy-800 disabled:opacity-60"
+                >
+                  <Save className="h-3.5 w-3.5" />
+                  Salvar Vínculos
+                </button>
+              )}
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[680px] border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-slate-200 bg-slate-50 text-left text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                    <th className="px-4 py-2.5">Operador</th>
+                    <th className="px-3 py-2.5">Discord User ID (numérico)</th>
+                    <th className="px-3 py-2.5">@usuario (opcional)</th>
+                    <th className="px-4 py-2.5 text-right">Teste do Botão</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {activeAgents.map((ag) => {
+                    const key = normalizeOpKey(ag.name);
+                    const row = opLinksDraft[key] || {
+                      operatorKey: key,
+                      operatorName: ag.name,
+                      discordUserId: "",
+                      discordHandle: "",
+                    };
+                    const validId = /^\d{15,22}$/.test(row.discordUserId.trim());
+                    return (
+                      <tr key={ag.id} className="hover:bg-slate-50/70">
+                        <td className="px-4 py-2 font-bold text-slate-900">{ag.name}</td>
+                        <td className="px-3 py-2">
+                          <input
+                            type="text"
+                            disabled={!isAdmin}
+                            value={row.discordUserId}
+                            placeholder="Ex: 384920192837465123"
+                            onChange={(e) =>
+                              setOpLinksDraft((prev) => ({
+                                ...prev,
+                                [key]: {
+                                  ...row,
+                                  discordUserId: e.target.value,
+                                },
+                              }))
+                            }
+                            className="w-56 rounded-lg border border-slate-300 bg-white px-2.5 py-1 font-mono text-[11px]"
+                          />
+                        </td>
+                        <td className="px-3 py-2">
+                          <input
+                            type="text"
+                            disabled={!isAdmin}
+                            value={row.discordHandle}
+                            placeholder="@nome"
+                            onChange={(e) =>
+                              setOpLinksDraft((prev) => ({
+                                ...prev,
+                                [key]: {
+                                  ...row,
+                                  discordHandle: e.target.value,
+                                },
+                              }))
+                            }
+                            className="w-40 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px]"
+                          />
+                        </td>
+                        <td className="px-4 py-2 text-right">
+                          {validId ? (
+                            <a
+                              href={`https://discord.com/users/${row.discordUserId.trim()}`}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex items-center gap-1 rounded-lg bg-indigo-50 px-2.5 py-1 text-[11px] font-bold text-indigo-700 ring-1 ring-indigo-200 hover:bg-indigo-100"
+                            >
+                              Abrir Discord
+                              <ExternalLink className="h-3 w-3" />
+                            </a>
+                          ) : (
+                            <span className="text-[10px] text-slate-400">Sem ID</span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          {/* Log de Alertas Disparados */}
+          <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
+            <div className="border-b border-slate-200 px-5 py-4">
+              <h3 className="text-sm font-bold text-slate-900">
+                Histórico de Alertas no Discord (Últimos 50)
+              </h3>
+            </div>
+            {(data?.recentLogs.length ?? 0) === 0 ? (
+              <div className="px-6 py-8 text-center text-xs text-slate-500">
+                <CheckCircle2 className="mx-auto mb-2 h-6 w-6 text-emerald-500" />
+                Nenhum alerta disparado no Discord ainda.
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[780px] border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200 bg-slate-50 text-left text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                      <th className="px-4 py-2.5">Data/Hora</th>
+                      <th className="px-2.5 py-2.5">Tipo</th>
+                      <th className="px-2.5 py-2.5">Título / Resumo</th>
+                      <th className="px-4 py-2.5 text-right">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {data?.recentLogs.map((log) => {
+                      const meta = ALERT_TYPE_META[log.alertType] || ALERT_TYPE_META.test;
+                      return (
+                        <tr key={log.id} className="hover:bg-slate-50">
+                          <td className="whitespace-nowrap px-4 py-2 font-mono text-[11px] text-slate-600">
+                            {formatBrtDateTime(log.createdAt)}
+                          </td>
+                          <td className="px-2.5 py-2">
+                            <span
+                              className={`inline-flex rounded-full border px-2 py-0.5 text-[10px] font-bold ${meta.cls}`}
+                            >
+                              {meta.label}
+                            </span>
+                          </td>
+                          <td className="px-2.5 py-2">
+                            <p className="font-bold text-slate-900">{log.title}</p>
+                            <p className="text-[11px] text-slate-600">{log.summary}</p>
+                            {log.errorMessage && (
+                              <p className="mt-0.5 font-mono text-[10px] text-rose-600">
+                                {log.errorMessage}
+                              </p>
+                            )}
+                          </td>
+                          <td className="px-4 py-2 text-right">
+                            <span
+                              className={`inline-flex rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                                log.status === "sent"
+                                  ? "bg-emerald-100 text-emerald-800"
+                                  : log.status === "failed"
+                                    ? "bg-rose-100 text-rose-800"
+                                    : "bg-slate-100 text-slate-600"
+                              }`}
+                            >
+                              {log.status === "sent"
+                                ? "Enviado"
+                                : log.status === "failed"
+                                  ? "Falhou"
+                                  : log.status}
+                            </span>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+        </>
+      )}
+    </div>
+  );
+}

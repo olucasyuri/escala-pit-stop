@@ -3,6 +3,8 @@ import type {
   WorkdeskCaptureWindowInfo,
   WorkdeskHourlyBucket,
   WorkdeskLiveSnapshot,
+  WorkdeskRequester,
+  WorkdeskRequesterOperator,
   WorkdeskTvOperator,
 } from "@/types/workdesk";
 
@@ -179,6 +181,12 @@ export async function fetchWorkdeskLiveSnapshot(): Promise<WorkdeskLiveSnapshot>
       Number.isFinite(Number(o.averageTalkSeconds))
         ? Number(o.averageTalkSeconds)
         : null;
+    const liveTalkSeconds =
+      o.liveTalkSeconds !== null &&
+      o.liveTalkSeconds !== undefined &&
+      Number.isFinite(Number(o.liveTalkSeconds))
+        ? Math.max(0, Math.round(Number(o.liveTalkSeconds)))
+        : null;
     const pauseName =
       typeof o.pauseName === "string" && o.pauseName.trim()
         ? o.pauseName.trim()
@@ -195,6 +203,7 @@ export async function fetchWorkdeskLiveSnapshot(): Promise<WorkdeskLiveSnapshot>
       answered: Math.max(0, Math.round(num(o.answered, 0))),
       overdue: Math.max(0, Math.round(num(o.overdue, 0))),
       averageTalkSeconds: avgTalk,
+      liveTalkSeconds,
       pauseName,
       pauseStartedAt,
     };
@@ -274,10 +283,40 @@ export async function fetchWorkdeskLiveSnapshot(): Promise<WorkdeskLiveSnapshot>
       return {
         name: cleanWorkdeskOperatorDisplayName(String(o.name || "Operador")),
         seconds: Number.isFinite(Number(o.seconds)) ? Number(o.seconds) : undefined,
+        talkMinutes: Number.isFinite(Number(o.talkMinutes))
+          ? Number(o.talkMinutes)
+          : undefined,
         count: Number.isFinite(Number(o.count)) ? Number(o.count) : undefined,
       };
     }),
     requestersWaiting: reqRaw.length,
+    requestersList: reqRaw.map((item): WorkdeskRequester => {
+      const r = (item || {}) as Record<string, unknown>;
+      const actRaw = Array.isArray(r.activeOperators) ? r.activeOperators : [];
+      const activeOperators: WorkdeskRequesterOperator[] = actRaw.map((ao) => {
+        const aObj = (ao || {}) as Record<string, unknown>;
+        const rawOpName = String(aObj.name || "Operador");
+        return {
+          name: cleanWorkdeskOperatorDisplayName(rawOpName),
+          normalizedKey: normalizeWorkdeskOperatorKey(rawOpName),
+          inCall: Boolean(aObj.inCall),
+          inChat: Boolean(aObj.inChat),
+          liveTalkSeconds:
+            aObj.liveTalkSeconds !== null &&
+            aObj.liveTalkSeconds !== undefined &&
+            Number.isFinite(Number(aObj.liveTalkSeconds))
+              ? Math.max(0, Math.round(Number(aObj.liveTalkSeconds)))
+              : null,
+        };
+      });
+      return {
+        name: String(r.name || "Cliente").trim(),
+        count: Math.max(0, Math.round(num(r.count, 0))),
+        callsToday: Math.max(0, Math.round(num(r.callsToday, 0))),
+        activeTicketCount: Math.max(0, Math.round(num(r.activeTicketCount, 0))),
+        activeOperators,
+      };
+    }),
   };
 }
 

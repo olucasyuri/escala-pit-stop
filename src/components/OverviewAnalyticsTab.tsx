@@ -46,6 +46,7 @@ export type AppSectionId =
   | "telephony"
   | "rhid"
   | "pause_audit"
+  | "discord_bot"
   | "vacations"
   | "absences"
   | "people"

@@ -8,6 +8,7 @@ import {
   type RawRhidPerson,
 } from "@/lib/rhidClient";
 import { normalizeWorkdeskOperatorKey } from "@/lib/workdeskTv";
+import { dispatchPauseAuditDiscordAlert } from "@/lib/discordVoldemort";
 import type {
   PauseAuditEvent,
   PauseAuditRankingItem,
@@ -496,6 +497,19 @@ export async function auditPauseEventsWithRhid(
         if (ok) {
           updatePayload.alert_exit_sent_at = nowIso;
           alertsSent += 1;
+          try {
+            await dispatchPauseAuditDiscordAlert({
+              supabase,
+              snapshotDate: dateIso,
+              eventId: ev.id,
+              kind: "exit",
+              operatorName: ev.operator_name,
+              title: `🐍 Pausa × Ponto — Saída (> 5 min): ${ev.operator_name}`,
+              bodyText: msg,
+            });
+          } catch {
+            // não bloqueia auditoria se Discord falhar
+          }
         }
       }
 
@@ -525,6 +539,21 @@ export async function auditPauseEventsWithRhid(
         if (ok) {
           updatePayload.alert_return_sent_at = nowIso;
           alertsSent += 1;
+          try {
+            await dispatchPauseAuditDiscordAlert({
+              supabase,
+              snapshotDate: dateIso,
+              eventId: ev.id,
+              kind: "return",
+              operatorName: ev.operator_name,
+              title: liveReturnViolation
+                ? `🐍 ALERTA AO VIVO — Segue em Pausa (> 5 min): ${ev.operator_name}`
+                : `🐍 Pausa × Ponto — Volta (> 5 min): ${ev.operator_name}`,
+              bodyText: msg,
+            });
+          } catch {
+            // silencioso
+          }
         }
       }
 
@@ -541,6 +570,19 @@ export async function auditPauseEventsWithRhid(
         if (ok) {
           updatePayload.alert_nopunch_sent_at = nowIso;
           alertsSent += 1;
+          try {
+            await dispatchPauseAuditDiscordAlert({
+              supabase,
+              snapshotDate: dateIso,
+              eventId: ev.id,
+              kind: "nopunch",
+              operatorName: ev.operator_name,
+              title: `🐍 Pausa NR-17 sem Batida no RHiD: ${ev.operator_name}`,
+              bodyText: msg,
+            });
+          } catch {
+            // silencioso
+          }
         }
       }
     }
