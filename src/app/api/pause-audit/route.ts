@@ -116,7 +116,7 @@ export async function POST(request: NextRequest) {
         `🐍 TESTE DE CONEXÃO — LORD VOLDEMORT ATIVO`,
         `• Disparado por: ${user.displayName} (${clock.weekdayLabel} ${clock.timeHHMM} BRT)`,
         `• Canal oficial: Pausa × Ponto (TV Workdesk × RHiD)`,
-        `• Regra ativa: tolerância máxima de 2 min na saída e na volta para a cabine`,
+        `• Regra ativa: tolerância máxima de 5 min na saída e na volta para a cabine`,
         `• Destinatários: @Yuri @Zenaide @Fernanda @Jannekeli`,
       ].join("\n");
 

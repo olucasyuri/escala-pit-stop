@@ -181,7 +181,7 @@ const SECTION_META: Record<
   pause_audit: {
     title: "Pausa × Ponto — Lord Voldemort (TV × RHiD)",
     subtitle:
-      "Auditoria em tempo real (1 min) com tolerância de 2 min e alertas no Corujal para Yuri, Zenaide, Fernanda e Jannekeli",
+      "Auditoria em tempo real (1 min) com tolerância de 5 min e alertas no Corujal para Yuri, Zenaide, Fernanda e Jannekeli",
   },
   vacations: {
     title: "Férias da Equipe — Expresso de Hogwarts",

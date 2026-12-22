@@ -89,7 +89,7 @@ const STATUS_META: Record<
   { label: string; badge: string }
 > = {
   ok: {
-    label: "OK (≤ 2 min)",
+    label: "OK (≤ 5 min)",
     badge: "bg-emerald-100 text-emerald-800 border-emerald-200",
   },
   atencao: {
@@ -97,7 +97,7 @@ const STATUS_META: Record<
     badge: "bg-amber-100 text-amber-900 border-amber-300",
   },
   critico: {
-    label: "Crítico (> 2m)",
+    label: "Crítico (> 5m)",
     badge: "bg-rose-100 text-rose-800 border-rose-300",
   },
   sem_ponto: {
@@ -215,9 +215,9 @@ export function PauseAuditTab({
     if (gapSec === null) return <span className="text-slate-400">—</span>;
     const abs = Math.abs(gapSec);
     const tone =
-      alertSent || abs > 120
+      alertSent || abs > 300
         ? "bg-rose-100 text-rose-800 border-rose-300 font-extrabold"
-        : abs > 90
+        : abs > 210
           ? "bg-amber-100 text-amber-900 border-amber-300 font-bold"
           : "bg-emerald-50 text-emerald-800 border-emerald-200 font-semibold";
     return (
@@ -255,7 +255,7 @@ export function PauseAuditTab({
                 </span>
               </div>
               <p className="mt-1 text-xs text-emerald-100/80">
-                Cruza o início exato e retorno da pausa no ramal (<strong>TV Workdesk</strong>) com as batidas reais no relógio (<strong>RHiD</strong>). Tolerância: <strong>2 min</strong>. Alertas replicados no Corujal para <strong>Yuri, Zenaide, Fernanda e Jannekeli</strong>.
+                Cruza o início exato e retorno da pausa no ramal (<strong>TV Workdesk</strong>) com as batidas reais no relógio (<strong>RHiD</strong>). Tolerância: <strong>5 min</strong>. Alertas replicados no Corujal para <strong>Yuri, Zenaide, Fernanda e Jannekeli</strong>.
               </p>
             </div>
           </div>
@@ -364,7 +364,7 @@ export function PauseAuditTab({
         <div className="rounded-2xl border border-rose-200 bg-rose-50/50 p-4 shadow-sm">
           <div className="flex items-center justify-between">
             <span className="text-[11px] font-bold uppercase tracking-wider text-rose-800">
-              Divergências &gt; 2 min
+              Divergências &gt; 5 min
             </span>
             <ShieldAlert className="h-4 w-4 text-rose-600" />
           </div>
@@ -465,14 +465,14 @@ export function PauseAuditTab({
               Cruzamento TV Workdesk × RHiD — {formatBrDate(selectedDate)}
             </h3>
             <p className="text-xs text-slate-500">
-              Exibição exata do início no ramal (TV) vs batida de ponto (RHiD). Divergências &gt; 2 min disparam alerta automático de <strong>Lord Voldemort</strong> no Corujal.
+              Exibição exata do início no ramal (TV) vs batida de ponto (RHiD). Divergências &gt; 5 min disparam alerta automático de <strong>Lord Voldemort</strong> no Corujal.
             </p>
           </div>
           <div className="inline-flex rounded-xl border border-slate-200 bg-slate-50 p-1 text-[11px] font-bold">
             {(
               [
                 ["all", "Todos"],
-                ["violations", "Divergências (>2m)"],
+                ["violations", "Divergências (>5m)"],
                 ["nr17", "NR-17"],
                 ["extra", "Extras"],
               ] as Array<[EventFilter, string]>
@@ -634,7 +634,7 @@ export function PauseAuditTab({
               Ranking de Reincidência — Últimos 14 dias
             </h3>
             <p className="text-xs text-slate-500">
-              Ordenado por quantidade de divergências (&gt; 2 min / sem ponto) e tempo oculto acumulado fora da fila.
+              Ordenado por quantidade de divergências (&gt; 5 min / sem ponto) e tempo oculto acumulado fora da fila.
             </p>
           </div>
           <div className="overflow-x-auto">

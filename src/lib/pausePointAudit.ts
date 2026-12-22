@@ -16,10 +16,10 @@ import type {
 } from "@/types/pauseAudit";
 import type { RhidPunch } from "@/types/rhid";
 
-export const PAUSE_POINT_TOLERANCE_SEC = 120; // 2 minutos exatos
+export const PAUSE_POINT_TOLERANCE_SEC = 300; // 5 minutos exatos
 export const VOLDEMORT_CHANNEL_KEY = "grp:voldemort-alertas";
 const NO_PUNCH_GRACE_SEC = 8 * 60; // espera 8 min após fechar pausa para tolerar sync do relógio REP
-const ATTENTION_THRESHOLD_SEC = 90;
+const ATTENTION_THRESHOLD_SEC = 210; // 3m30s a 5m00s = Atenção
 
 interface RawPauseEventRow {
   id: string;
@@ -485,11 +485,11 @@ export async function auditPauseEventsWithRhid(
             ? `só registrou saída no ponto às ${pOut.time} (${formatDurationPtBr(exitGapSec)} depois)`
             : `registrou saída no ponto às ${pOut.time} (${formatDurationPtBr(exitGapSec)} antes de pausar no ramal)`;
         const msg = [
-          `🐍 ALERTA — DIVERGÊNCIA NA SAÍDA DE PAUSA (> 2 min)`,
+          `🐍 ALERTA — DIVERGÊNCIA NA SAÍDA DE PAUSA (> 5 min)`,
           `• Operador: ${ev.operator_name} (${ev.pause_name})`,
           `• Pausa iniciada no ramal (TV): ${startBrtStr}`,
           `• Ponto RHiD: ${direction}`,
-          `• Tolerância permitida: 2 min`,
+          `• Tolerância permitida: 5 min`,
           `CC: @Yuri @Zenaide @Fernanda @Jannekeli`,
         ].join("\n");
         const ok = await sendVoldemortAlert(supabase, msg);
@@ -506,19 +506,19 @@ export async function auditPauseEventsWithRhid(
             : "";
         const msg = liveReturnViolation
           ? [
-              `🐍 ALERTA AO VIVO — VOLTOU NO PONTO, MAS SEGUE EM PAUSA (> 2 min)`,
+              `🐍 ALERTA AO VIVO — VOLTOU NO PONTO, MAS SEGUE EM PAUSA (> 5 min)`,
               `• Operador: ${ev.operator_name} (${ev.pause_name})`,
               `• Ponto de volta registrado (RHiD): ${pIn.time}`,
               `• Situação atual: AINDA EM PAUSA no ramal (+${formatDurationPtBr(returnGapSec)} desde a batida!)`,
-              `• Tolerância permitida: 2 min`,
+              `• Tolerância permitida: 5 min`,
               `CC: @Yuri @Zenaide @Fernanda @Jannekeli`,
             ].join("\n")
           : [
-              `🐍 ALERTA — DIVERGÊNCIA NA VOLTA PARA A CABINE (> 2 min)`,
+              `🐍 ALERTA — DIVERGÊNCIA NA VOLTA PARA A CABINE (> 5 min)`,
               `• Operador: ${ev.operator_name} (${ev.pause_name})`,
               `• Ponto de volta (RHiD): ${pIn.time}`,
               `• Retirou a pausa no ramal (TV): ${endBrtStr} (${returnGapSec > 0 ? `+${formatDurationPtBr(returnGapSec)} depois` : `${formatDurationPtBr(returnGapSec)} antes`})${extraLine}`,
-              `• Tolerância permitida: 2 min`,
+              `• Tolerância permitida: 5 min`,
               `CC: @Yuri @Zenaide @Fernanda @Jannekeli`,
             ].join("\n");
         const ok = await sendVoldemortAlert(supabase, msg);
@@ -675,7 +675,7 @@ export async function getPauseAuditReport(
   return {
     selectedDate: dateIso,
     todayIso,
-    toleranceMinutes: 2,
+    toleranceMinutes: 5,
     syncedAt: new Date().toISOString(),
     rhidConfigured: isRhidConfigured(),
     rhidError,
