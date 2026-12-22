@@ -65,6 +65,7 @@ export async function PUT(request: NextRequest) {
   try {
     const body = (await request.json()) as {
       enabled?: boolean;
+      deliveryMode?: "dm" | "channel" | "both";
       botToken?: string;
       clearBotToken?: boolean;
       webhookUrl?: string;
@@ -78,12 +79,14 @@ export async function PUT(request: NextRequest) {
       alert9minEnabled?: boolean;
       alertQueueEnabled?: boolean;
       alertRechamadoEnabled?: boolean;
+      alertPauseOverrunEnabled?: boolean;
       alertPauseAuditEnabled?: boolean;
       alertDailyMapEnabled?: boolean;
       queueMinWaiting?: number;
       queueCooldownMin?: number;
       talkWarnMin?: number;
       talkCritMin?: number;
+      pauseOverrunGraceMin?: number;
       operatorLinks?: DiscordOperatorLink[];
     };
 
@@ -109,9 +112,15 @@ export async function PUT(request: NextRequest) {
         ? body.webhookUrl.trim()
         : existing?.webhook_url ?? null;
 
+    const deliveryMode =
+      body.deliveryMode === "channel" || body.deliveryMode === "both"
+        ? body.deliveryMode
+        : "dm";
+
     const payload = {
       id: "default",
       enabled: Boolean(body.enabled),
+      delivery_mode: deliveryMode,
       bot_token: nextBotToken,
       webhook_url: nextWebhookUrl,
       default_channel_id: (body.defaultChannelId || "").trim() || null,
@@ -123,12 +132,17 @@ export async function PUT(request: NextRequest) {
       alert_9min_enabled: body.alert9minEnabled !== false,
       alert_queue_enabled: body.alertQueueEnabled !== false,
       alert_rechamado_enabled: body.alertRechamadoEnabled !== false,
+      alert_pause_overrun_enabled: body.alertPauseOverrunEnabled !== false,
       alert_pause_audit_enabled: body.alertPauseAuditEnabled !== false,
       alert_daily_map_enabled: body.alertDailyMapEnabled !== false,
       queue_min_waiting: Math.max(1, Math.min(20, Number(body.queueMinWaiting ?? 1))),
       queue_cooldown_min: Math.max(1, Math.min(60, Number(body.queueCooldownMin ?? 5))),
       talk_warn_min: Math.max(1, Math.min(30, Number(body.talkWarnMin ?? 7))),
       talk_crit_min: Math.max(2, Math.min(60, Number(body.talkCritMin ?? 9))),
+      pause_overrun_grace_min: Math.max(
+        0,
+        Math.min(15, Number(body.pauseOverrunGraceMin ?? 1))
+      ),
       updated_at: new Date().toISOString(),
     };
 

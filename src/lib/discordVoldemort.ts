@@ -7,6 +7,7 @@ import {
   type DiscordAlertType,
   type DiscordBotConfigPublic,
   type DiscordDashboardResponse,
+  type DiscordDeliveryMode,
   type DiscordManagerLink,
   type DiscordOperatorLink,
 } from "@/types/discord";
@@ -23,14 +24,18 @@ const COLORS: Record<DiscordAlertType | "emerald", number> = {
   talk_9m: 0xdc2626, // vermelho crítico (9+ min)
   queue: 0xd97706, // âmbar (fila)
   rechamado: 0x7c3aed, // roxo (rechamado em linha)
+  pause_overrun: 0xe11d48, // rosa-crimson (estouro de pausa)
   pause_audit: 0x059669, // verde Sonserina
   daily_map: 0x0d9488, // teal executivo
   test: 0x10b981, // esmeralda vivo
   emerald: 0x059669,
 };
 
+const dmChannelCache = new Map<string, string>();
+
 export interface DiscordBotConfigInternal {
   enabled: boolean;
+  deliveryMode: DiscordDeliveryMode;
   botToken: string | null;
   webhookUrl: string | null;
   defaultChannelId: string;
@@ -42,18 +47,21 @@ export interface DiscordBotConfigInternal {
   alert9minEnabled: boolean;
   alertQueueEnabled: boolean;
   alertRechamadoEnabled: boolean;
+  alertPauseOverrunEnabled: boolean;
   alertPauseAuditEnabled: boolean;
   alertDailyMapEnabled: boolean;
   queueMinWaiting: number;
   queueCooldownMin: number;
   talkWarnMin: number;
   talkCritMin: number;
+  pauseOverrunGraceMin: number;
   updatedAt: string | null;
 }
 
 interface RawConfigRow {
   id: string;
   enabled: boolean;
+  delivery_mode?: string | null;
   bot_token: string | null;
   webhook_url: string | null;
   default_channel_id: string | null;
@@ -65,12 +73,14 @@ interface RawConfigRow {
   alert_9min_enabled: boolean;
   alert_queue_enabled: boolean;
   alert_rechamado_enabled: boolean;
+  alert_pause_overrun_enabled?: boolean | null;
   alert_pause_audit_enabled: boolean;
   alert_daily_map_enabled: boolean;
   queue_min_waiting: number;
   queue_cooldown_min: number;
   talk_warn_min: number;
   talk_crit_min: number;
+  pause_overrun_grace_min?: number | null;
   updated_at: string | null;
 }
 
@@ -167,8 +177,13 @@ export async function loadDiscordConfig(
   const envWebhook = process.env.DISCORD_WEBHOOK_URL?.trim() || null;
   const envChannel = process.env.DISCORD_DEFAULT_CHANNEL_ID?.trim() || "";
 
+  const rawMode = String(row?.delivery_mode || "dm").toLowerCase();
+  const deliveryMode: DiscordDeliveryMode =
+    rawMode === "channel" || rawMode === "both" ? rawMode : "dm";
+
   return {
     enabled: Boolean(row?.enabled ?? false),
+    deliveryMode,
     botToken: (row?.bot_token || "").trim() || envToken,
     webhookUrl: (row?.webhook_url || "").trim() || envWebhook,
     defaultChannelId: (row?.default_channel_id || "").trim() || envChannel,
@@ -180,12 +195,14 @@ export async function loadDiscordConfig(
     alert9minEnabled: row?.alert_9min_enabled ?? true,
     alertQueueEnabled: row?.alert_queue_enabled ?? true,
     alertRechamadoEnabled: row?.alert_rechamado_enabled ?? true,
+    alertPauseOverrunEnabled: row?.alert_pause_overrun_enabled ?? true,
     alertPauseAuditEnabled: row?.alert_pause_audit_enabled ?? true,
     alertDailyMapEnabled: row?.alert_daily_map_enabled ?? true,
     queueMinWaiting: Math.max(1, Number(row?.queue_min_waiting ?? 1)),
     queueCooldownMin: Math.max(1, Number(row?.queue_cooldown_min ?? 5)),
     talkWarnMin: Math.max(1, Number(row?.talk_warn_min ?? 7)),
     talkCritMin: Math.max(2, Number(row?.talk_crit_min ?? 9)),
+    pauseOverrunGraceMin: Math.max(0, Number(row?.pause_overrun_grace_min ?? 1)),
     updatedAt: row?.updated_at ?? null,
   };
 }
@@ -195,6 +212,7 @@ export function toPublicDiscordConfig(
 ): DiscordBotConfigPublic {
   return {
     enabled: cfg.enabled,
+    deliveryMode: cfg.deliveryMode,
     hasBotToken: Boolean(cfg.botToken),
     botTokenHint: maskSecret(cfg.botToken),
     hasWebhookUrl: Boolean(cfg.webhookUrl),
@@ -208,12 +226,14 @@ export function toPublicDiscordConfig(
     alert9minEnabled: cfg.alert9minEnabled,
     alertQueueEnabled: cfg.alertQueueEnabled,
     alertRechamadoEnabled: cfg.alertRechamadoEnabled,
+    alertPauseOverrunEnabled: cfg.alertPauseOverrunEnabled,
     alertPauseAuditEnabled: cfg.alertPauseAuditEnabled,
     alertDailyMapEnabled: cfg.alertDailyMapEnabled,
     queueMinWaiting: cfg.queueMinWaiting,
     queueCooldownMin: cfg.queueCooldownMin,
     talkWarnMin: cfg.talkWarnMin,
     talkCritMin: cfg.talkCritMin,
+    pauseOverrunGraceMin: cfg.pauseOverrunGraceMin,
     updatedAt: cfg.updatedAt,
   };
 }
@@ -273,7 +293,10 @@ function resolveChannelForType(
   cfg: DiscordBotConfigInternal,
   alertType: DiscordAlertType
 ): string {
-  if (alertType === "pause_audit" && isValidSnowflake(cfg.pauseChannelId)) {
+  if (
+    (alertType === "pause_audit" || alertType === "pause_overrun") &&
+    isValidSnowflake(cfg.pauseChannelId)
+  ) {
     return cfg.pauseChannelId.trim();
   }
   if (
@@ -288,14 +311,111 @@ function resolveChannelForType(
   return cfg.defaultChannelId.trim();
 }
 
+function getValidManagerRecipientIds(cfg: DiscordBotConfigInternal): string[] {
+  return Array.from(
+    new Set(
+      cfg.managerDiscordIds
+        .map((m) => m.discordUserId.trim())
+        .filter((id) => isValidSnowflake(id))
+    )
+  );
+}
+
 function hasAnyTransport(
   cfg: DiscordBotConfigInternal,
   channelId: string
 ): boolean {
-  return Boolean(
-    (cfg.botToken && isValidSnowflake(channelId)) ||
-      (cfg.webhookUrl && cfg.webhookUrl.startsWith("https://"))
-  );
+  const canDm =
+    (cfg.deliveryMode === "dm" || cfg.deliveryMode === "both") &&
+    Boolean(cfg.botToken) &&
+    getValidManagerRecipientIds(cfg).length > 0;
+  const canChannel =
+    (cfg.deliveryMode === "channel" || cfg.deliveryMode === "both") &&
+    Boolean(
+      (cfg.botToken && isValidSnowflake(channelId)) ||
+        (cfg.webhookUrl && cfg.webhookUrl.startsWith("https://"))
+    );
+  return canDm || canChannel;
+}
+
+async function openDiscordDmChannel(
+  botToken: string,
+  recipientUserId: string
+): Promise<{ ok: boolean; channelId: string | null; error: string | null }> {
+  const cached = dmChannelCache.get(recipientUserId);
+  if (cached) return { ok: true, channelId: cached, error: null };
+
+  try {
+    const res = await fetch(`${DISCORD_API_BASE}/users/@me/channels`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bot ${botToken}`,
+        "User-Agent": "MapaDoMarotoOps-Voldemort (https://escala-pit-stop.vercel.app, 1.0)",
+      },
+      body: JSON.stringify({ recipient_id: recipientUserId }),
+      signal: AbortSignal.timeout(10000),
+    });
+    const txt = await res.text();
+    if (!res.ok) {
+      return {
+        ok: false,
+        channelId: null,
+        error: `Falha ao abrir DM para ${recipientUserId} (HTTP ${res.status}): ${txt.slice(0, 180)}`,
+      };
+    }
+    const json = JSON.parse(txt) as { id?: string };
+    if (!json.id) {
+      return { ok: false, channelId: null, error: "Discord não retornou ID da DM." };
+    }
+    dmChannelCache.set(recipientUserId, String(json.id));
+    return { ok: true, channelId: String(json.id), error: null };
+  } catch (err) {
+    return {
+      ok: false,
+      channelId: null,
+      error: err instanceof Error ? err.message : "Erro ao abrir canal DM no Discord.",
+    };
+  }
+}
+
+function getPauseLimitInfo(
+  pauseName: string | null | undefined,
+  graceMin: number
+): { nominalMin: number; triggerSec: number; label: string } {
+  const norm = String(pauseName || "")
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .trim();
+
+  if (norm.includes("20") || norm.includes("lanche") || norm.includes("intervalo")) {
+    return {
+      nominalMin: 20,
+      triggerSec: (20 + graceMin) * 60,
+      label: pauseName || "Lanche (20m)",
+    };
+  }
+  if (norm.includes("15") || norm.includes("estag")) {
+    return {
+      nominalMin: 15,
+      triggerSec: (15 + graceMin) * 60,
+      label: pauseName || "Pausa 15m",
+    };
+  }
+  if (norm.includes("10")) {
+    return {
+      nominalMin: 10,
+      triggerSec: (10 + graceMin) * 60,
+      label: pauseName || "Pausa 10m",
+    };
+  }
+  // Banheiro / Água / extra: limite padrão 7 min + tolerância
+  return {
+    nominalMin: 7,
+    triggerSec: (7 + graceMin) * 60,
+    label: pauseName || "Pausa Extra",
+  };
 }
 
 function buildActionButtons(options: {
@@ -330,6 +450,61 @@ function buildActionButtons(options: {
   return [{ type: 1, components: buttons.slice(0, 5) }];
 }
 
+async function postToDiscordBotChannel(params: {
+  botToken: string;
+  targetChannelId: string;
+  content?: string;
+  embed: DiscordEmbed;
+  buttons?: Array<{ type: 1; components: DiscordButton[] }>;
+}): Promise<{ ok: boolean; messageId: string | null; error: string | null }> {
+  const { botToken, targetChannelId, content, embed, buttons } = params;
+  try {
+    const payload: Record<string, unknown> = {
+      embeds: [embed],
+    };
+    if (content && content.trim()) payload.content = content.trim();
+    if (buttons && buttons.length > 0) payload.components = buttons;
+
+    const res = await fetch(`${DISCORD_API_BASE}/channels/${targetChannelId}/messages`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bot ${botToken}`,
+        "User-Agent": "MapaDoMarotoOps-Voldemort (https://escala-pit-stop.vercel.app, 1.0)",
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(10000),
+    });
+
+    const txt = await res.text();
+    if (!res.ok) {
+      const friendlyHint =
+        txt.includes("50007")
+          ? " (Verifique se você divide pelo menos 1 servidor com o bot e permite DMs de membros do servidor.)"
+          : "";
+      return {
+        ok: false,
+        messageId: null,
+        error: `Discord API HTTP ${res.status}${friendlyHint}: ${txt.slice(0, 220)}`,
+      };
+    }
+    let messageId: string | null = null;
+    try {
+      const json = JSON.parse(txt) as { id?: string };
+      if (json.id) messageId = String(json.id);
+    } catch {
+      // ignore parse failure
+    }
+    return { ok: true, messageId, error: null };
+  } catch (err) {
+    return {
+      ok: false,
+      messageId: null,
+      error: err instanceof Error ? err.message : "Erro de rede ao enviar via Bot Token.",
+    };
+  }
+}
+
 export async function sendDiscordMessage(params: {
   cfg: DiscordBotConfigInternal;
   channelId: string;
@@ -347,98 +522,100 @@ export async function sendDiscordMessage(params: {
     timestamp: embed.timestamp || new Date().toISOString(),
   };
 
-  // Prefer Bot Token REST API (supports clickable link buttons!)
-  if (cfg.botToken && isValidSnowflake(channelId)) {
-    try {
-      const payload: Record<string, unknown> = {
-        embeds: [finalEmbed],
-      };
-      if (content && content.trim()) payload.content = content.trim();
-      if (buttons && buttons.length > 0) payload.components = buttons;
+  let anyOk = false;
+  let lastMessageId: string | null = null;
+  const errors: string[] = [];
 
-      const res = await fetch(`${DISCORD_API_BASE}/channels/${channelId}/messages`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bot ${cfg.botToken}`,
-          "User-Agent": "MapaDoMarotoOps-Voldemort (https://escala-pit-stop.vercel.app, 1.0)",
-        },
-        body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(10000),
+  // 1) Envio no PRIVADO (DM) para cada destinatário configurado (Yuri, etc.)
+  if ((cfg.deliveryMode === "dm" || cfg.deliveryMode === "both") && cfg.botToken) {
+    const recipients = getValidManagerRecipientIds(cfg);
+    for (const userId of recipients) {
+      const dm = await openDiscordDmChannel(cfg.botToken, userId);
+      if (!dm.ok || !dm.channelId) {
+        errors.push(dm.error || `Erro ao abrir DM para ${userId}`);
+        continue;
+      }
+      const dmSend = await postToDiscordBotChannel({
+        botToken: cfg.botToken,
+        targetChannelId: dm.channelId,
+        // No privado não precisa poluir com @ping
+        embed: finalEmbed,
+        buttons,
       });
-
-      const txt = await res.text();
-      if (!res.ok) {
-        return {
-          ok: false,
-          messageId: null,
-          error: `Discord API HTTP ${res.status}: ${txt.slice(0, 240)}`,
-        };
+      if (dmSend.ok) {
+        anyOk = true;
+        lastMessageId = dmSend.messageId;
+      } else if (dmSend.error) {
+        errors.push(dmSend.error);
       }
-      let messageId: string | null = null;
-      try {
-        const json = JSON.parse(txt) as { id?: string };
-        if (json.id) messageId = String(json.id);
-      } catch {
-        // ignore parse failure
-      }
-      return { ok: true, messageId, error: null };
-    } catch (err) {
-      return {
-        ok: false,
-        messageId: null,
-        error: err instanceof Error ? err.message : "Erro de rede ao enviar via Bot Token.",
-      };
     }
   }
 
-  // Fallback: Discord Webhook (no clickable button components for non-app webhooks)
-  if (cfg.webhookUrl && cfg.webhookUrl.startsWith("https://")) {
-    try {
-      const webhookUrlWithWait = cfg.webhookUrl.includes("?")
-        ? `${cfg.webhookUrl}&wait=true`
-        : `${cfg.webhookUrl}?wait=true`;
-      const payload: Record<string, unknown> = {
-        username: "Lord Voldemort",
-        embeds: [finalEmbed],
-      };
-      if (content && content.trim()) payload.content = content.trim();
-
-      const res = await fetch(webhookUrlWithWait, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(10000),
+  // 2) Envio em Canal no Servidor (se modo "channel" ou "both")
+  if (cfg.deliveryMode === "channel" || cfg.deliveryMode === "both") {
+    if (cfg.botToken && isValidSnowflake(channelId)) {
+      const chSend = await postToDiscordBotChannel({
+        botToken: cfg.botToken,
+        targetChannelId: channelId,
+        content,
+        embed: finalEmbed,
+        buttons,
       });
-      const txt = await res.text();
-      if (!res.ok) {
-        return {
-          ok: false,
-          messageId: null,
-          error: `Webhook HTTP ${res.status}: ${txt.slice(0, 240)}`,
-        };
+      if (chSend.ok) {
+        anyOk = true;
+        lastMessageId = chSend.messageId;
+      } else if (chSend.error) {
+        errors.push(chSend.error);
       }
-      let messageId: string | null = null;
+    } else if (cfg.webhookUrl && cfg.webhookUrl.startsWith("https://")) {
       try {
-        const json = JSON.parse(txt) as { id?: string };
-        if (json.id) messageId = String(json.id);
-      } catch {
-        // ignore
+        const webhookUrlWithWait = cfg.webhookUrl.includes("?")
+          ? `${cfg.webhookUrl}&wait=true`
+          : `${cfg.webhookUrl}?wait=true`;
+        const payload: Record<string, unknown> = {
+          username: "Lord Voldemort",
+          embeds: [finalEmbed],
+        };
+        if (content && content.trim()) payload.content = content.trim();
+
+        const res = await fetch(webhookUrlWithWait, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(10000),
+        });
+        const txt = await res.text();
+        if (!res.ok) {
+          errors.push(`Webhook HTTP ${res.status}: ${txt.slice(0, 220)}`);
+        } else {
+          anyOk = true;
+          try {
+            const json = JSON.parse(txt) as { id?: string };
+            if (json.id) lastMessageId = String(json.id);
+          } catch {
+            // ignore
+          }
+        }
+      } catch (err) {
+        errors.push(err instanceof Error ? err.message : "Erro de rede ao enviar via Webhook.");
       }
-      return { ok: true, messageId, error: null };
-    } catch (err) {
-      return {
-        ok: false,
-        messageId: null,
-        error: err instanceof Error ? err.message : "Erro de rede ao enviar via Webhook.",
-      };
     }
+  }
+
+  if (anyOk) {
+    return {
+      ok: true,
+      messageId: lastMessageId,
+      error: errors.length > 0 ? errors.join(" | ").slice(0, 300) : null,
+    };
   }
 
   return {
     ok: false,
     messageId: null,
-    error: "Configure Bot Token + Channel ID (recomendado) ou uma Webhook URL.",
+    error:
+      errors.join(" | ").slice(0, 300) ||
+      "Configure o Bot Token + seu Discord User ID (modo Privado/DM) ou Canal/Webhook.",
   };
 }
 
@@ -882,6 +1059,54 @@ export async function evaluateAndDispatchDiscordAlerts(
     }
   }
 
+  // 3b) Estouro de Pausas AO VIVO (10m / 20m / 15m / Banheiro)
+  if (cfg.alertPauseOverrunEnabled) {
+    for (const op of live.telephony.operators) {
+      if (op.status !== "paused" || !op.pauseStartedAt) continue;
+      const startMs = Date.parse(op.pauseStartedAt);
+      if (!Number.isFinite(startMs)) continue;
+      const elapsedSec = Math.max(0, Math.round((nowMs - startMs) / 1000));
+      const limit = getPauseLimitInfo(op.pauseName, cfg.pauseOverrunGraceMin);
+      if (elapsedSec < limit.triggerSec) continue;
+
+      const overSec = Math.max(0, elapsedSec - limit.nominalMin * 60);
+      const startBrt = new Intl.DateTimeFormat("pt-BR", {
+        timeZone: "America/Sao_Paulo",
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+        hour12: false,
+      }).format(new Date(startMs));
+
+      const opLink = matchDiscordOperatorLink(op.name, linksMap);
+      const res = await claimAndSendAlert({
+        supabase,
+        cfg,
+        snapshotDate: clock.dateIso,
+        dedupKey: `pause_overrun:${clock.dateIso}:${op.normalizedKey}:${op.pauseStartedAt}`,
+        alertType: "pause_overrun",
+        severity: "critical",
+        title: `⏰ ESTOURO DE PAUSA — ${op.name}`,
+        summary: `${op.name} estourou ${limit.label}: ${formatMmSs(elapsedSec)} (+${formatMmSs(overSec)} além do limite de ${limit.nominalMin}m).`,
+        operatorName: op.name,
+        operatorLink: opLink,
+        embed: {
+          title: `⏰ ESTOURO DE PAUSA — ${op.name}`,
+          description: `Operador ultrapassou o tempo permitido em **${limit.label}**.`,
+          color: COLORS.pause_overrun,
+          fields: [
+            { name: "Operador", value: `**${op.name}**`, inline: true },
+            { name: "Tempo Atual", value: `**${formatMmSs(elapsedSec)}** (+${formatMmSs(overSec)})`, inline: true },
+            { name: "Limite / Início", value: `${limit.nominalMin} min · ${startBrt}`, inline: true },
+            { name: "Pausas Hoje", value: String(op.pausesToday), inline: true },
+          ],
+        },
+      });
+      if (res.sent) sentCount += 1;
+      else if (res.skipped) skippedCount += 1;
+    }
+  }
+
   // 4) Mapa do Dia (Checkpoints 12:00, 15:00 e 18:30 BRT + Abandono Alto >= 18%)
   if (cfg.alertDailyMapEnabled) {
     const hm = clock.hour * 60 + clock.minute;
@@ -980,7 +1205,10 @@ export async function sendVoldemortDiscordTest(
   if (!hasAnyTransport(cfg, ch)) {
     return {
       ok: false,
-      error: "Configure o Bot Token + Channel ID (ou Webhook URL) antes de testar.",
+      error:
+        cfg.deliveryMode === "dm"
+          ? "Configure o Bot Token e o seu Discord User ID (em Destinatários no Privado) antes de testar."
+          : "Configure o Bot Token + Channel ID (ou Webhook URL) antes de testar.",
     };
   }
   const clock = getBrtClockInfo();
@@ -1014,6 +1242,7 @@ export async function sendVoldemortDiscordTest(
           value: [
             cfg.alert7minEnabled ? `✅ Telefone Vermelho (${cfg.talkWarnMin}m)` : "⏸️ 7m",
             cfg.alert9minEnabled ? `✅ Crítico (${cfg.talkCritMin}m+)` : "⏸️ 9m",
+            cfg.alertPauseOverrunEnabled ? `✅ Estouro de Pausas (+${cfg.pauseOverrunGraceMin}m)` : "⏸️ Estouro de Pausas",
             cfg.alertQueueEnabled ? `✅ Fila (≥${cfg.queueMinWaiting})` : "⏸️ Fila",
             cfg.alertRechamadoEnabled ? "✅ Rechamados em linha" : "⏸️ Rechamados",
             cfg.alertPauseAuditEnabled ? "✅ Pausa × Ponto (>5m)" : "⏸️ Pausa × Ponto",
@@ -1072,6 +1301,7 @@ export async function getDiscordDashboard(
       talk9m: todayLogs.filter((l) => l.alertType === "talk_9m" && l.status === "sent").length,
       queue: todayLogs.filter((l) => l.alertType === "queue" && l.status === "sent").length,
       rechamado: todayLogs.filter((l) => l.alertType === "rechamado" && l.status === "sent").length,
+      pauseOverrun: todayLogs.filter((l) => l.alertType === "pause_overrun" && l.status === "sent").length,
       pauseAudit: todayLogs.filter((l) => l.alertType === "pause_audit" && l.status === "sent").length,
     },
   };

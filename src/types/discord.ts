@@ -6,11 +6,14 @@ Qualquer desvio, atraso ou possível infração não passará despercebida — e
 
 Evite ter seu nome convocado. 🐍`;
 
+export type DiscordDeliveryMode = "dm" | "channel" | "both";
+
 export type DiscordAlertType =
   | "talk_7m"
   | "talk_9m"
   | "queue"
   | "rechamado"
+  | "pause_overrun"
   | "pause_audit"
   | "daily_map"
   | "test";
@@ -32,6 +35,7 @@ export interface DiscordOperatorLink {
 
 export interface DiscordBotConfigPublic {
   enabled: boolean;
+  deliveryMode: DiscordDeliveryMode;
   hasBotToken: boolean;
   botTokenHint: string | null;
   hasWebhookUrl: boolean;
@@ -45,12 +49,14 @@ export interface DiscordBotConfigPublic {
   alert9minEnabled: boolean;
   alertQueueEnabled: boolean;
   alertRechamadoEnabled: boolean;
+  alertPauseOverrunEnabled: boolean;
   alertPauseAuditEnabled: boolean;
   alertDailyMapEnabled: boolean;
   queueMinWaiting: number;
   queueCooldownMin: number;
   talkWarnMin: number;
   talkCritMin: number;
+  pauseOverrunGraceMin: number;
   updatedAt: string | null;
 }
 
@@ -82,6 +88,7 @@ export interface DiscordDashboardResponse {
     talk9m: number;
     queue: number;
     rechamado: number;
+    pauseOverrun: number;
     pauseAudit: number;
   };
 }

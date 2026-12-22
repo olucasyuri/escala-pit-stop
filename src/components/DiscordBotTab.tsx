@@ -20,6 +20,7 @@ import {
   VOLDEMORT_BOT_DESCRIPTION,
   type DiscordAlertType,
   type DiscordDashboardResponse,
+  type DiscordDeliveryMode,
   type DiscordManagerLink,
   type DiscordOperatorLink,
 } from "@/types/discord";
@@ -75,6 +76,10 @@ const ALERT_TYPE_META: Record<
     label: "Rechamado",
     cls: "bg-purple-100 text-purple-800 border-purple-200",
   },
+  pause_overrun: {
+    label: "Estouro Pausa",
+    cls: "bg-rose-100 text-rose-900 border-rose-300",
+  },
   pause_audit: {
     label: "Pausa × Ponto",
     cls: "bg-emerald-100 text-emerald-800 border-emerald-200",
@@ -99,6 +104,7 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
 
   // Editable form state
   const [enabled, setEnabled] = useState(false);
+  const [deliveryMode, setDeliveryMode] = useState<DiscordDeliveryMode>("dm");
   const [botToken, setBotToken] = useState("");
   const [webhookUrl, setWebhookUrl] = useState("");
   const [defaultChannelId, setDefaultChannelId] = useState("");
@@ -110,12 +116,14 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
   const [alert9min, setAlert9min] = useState(true);
   const [alertQueue, setAlertQueue] = useState(true);
   const [alertRechamado, setAlertRechamado] = useState(true);
+  const [alertPauseOverrun, setAlertPauseOverrun] = useState(true);
   const [alertPauseAudit, setAlertPauseAudit] = useState(true);
   const [alertDailyMap, setAlertDailyMap] = useState(true);
   const [queueMinWaiting, setQueueMinWaiting] = useState(1);
   const [queueCooldownMin, setQueueCooldownMin] = useState(5);
   const [talkWarnMin, setTalkWarnMin] = useState(7);
   const [talkCritMin, setTalkCritMin] = useState(9);
+  const [pauseOverrunGraceMin, setPauseOverrunGraceMin] = useState(1);
   const [opLinksDraft, setOpLinksDraft] = useState<Record<string, DiscordOperatorLink>>({});
 
   const activeAgents = useMemo(
@@ -130,6 +138,7 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
     (d: DiscordDashboardResponse) => {
       setData(d);
       setEnabled(d.config.enabled);
+      setDeliveryMode(d.config.deliveryMode || "dm");
       setDefaultChannelId(d.config.defaultChannelId);
       setPauseChannelId(d.config.pauseChannelId);
       setQueueChannelId(d.config.queueChannelId);
@@ -137,23 +146,20 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
       setManagers(
         d.config.managerDiscordIds.length > 0
           ? d.config.managerDiscordIds
-          : [
-              { name: "Yuri", discordUserId: "" },
-              { name: "Zenaide", discordUserId: "" },
-              { name: "Fernanda", discordUserId: "" },
-              { name: "Jannekeli", discordUserId: "" },
-            ]
+          : [{ name: "Yuri", discordUserId: "" }]
       );
       setAlert7min(d.config.alert7minEnabled);
       setAlert9min(d.config.alert9minEnabled);
       setAlertQueue(d.config.alertQueueEnabled);
       setAlertRechamado(d.config.alertRechamadoEnabled);
+      setAlertPauseOverrun(d.config.alertPauseOverrunEnabled);
       setAlertPauseAudit(d.config.alertPauseAuditEnabled);
       setAlertDailyMap(d.config.alertDailyMapEnabled);
       setQueueMinWaiting(d.config.queueMinWaiting);
       setQueueCooldownMin(d.config.queueCooldownMin);
       setTalkWarnMin(d.config.talkWarnMin);
       setTalkCritMin(d.config.talkCritMin);
+      setPauseOverrunGraceMin(d.config.pauseOverrunGraceMin);
 
       const map: Record<string, DiscordOperatorLink> = {};
       for (const link of d.operatorLinks) {
@@ -207,6 +213,7 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           enabled,
+          deliveryMode,
           botToken: botToken.trim() || undefined,
           webhookUrl: webhookUrl.trim() || undefined,
           defaultChannelId,
@@ -218,12 +225,14 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
           alert9minEnabled: alert9min,
           alertQueueEnabled: alertQueue,
           alertRechamadoEnabled: alertRechamado,
+          alertPauseOverrunEnabled: alertPauseOverrun,
           alertPauseAuditEnabled: alertPauseAudit,
           alertDailyMapEnabled: alertDailyMap,
           queueMinWaiting,
           queueCooldownMin,
           talkWarnMin,
           talkCritMin,
+          pauseOverrunGraceMin,
           operatorLinks: Object.values(opLinksDraft),
         }),
       });
@@ -422,28 +431,29 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
               >
                 discord.com/developers/applications
               </a>{" "}
-              → <em>New Application</em> → nome <strong>Lord Voldemort</strong> → cole a descrição oficial e suba o avatar.
+              → <em>New Application</em> → nome <strong>Lord Voldemort</strong> → cole a descrição oficial.
             </li>
             <li className="rounded-xl border border-indigo-200 bg-white p-3">
-              <strong className="block text-indigo-900">2. Pegar Token e Convidar</strong>
-              Em <em>Bot</em> → clique em <em>Reset Token</em> e copie o token. Em <em>OAuth2 → URL Generator</em> marque <strong>bot</strong> + <strong>Send Messages</strong> + <strong>Embed Links</strong> e convide para o seu servidor.
+              <strong className="block text-indigo-900">2. Pegar Token &amp; Autorizar DM</strong>
+              Em <em>Bot</em> → <em>Reset Token</em> e copie. Em <em>OAuth2 → URL Generator</em> marque <strong>bot</strong> e convide para qualquer servidor onde você esteja (pode ser um servidor só seu — o Discord exige dividir 1 servidor para enviar DM no privado!).
             </li>
             <li className="rounded-xl border border-indigo-200 bg-white p-3">
-              <strong className="block text-indigo-900">3. Copiar IDs e Ativar</strong>
-              No Discord, ative <em>Configurações → Avançado → Modo Desenvolvedor</em>. Clique com o botão direito no canal (e em cada pessoa) → <strong>Copiar ID</strong>. Cole abaixo, marque <strong>Ativo</strong> e salve!
+              <strong className="block text-indigo-900">3. Seu User ID &amp; Ativar</strong>
+              No Discord, ative <em>Modo Desenvolvedor</em> → clique no seu perfil → <strong>Copiar ID do Usuário</strong>. Cole em <strong>Destinatários no Privado (DM)</strong> abaixo, marque <strong>Ativo</strong>, salve e clique em <strong>Testar no Discord</strong>!
             </li>
           </ol>
         </section>
       )}
 
       {/* KPIs de Hoje */}
-      <section className="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-6">
+      <section className="grid grid-cols-2 gap-3 sm:grid-cols-4 xl:grid-cols-7">
         {[
           ["Enviados Hoje", data?.todayStats.sent ?? 0, "text-emerald-700"],
           ["7m Vermelho", data?.todayStats.talk7m ?? 0, "text-orange-700"],
           ["9m Crítico", data?.todayStats.talk9m ?? 0, "text-rose-700"],
-          ["Fila", data?.todayStats.queue ?? 0, "text-amber-700"],
+          ["Estouro Pausa", data?.todayStats.pauseOverrun ?? 0, "text-rose-800"],
           ["Rechamados", data?.todayStats.rechamado ?? 0, "text-purple-700"],
+          ["Fila", data?.todayStats.queue ?? 0, "text-amber-700"],
           ["Pausa × Ponto", data?.todayStats.pauseAudit ?? 0, "text-emerald-800"],
         ].map(([label, val, cls]) => (
           <div key={String(label)} className="rounded-2xl border border-slate-200 bg-white p-3.5 shadow-sm">
@@ -505,7 +515,39 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
 
                 <div>
                   <label className="mb-1 block text-[11px] font-bold text-slate-700">
-                    Bot Token (Recomendado — libera botões clicáveis){" "}
+                    Onde o Lord Voldemort envia os avisos?
+                  </label>
+                  <div className="grid grid-cols-3 gap-1.5 rounded-lg border border-slate-200 bg-white p-1">
+                    {(
+                      [
+                        ["dm", "Privado (DM)"],
+                        ["channel", "Servidor"],
+                        ["both", "DM + Servidor"],
+                      ] as Array<[DiscordDeliveryMode, string]>
+                    ).map(([mKey, mLbl]) => (
+                      <button
+                        key={mKey}
+                        type="button"
+                        disabled={!isAdmin}
+                        onClick={() => setDeliveryMode(mKey)}
+                        className={`rounded-md px-2 py-1.5 text-[11px] font-extrabold transition ${
+                          deliveryMode === mKey
+                            ? "bg-[#0d2b20] text-emerald-100 shadow-sm"
+                            : "text-slate-600 hover:bg-slate-100"
+                        }`}
+                      >
+                        {mLbl}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-[11px] font-bold text-slate-700">
+                    Bot Token{" "}
+                    <span className="font-normal text-slate-400">
+                      (obrigatório para DM privada + botões clicáveis)
+                    </span>{" "}
                     {data?.config.hasBotToken && (
                       <span className="ml-1 rounded bg-emerald-100 px-1.5 py-0.5 font-mono text-[10px] text-emerald-800">
                         Salvo: {data.config.botTokenHint}
@@ -526,81 +568,90 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
                   />
                 </div>
 
-                <div>
-                  <label className="mb-1 block text-[11px] font-bold text-slate-700">
-                    Canal Principal (Channel ID){" "}
-                    <span className="font-normal text-slate-400">obrigatório no modo Bot</span>
-                  </label>
-                  <input
-                    type="text"
-                    value={defaultChannelId}
-                    disabled={!isAdmin}
-                    onChange={(e) => setDefaultChannelId(e.target.value)}
-                    placeholder="Ex: 1234567890123456789"
-                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs"
-                  />
-                </div>
+                {(deliveryMode === "channel" || deliveryMode === "both") && (
+                  <>
+                    <div>
+                      <label className="mb-1 block text-[11px] font-bold text-slate-700">
+                        Canal Principal no Servidor (Channel ID)
+                      </label>
+                      <input
+                        type="text"
+                        value={defaultChannelId}
+                        disabled={!isAdmin}
+                        onChange={(e) => setDefaultChannelId(e.target.value)}
+                        placeholder="Ex: 1234567890123456789"
+                        className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs"
+                      />
+                    </div>
 
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                  <div>
-                    <label className="mb-1 block text-[10px] font-bold text-slate-600">
-                      Canal Pausa × Ponto (opc.)
-                    </label>
-                    <input
-                      type="text"
-                      value={pauseChannelId}
-                      disabled={!isAdmin}
-                      onChange={(e) => setPauseChannelId(e.target.value)}
-                      placeholder="Mesmo do principal"
-                      className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-[11px]"
-                    />
-                  </div>
-                  <div>
-                    <label className="mb-1 block text-[10px] font-bold text-slate-600">
-                      Canal Fila/Rechamado (opc.)
-                    </label>
-                    <input
-                      type="text"
-                      value={queueChannelId}
-                      disabled={!isAdmin}
-                      onChange={(e) => setQueueChannelId(e.target.value)}
-                      placeholder="Mesmo do principal"
-                      className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-[11px]"
-                    />
-                  </div>
-                  <div>
-                    <label className="mb-1 block text-[10px] font-bold text-slate-600">
-                      Canal Mapa do Dia (opc.)
-                    </label>
-                    <input
-                      type="text"
-                      value={summaryChannelId}
-                      disabled={!isAdmin}
-                      onChange={(e) => setSummaryChannelId(e.target.value)}
-                      placeholder="Mesmo do principal"
-                      className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-[11px]"
-                    />
-                  </div>
-                </div>
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                      <div>
+                        <label className="mb-1 block text-[10px] font-bold text-slate-600">
+                          Canal Pausa (opc.)
+                        </label>
+                        <input
+                          type="text"
+                          value={pauseChannelId}
+                          disabled={!isAdmin}
+                          onChange={(e) => setPauseChannelId(e.target.value)}
+                          placeholder="Mesmo do principal"
+                          className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-[11px]"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[10px] font-bold text-slate-600">
+                          Canal Fila/Rech. (opc.)
+                        </label>
+                        <input
+                          type="text"
+                          value={queueChannelId}
+                          disabled={!isAdmin}
+                          onChange={(e) => setQueueChannelId(e.target.value)}
+                          placeholder="Mesmo do principal"
+                          className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-[11px]"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[10px] font-bold text-slate-600">
+                          Canal Mapa (opc.)
+                        </label>
+                        <input
+                          type="text"
+                          value={summaryChannelId}
+                          disabled={!isAdmin}
+                          onChange={(e) => setSummaryChannelId(e.target.value)}
+                          placeholder="Mesmo do principal"
+                          className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-[11px]"
+                        />
+                      </div>
+                    </div>
 
-                <div>
-                  <label className="mb-1 block text-[11px] font-bold text-slate-700">
-                    Webhook URL (Opcional / Fallback){" "}
-                    {data?.config.hasWebhookUrl && (
-                      <span className="ml-1 rounded bg-sky-100 px-1.5 py-0.5 font-mono text-[10px] text-sky-800">
-                        Salvo: {data.config.webhookHint}
-                      </span>
-                    )}
-                  </label>
-                  <input
-                    type="password"
-                    value={webhookUrl}
-                    disabled={!isAdmin}
-                    onChange={(e) => setWebhookUrl(e.target.value)}
-                    placeholder="https://discord.com/api/webhooks/..."
-                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-[11px]"
-                  />
-                </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] font-bold text-slate-700">
+                        Webhook URL (Opcional / Fallback){" "}
+                        {data?.config.hasWebhookUrl && (
+                          <span className="ml-1 rounded bg-sky-100 px-1.5 py-0.5 font-mono text-[10px] text-sky-800">
+                            Salvo: {data.config.webhookHint}
+                          </span>
+                        )}
+                      </label>
+                      <input
+                        type="password"
+                        value={webhookUrl}
+                        disabled={!isAdmin}
+                        onChange={(e) => setWebhookUrl(e.target.value)}
+                        placeholder="https://discord.com/api/webhooks/..."
+                        className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-[11px]"
+                      />
+                    </div>
+                  </>
+                )}
+
+                {deliveryMode === "dm" && (
+                  <p className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-[11px] text-emerald-900">
+                    🔒 <strong>Modo Privado (DM) ativo:</strong> nenhum alerta vai para canais públicos do servidor — o Lord Voldemort manda direto no privado de quem estiver em <strong>Destinatários no Privado</strong> ao lado.
+                  </p>
+                )}
               </div>
 
               {/* Gatilhos + Gestores */}
@@ -610,11 +661,12 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
                 </p>
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                   {[
-                    ["Telefone Vermelho (7m)", alert7min, setAlert7min],
+                    ["Telefone Vermelho (7m+)", alert7min, setAlert7min],
                     ["Ligações Críticas (>9m)", alert9min, setAlert9min],
-                    ["Clientes em Fila", alertQueue, setAlertQueue],
+                    ["Estouro de Pausas (10/20/Banh.)", alertPauseOverrun, setAlertPauseOverrun],
                     ["Rechamados em Linha", alertRechamado, setAlertRechamado],
                     ["Pausa × Ponto (>5m)", alertPauseAudit, setAlertPauseAudit],
+                    ["Clientes em Fila", alertQueue, setAlertQueue],
                     ["Mapa do Dia (12h/15h/18:30)", alertDailyMap, setAlertDailyMap],
                   ].map(([lbl, checked, setter]) => (
                     <label
@@ -637,10 +689,10 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
                   ))}
                 </div>
 
-                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
                   <div>
                     <label className="block text-[10px] font-bold text-slate-600">
-                      Aviso Lig. (min)
+                      Aviso Lig. (m)
                     </label>
                     <input
                       type="number"
@@ -654,7 +706,7 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
                   </div>
                   <div>
                     <label className="block text-[10px] font-bold text-slate-600">
-                      Crítico (min)
+                      Crítico (m)
                     </label>
                     <input
                       type="number"
@@ -663,6 +715,20 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
                       value={talkCritMin}
                       disabled={!isAdmin}
                       onChange={(e) => setTalkCritMin(Number(e.target.value) || 9)}
+                      className="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-600">
+                      Estouro +(m)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={15}
+                      value={pauseOverrunGraceMin}
+                      disabled={!isAdmin}
+                      onChange={(e) => setPauseOverrunGraceMin(Math.max(0, Number(e.target.value) || 0))}
                       className="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-xs"
                     />
                   </div>
@@ -682,7 +748,7 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
                   </div>
                   <div>
                     <label className="block text-[10px] font-bold text-slate-600">
-                      Cooldown Fila (m)
+                      Cooldown (m)
                     </label>
                     <input
                       type="number"
@@ -696,11 +762,13 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
                   </div>
                 </div>
 
-                {/* Gestores para @menção */}
+                {/* Destinatários no Privado (DM) / Gestores */}
                 <div className="pt-1">
                   <div className="mb-1.5 flex items-center justify-between">
                     <span className="text-[10px] font-bold uppercase tracking-wider text-slate-600">
-                      Gestores (@menção nos alertas críticos)
+                      {deliveryMode === "dm"
+                        ? "Destinatários no Privado (DM) — seu Discord User ID"
+                        : "Gestores (DM e @menção nos alertas críticos)"}
                     </span>
                     {isAdmin && (
                       <button
