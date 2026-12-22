@@ -40,6 +40,7 @@ export type AppSectionId =
   | "overview"
   | "callcenter"
   | "hourly"
+  | "smart_planner"
   | "controldesk"
   | "holidays"
   | "telephony"

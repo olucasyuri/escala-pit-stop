@@ -96,8 +96,17 @@ const INTERN_CANDIDATES = ["07:00", "07:30", "08:00"];
 // Restrições operacionais da gestão:
 // - Fechamento 19:00 (11:48-19:00): apenas Fábio, Nanda e Marlisson
 // - Maria Fernanda: faculdade à noite (saída máxima 18:20)
-const FIXED_CLOSERS_19 = new Set(["fabio", "nanda", "marlisson"]);
-const COLLEGE_MAX_1820 = new Set(["mariafernanda"]);
+export const FIXED_CLOSERS_19 = new Set(["fabio", "nanda", "marlisson"]);
+export const COLLEGE_MAX_1820 = new Set(["mariafernanda"]);
+
+export function normalizeAgentNameKey(name: string): string {
+  return name
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/\bsoftcom\b/g, "")
+    .replace(/[^a-z0-9]/g, "");
+}
 
 function normalizeKey(name: string): string {
   return name
@@ -162,13 +171,14 @@ function computeHourlyWeightMap(hourly: TelephonyHourlyStat[]): Record<number, n
   return weights;
 }
 
-function buildOptimizedPausesForAgents(
+export function buildOptimizedPausesForAgents(
   entries: Array<{
     agentId: string;
     dailyMinutes: number;
     period: CallCenterAgent["period"];
     start: string;
     end: string;
+    priorityWeight?: number;
   }>,
   hourlyWeights: Record<number, number>,
   peakHours: Set<number>
@@ -182,6 +192,9 @@ function buildOptimizedPausesForAgents(
     const da = timeToMinutes(a.start);
     const db = timeToMinutes(b.start);
     if (da !== db) return da - db;
+    const wa = b.priorityWeight ?? 1;
+    const wb = a.priorityWeight ?? 1;
+    if (wa !== wb) return wa - wb;
     return a.agentId.localeCompare(b.agentId);
   });
 
@@ -191,12 +204,13 @@ function buildOptimizedPausesForAgents(
     kind: BlockKind;
     dur: number;
     start: number;
+    priorityWeight: number;
   }
 
   const MIN_GAP = 35;
   const info = new Map<
     string,
-    { sMin: number; eMin: number; period: CallCenterAgent["period"]; daily: number }
+    { sMin: number; eMin: number; period: CallCenterAgent["period"]; daily: number; priorityWeight: number }
   >();
   const blocks: SolverBlock[] = [];
   const idxByAgent = new Map<string, number[]>();
@@ -204,18 +218,25 @@ function buildOptimizedPausesForAgents(
   for (const e of sorted) {
     const sMin = timeToMinutes(e.start);
     const eMin = Math.max(sMin + 180, timeToMinutes(e.end));
-    info.set(e.agentId, { sMin, eMin, period: e.period, daily: e.dailyMinutes });
+    const pw = e.priorityWeight ?? 1;
+    info.set(e.agentId, { sMin, eMin, period: e.period, daily: e.dailyMinutes, priorityWeight: pw });
 
     if (e.period === "estagiário" || e.dailyMinutes <= 360) {
       const idx = blocks.length;
       idxByAgent.set(e.agentId, [idx]);
-      blocks.push({ agentId: e.agentId, kind: "intern", dur: 15, start: sMin + 60 });
+      blocks.push({ agentId: e.agentId, kind: "intern", dur: 15, start: sMin + 60, priorityWeight: pw });
     } else {
       const i0 = blocks.length;
       idxByAgent.set(e.agentId, [i0, i0 + 1, i0 + 2]);
-      blocks.push({ agentId: e.agentId, kind: "p1", dur: 10, start: sMin + 60 });
-      blocks.push({ agentId: e.agentId, kind: "lanche", dur: 20, start: sMin + 120 });
-      blocks.push({ agentId: e.agentId, kind: "p2", dur: 10, start: Math.max(sMin + 180, eMin - 70) });
+      blocks.push({ agentId: e.agentId, kind: "p1", dur: 10, start: sMin + 60, priorityWeight: pw });
+      blocks.push({ agentId: e.agentId, kind: "lanche", dur: 20, start: sMin + 120, priorityWeight: pw });
+      blocks.push({
+        agentId: e.agentId,
+        kind: "p2",
+        dur: 10,
+        start: Math.max(sMin + 180, eMin - 70),
+        priorityWeight: pw,
+      });
     }
   }
 
@@ -262,13 +283,13 @@ function buildOptimizedPausesForAgents(
     return [mn, mx];
   };
 
-  const slotCost = (s: number, dur: number): number => {
+  const slotCost = (s: number, dur: number, priorityWeight = 1): number => {
     let cost = 0;
     const end = Math.min(1440, s + dur);
     for (let m = s; m < end; m++) {
       const n = occ[m].size;
       const hr = Math.floor(m / 60);
-      const w = hourlyWeights[hr] ?? 5;
+      const w = (hourlyWeights[hr] ?? 5) * priorityWeight;
       if (n === 0) {
         cost += w;
       } else if (n === 1) {
@@ -280,7 +301,12 @@ function buildOptimizedPausesForAgents(
     return cost;
   };
 
-  const bestSlotForRange = (mn: number, mx: number, dur: number): { start: number; cost: number } => {
+  const bestSlotForRange = (
+    mn: number,
+    mx: number,
+    dur: number,
+    priorityWeight = 1
+  ): { start: number; cost: number } => {
     let cmin = Math.ceil(mn / 5) * 5;
     let cmax = Math.floor(mx / 5) * 5;
     if (cmax < cmin) {
@@ -290,7 +316,7 @@ function buildOptimizedPausesForAgents(
     let bestStart = cmin;
     let bestCost = Number.POSITIVE_INFINITY;
     for (let s = cmin; s <= cmax; s += 5) {
-      const sc = slotCost(s, dur);
+      const sc = slotCost(s, dur, priorityWeight);
       if (sc < bestCost) {
         bestCost = sc;
         bestStart = s;
@@ -300,10 +326,16 @@ function buildOptimizedPausesForAgents(
   };
 
   // Fase 1: Alocação inicial (maiores blocos primeiro: Estágio 15m e Lanche 20m, depois P1 e P2)
+  // Ordenando por priorityWeight desc para alocar operadores de alta entrega nas janelas calmas primeiro
   const kindOrder: BlockKind[] = ["intern", "lanche", "p1", "p2"];
   for (const kind of kindOrder) {
+    const indices: number[] = [];
     for (let bi = 0; bi < blocks.length; bi++) {
-      if (blocks[bi].kind !== kind) continue;
+      if (blocks[bi].kind === kind) indices.push(bi);
+    }
+    indices.sort((a, b) => blocks[b].priorityWeight - blocks[a].priorityWeight);
+
+    for (const bi of indices) {
       const blk = blocks[bi];
       const ag = info.get(blk.agentId)!;
       const inds = idxByAgent.get(blk.agentId)!;
@@ -318,7 +350,7 @@ function buildOptimizedPausesForAgents(
         mn = blocks[inds[1]].start + 20 + MIN_GAP;
         mx = Math.max(mn, ag.eMin - 70);
       }
-      const best = bestSlotForRange(mn, mx, blk.dur);
+      const best = bestSlotForRange(mn, mx, blk.dur, blk.priorityWeight);
       place(bi, best.start);
     }
   }
@@ -330,7 +362,7 @@ function buildOptimizedPausesForAgents(
       const oldS = blocks[bi].start;
       unplace(bi);
       const [mn, mx] = getBounds(bi);
-      const best = bestSlotForRange(mn, mx, blocks[bi].dur);
+      const best = bestSlotForRange(mn, mx, blocks[bi].dur, blocks[bi].priorityWeight);
       place(bi, best.start);
       if (best.start !== oldS) changed = true;
     }
@@ -438,7 +470,7 @@ function buildOptimizedPausesForAgents(
       const oldS = blocks[bi].start;
       unplace(bi);
       const [mn, mx] = getBounds(bi);
-      const best = bestSlotForRange(mn, mx, blocks[bi].dur);
+      const best = bestSlotForRange(mn, mx, blocks[bi].dur, blocks[bi].priorityWeight);
       if (best.cost < 5000) {
         place(bi, best.start);
         if (best.start !== oldS) changed = true;
@@ -477,7 +509,9 @@ function buildOptimizedPausesForAgents(
   return result;
 }
 
-function measurePauseStats(
+export const solveNr17ZeroCollisionPauses = buildOptimizedPausesForAgents;
+
+export function measurePauseStats(
   entries: Array<{ start: string; end: string; pauses: PauseBlock[] }>,
   peakHours: Set<number>
 ): {

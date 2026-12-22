@@ -26,6 +26,7 @@ import {
   ShieldCheck,
   Sparkles,
   UserMinus,
+  Wand2,
   X,
 } from "lucide-react";
 import {
@@ -34,6 +35,7 @@ import {
 } from "@/components/OverviewAnalyticsTab";
 import { CallCenterGridTab } from "@/components/CallCenterGridTab";
 import { HourlyCapacityTab } from "@/components/HourlyCapacityTab";
+import { SmartDailyPlannerTab } from "@/components/SmartDailyPlannerTab";
 import { ControlDeskTab } from "@/components/ControlDeskTab";
 import { HolidaysPanelTab } from "@/components/HolidaysPanelTab";
 import {
@@ -107,8 +109,17 @@ import {
   buildAgentCoachingInsights,
   buildScheduleOptimizationPlan,
 } from "@/lib/scheduleOptimizer";
+import {
+  buildWeeklySmartPlan,
+  type DailySmartAgentItem,
+  type DailySmartPlan,
+  type WeeklySmartPlan,
+} from "@/lib/dailySmartPlanner";
 import type { TelephonyAnalyticsResponse } from "@/types/telephony";
-import type { WorkdeskTvLiveResponse } from "@/types/workdesk";
+import type {
+  WorkdeskHistoryResponse,
+  WorkdeskTvLiveResponse,
+} from "@/types/workdesk";
 import type {
   AnalyticsSettings,
   CallCenterAgent,
@@ -140,6 +151,10 @@ const SECTION_META: Record<
   hourly: {
     title: "Por Horário, Pausas 10-20-10 & TMA",
     subtitle: "Linha do tempo em cascata, ajuste rápido de horários/pausas e sobra/falta",
+  },
+  smart_planner: {
+    title: "Escala Inteligente — Chegadas & Pausas por Dia",
+    subtitle: "Sugestão diária de chegada e pausas NR-17 cruzando desempenho da Central com as folgas de cada dia",
   },
   controldesk: {
     title: "Control Desk — Torre de Sábados & Folgas",
@@ -243,6 +258,8 @@ export function EscalaApp({
     null
   );
   const [workdeskLive, setWorkdeskLive] = useState<WorkdeskTvLiveResponse | null>(null);
+  const [workdeskHistory, setWorkdeskHistory] =
+    useState<WorkdeskHistoryResponse | null>(null);
   const [telephonySubView, setTelephonySubView] =
     useState<TelephonySubView>("live");
   const [applyingOptimization, setApplyingOptimization] = useState(false);
@@ -319,6 +336,29 @@ export function EscalaApp({
   useEffect(() => {
     void refreshTelephonyHub();
   }, [refreshTelephonyHub]);
+
+  // Histórico consolidado da Central Workdesk (para ponderar desempenho diário)
+  useEffect(() => {
+    let mounted = true;
+    const loadWorkdeskHist = async () => {
+      try {
+        const res = await fetch("/api/telephony/workdesk-history", {
+          cache: "no-store",
+        });
+        if (!res.ok) return;
+        const json = (await res.json()) as WorkdeskHistoryResponse;
+        if (mounted && json && Array.isArray(json.operators)) {
+          setWorkdeskHistory(json);
+        }
+      } catch {
+        // silencioso
+      }
+    };
+    void loadWorkdeskHist();
+    return () => {
+      mounted = false;
+    };
+  }, []);
 
   // Pulso ao vivo da nova Central (TV Workdesk) para o Painel Geral
   useEffect(() => {
@@ -624,6 +664,28 @@ export function EscalaApp({
         workspace.settings.tmaMinutes
       ),
     [workspace.agents, telephonyData, workspace.settings.tmaMinutes]
+  );
+
+  const weeklySmartPlan = useMemo(
+    () =>
+      buildWeeklySmartPlan({
+        agents: workspace.agents,
+        shifts: workspace.shifts,
+        absences: workspace.absences,
+        weekMonday,
+        settings: workspace.settings,
+        telephony: telephonyData,
+        workdeskHistory,
+      }),
+    [
+      workspace.agents,
+      workspace.shifts,
+      workspace.absences,
+      weekMonday,
+      workspace.settings,
+      telephonyData,
+      workdeskHistory,
+    ]
   );
 
   const totalStaffCount =
@@ -1209,6 +1271,100 @@ export function EscalaApp({
   );
 
   // ============================================================================
+  // Handlers: Escala Inteligente Diária (Chegadas & Pausas por Dia)
+  // ============================================================================
+  const applySmartShiftsBulk = useCallback(
+    async (shiftsToSave: CallCenterShift[], successMessage: string) => {
+      if (shiftsToSave.length === 0) return;
+      setApplyingOptimization(true);
+      try {
+        const res = await upsertCallCenterShiftsBulk(shiftsToSave, mode);
+        if (res.error) {
+          showToast(`Erro ao gravar escala sugerida: ${res.error}`);
+          return;
+        }
+        const byId = new Map(shiftsToSave.map((s) => [s.id, s]));
+        setWorkspace((prev) => {
+          const updatedIds = new Set(shiftsToSave.map((s) => s.id));
+          const remaining = prev.shifts.filter((s) => !updatedIds.has(s.id));
+          const next: WorkspaceState = {
+            ...prev,
+            shifts: [...remaining, ...Array.from(byId.values())],
+          };
+          persistLocalIfNeeded(next, mode);
+          return next;
+        });
+        showToast(successMessage);
+      } finally {
+        setApplyingOptimization(false);
+      }
+    },
+    [mode, persistLocalIfNeeded, showToast]
+  );
+
+  const handleApplySmartDay = useCallback(
+    async (dayPlan: DailySmartPlan) => {
+      const payload: CallCenterShift[] = dayPlan.items.map((item) => ({
+        id: `${item.agentId}__${dayPlan.date}`,
+        agentId: item.agentId,
+        shiftDate: dayPlan.date,
+        isOff: false,
+        startTime: item.suggestedStart,
+        endTime: item.suggestedEnd,
+        customPauses: item.suggestedPauses,
+      }));
+      await applySmartShiftsBulk(
+        payload,
+        `Chegadas e pausas NR-17 de ${dayPlan.shortLabel} (${dayPlan.dayMonth}) aplicadas em ${payload.length} operadores!`
+      );
+    },
+    [applySmartShiftsBulk]
+  );
+
+  const handleApplySmartWeek = useCallback(
+    async (plan: WeeklySmartPlan) => {
+      const payload: CallCenterShift[] = [];
+      for (const d of plan.days) {
+        for (const item of d.items) {
+          payload.push({
+            id: `${item.agentId}__${d.date}`,
+            agentId: item.agentId,
+            shiftDate: d.date,
+            isOff: false,
+            startTime: item.suggestedStart,
+            endTime: item.suggestedEnd,
+            customPauses: item.suggestedPauses,
+          });
+        }
+      }
+      await applySmartShiftsBulk(
+        payload,
+        `Semana inteira atualizada com chegadas e pausas NR-17 (${payload.length} turnos)!`
+      );
+    },
+    [applySmartShiftsBulk]
+  );
+
+  const handleApplySmartSingle = useCallback(
+    async (dateIso: string, item: DailySmartAgentItem) => {
+      const shiftObj: CallCenterShift = {
+        id: `${item.agentId}__${dateIso}`,
+        agentId: item.agentId,
+        shiftDate: dateIso,
+        isOff: false,
+        startTime: item.suggestedStart,
+        endTime: item.suggestedEnd,
+        customPauses: item.suggestedPauses,
+      };
+      await applySmartShiftsBulk(
+        [shiftObj],
+        `${item.agentName}: ${item.suggestedStart}–${item.suggestedEnd} e pausas NR-17 salvos neste dia!`
+      );
+    },
+    [applySmartShiftsBulk]
+  );
+
+  // ============================================================================
   // Handlers: Parâmetros Analíticos (TMA, Pausas, Metas/Hora)
   // ============================================================================
   const handleChangeSettings = useCallback(
@@ -1615,6 +1771,12 @@ export function EscalaApp({
           icon: <Clock className="h-4 w-4" />,
         },
         {
+          id: "smart_planner",
+          label: "Chegadas & Pausas",
+          icon: <Wand2 className="h-4 w-4" />,
+          badge: { text: "Central", tone: "navy" },
+        },
+        {
           id: "controldesk",
           label: "Control Desk",
           icon: <ShieldCheck className="h-4 w-4" />,
@@ -1706,6 +1868,7 @@ export function EscalaApp({
   const isScheduleTab =
     activeTab === "callcenter" ||
     activeTab === "hourly" ||
+    activeTab === "smart_planner" ||
     activeTab === "controldesk";
   const userHouse = HOGWARTS_HOUSES[currentUser.house];
 
@@ -2136,6 +2299,21 @@ export function EscalaApp({
               }
               onApplyPausesOnly={() => void handleApplyOptimizationAll("pauses_only")}
               onOpenOptimizer={() => openTelephonySection("optimizer")}
+            />
+          )}
+
+          {activeTab === "smart_planner" && (
+            <SmartDailyPlannerTab
+              weekMonday={weekMonday}
+              weekPlan={weeklySmartPlan}
+              selectedDayIdx={hourlyDayIdx}
+              applying={applyingOptimization}
+              onChangeWeekMonday={setWeekMonday}
+              onSelectDayIdx={setHourlyDayIdx}
+              onApplyDay={handleApplySmartDay}
+              onApplyWeek={handleApplySmartWeek}
+              onApplySingle={handleApplySmartSingle}
+              onToast={showToast}
             />
           )}
 
