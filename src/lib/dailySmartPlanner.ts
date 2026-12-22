@@ -20,6 +20,7 @@ import {
   FIXED_CLOSERS_1820,
   FIXED_CLOSERS_19,
   FIXED_CURRENT_SCHEDULE,
+  FIXED_CUSTOM_WEEKDAY_STARTS,
   matchTelephonyStatForAgent,
   measurePauseStats,
   normalizeAgentNameKey,
@@ -717,6 +718,9 @@ function buildSingleDaySmartPlan(
       } else if (FIXED_CURRENT_SCHEDULE.has(nk)) {
         assignedStart.set(e.agent.id, e.currentStart);
         lockedIds.add(e.agent.id);
+      } else if (FIXED_CUSTOM_WEEKDAY_STARTS[nk]) {
+        assignedStart.set(e.agent.id, FIXED_CUSTOM_WEEKDAY_STARTS[nk]);
+        lockedIds.add(e.agent.id);
       } else if (
         e.agent.period === "tarde" &&
         !AFTERNOON_MID_CANDIDATES.includes(e.currentStart)
@@ -917,9 +921,11 @@ function buildSingleDaySmartPlan(
             ? "Faculdade ≤18:20"
             : FIXED_CURRENT_SCHEDULE.has(nk) && !dayInfo.isSaturday
               ? "Horário Mantido"
-              : e.profile.avgPausesPerDay >= 8
-                ? `Alerta ${e.profile.avgPausesPerDay.toFixed(0)} pausas/d`
-                : undefined;
+              : FIXED_CUSTOM_WEEKDAY_STARTS[nk] && !dayInfo.isSaturday
+                ? "Horário Definido"
+                : e.profile.avgPausesPerDay >= 8
+                  ? `Alerta ${e.profile.avgPausesPerDay.toFixed(0)} pausas/d`
+                  : undefined;
 
     const { p1Label, lancheLabel, p2Label, pausesSummary } = computePauseLabels(
       e.agent,
@@ -944,6 +950,8 @@ function buildSingleDaySmartPlan(
       reason = COLLEGE_MAX_1820.has(nk)
         ? `Horário atual mantido (${sugStart}–${sugEnd}) conforme definição da gestão (respeita faculdade ≤18:20); pausas NR-17 sem sobreposição.`
         : `Horário atual mantido (${sugStart}–${sugEnd}) conforme definição da gestão; pausas NR-17 sem sobreposição.`;
+    } else if (FIXED_CUSTOM_WEEKDAY_STARTS[nk]) {
+      reason = `Horário ${sugStart}–${sugEnd} definido pela gestão para equilibrar manhã e pico das 15h–16h; pausas NR-17 sem choque.`;
     } else if (e.agent.period === "tarde" && sugStart === "10:48") {
       reason = COLLEGE_MAX_1820.has(nk)
         ? "Mantido em 10:48–18:00 garantindo cobertura das 17h–18h (respeita faculdade ≤18:20 e libera 18h+ ao quarteto)."
@@ -1367,9 +1375,11 @@ export function buildMonthlySmartPlan(params: {
             ? "Faculdade ≤18:20"
             : FIXED_CURRENT_SCHEDULE.has(nk)
               ? "Horário Mantido"
-              : profile.avgPausesPerDay >= 8
-                ? `Alerta ${profile.avgPausesPerDay.toFixed(0)} pausas/d`
-                : undefined;
+              : FIXED_CUSTOM_WEEKDAY_STARTS[nk]
+                ? "Horário Definido"
+                : profile.avgPausesPerDay >= 8
+                  ? `Alerta ${profile.avgPausesPerDay.toFixed(0)} pausas/d`
+                  : undefined;
 
     let monthNote = "";
     if (d.isFullMonthVacation) {
@@ -1385,6 +1395,8 @@ export function buildMonthlySmartPlan(params: {
       monthNote = COLLEGE_MAX_1820.has(nk)
         ? `Horário atual mantido (${d.recommendedWeekdayStart}–${d.recommendedWeekdayEnd}) · respeita faculdade ≤18:20 e pausas NR-17 sem choque.`
         : `Horário atual mantido (${d.recommendedWeekdayStart}–${d.recommendedWeekdayEnd}) conforme definição da gestão · pausas NR-17 sem choque.`;
+    } else if (FIXED_CUSTOM_WEEKDAY_STARTS[nk]) {
+      monthNote = `Horário ${d.recommendedWeekdayStart}–${d.recommendedWeekdayEnd} definido pela gestão para equilibrar manhã e pico das 15h–16h; pausas NR-17 sem choque.`;
     } else if (ag.period === "tarde" && d.recommendedWeekdayStart === "10:48") {
       monthNote = COLLEGE_MAX_1820.has(nk)
         ? "10:48–18:00 cobrindo 17h–18h (respeita faculdade ≤18:20 e libera 18h+ ao quarteto)."

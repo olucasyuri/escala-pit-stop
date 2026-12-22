@@ -101,6 +101,10 @@ const INTERN_CANDIDATES = ["07:00", "07:30", "08:00"];
 export const FIXED_CLOSERS_19 = new Set(["fabio", "nanda", "marlisson"]);
 export const FIXED_CLOSERS_1820 = new Set(["jonas"]);
 export const FIXED_CURRENT_SCHEDULE = new Set(["santos", "mariafernanda"]);
+export const FIXED_CUSTOM_WEEKDAY_STARTS: Record<string, string> = {
+  tony: "08:00",
+  emanuel: "09:00",
+};
 export const COLLEGE_MAX_1820 = new Set(["mariafernanda"]);
 
 export function normalizeAgentNameKey(name: string): string {
@@ -707,6 +711,7 @@ export function buildScheduleOptimizationPlan(
       if (FIXED_CLOSERS_19.has(nk)) return [a.id, "11:48"];
       if (FIXED_CLOSERS_1820.has(nk)) return [a.id, "11:08"];
       if (FIXED_CURRENT_SCHEDULE.has(nk)) return [a.id, a.defaultStart];
+      if (FIXED_CUSTOM_WEEKDAY_STARTS[nk]) return [a.id, FIXED_CUSTOM_WEEKDAY_STARTS[nk]];
       if (a.period === "tarde" && !AFTERNOON_MID_CANDIDATES.includes(a.defaultStart)) {
         return [a.id, "10:48"];
       }
@@ -730,7 +735,8 @@ export function buildScheduleOptimizationPlan(
       if (
         FIXED_CLOSERS_19.has(nk) ||
         FIXED_CLOSERS_1820.has(nk) ||
-        FIXED_CURRENT_SCHEDULE.has(nk)
+        FIXED_CURRENT_SCHEDULE.has(nk) ||
+        Boolean(FIXED_CUSTOM_WEEKDAY_STARTS[nk])
       ) {
         continue;
       }
@@ -907,7 +913,9 @@ export function buildScheduleOptimizationPlan(
           ? "Faculdade ≤18:20"
           : FIXED_CURRENT_SCHEDULE.has(nk)
             ? "Horário Mantido"
-            : undefined;
+            : FIXED_CUSTOM_WEEKDAY_STARTS[nk]
+              ? "Horário Definido"
+              : undefined;
 
     let reason = FIXED_CLOSERS_19.has(nk)
       ? "Mantido no trio de fechamento até 19:00 (Fábio, Nanda e Marlisson) com pausas NR-17 sem choque."
@@ -917,14 +925,17 @@ export function buildScheduleOptimizationPlan(
           ? COLLEGE_MAX_1820.has(nk)
             ? `Horário atual mantido (${sugStart}–${sugEnd}) conforme definição da gestão (respeita faculdade ≤18:20); pausas NR-17 sem choque.`
             : `Horário atual mantido (${sugStart}–${sugEnd}) conforme definição da gestão; pausas NR-17 sem choque.`
-          : ag.period === "tarde" && sugStart === "10:48"
-            ? "Ajustado para 10:48–18:00 cobrindo toda a faixa das 17h–18h sem passar das 18h."
-            : "Horário já bem posicionado nos picos da Central; apenas escalonamento NR-17 sem choque de pausas.";
+          : FIXED_CUSTOM_WEEKDAY_STARTS[nk]
+            ? `${sugStart}–${sugEnd} definido pela gestão (equilíbrio manhã/tarde nos picos de 08h–09h e 15h–16h); pausas NR-17 sem choque.`
+            : ag.period === "tarde" && sugStart === "10:48"
+              ? "Ajustado para 10:48–18:00 cobrindo toda a faixa das 17h–18h sem passar das 18h."
+              : "Horário já bem posicionado nos picos da Central; apenas escalonamento NR-17 sem choque de pausas.";
     if (
       changedWeekday &&
       !FIXED_CLOSERS_19.has(nk) &&
       !FIXED_CLOSERS_1820.has(nk) &&
-      !FIXED_CURRENT_SCHEDULE.has(nk)
+      !FIXED_CURRENT_SCHEDULE.has(nk) &&
+      !FIXED_CUSTOM_WEEKDAY_STARTS[nk]
     ) {
       const diffMin = timeToMinutes(sugStart) - timeToMinutes(ag.defaultStart);
       if (COLLEGE_MAX_1820.has(nk)) {
