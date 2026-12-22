@@ -1,9 +1,10 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import {
-  fetchRhidActivePersons,
   fetchRhidApuracaoRange,
+  getRhidPersonsCached,
   getSaoPauloTodayIso,
   isRhidConfigured,
+  matchOperatorsToRhidPersons,
   shiftIsoDate,
   type RawRhidPerson,
 } from "@/lib/rhidClient";
@@ -48,88 +49,18 @@ interface RawPauseEventRow {
   alert_nopunch_sent_at: string | null;
 }
 
-let cachedPersons: { list: RawRhidPerson[]; expiresAt: number } | null = null;
-
-async function getRhidPersonsCached(): Promise<RawRhidPerson[]> {
-  if (cachedPersons && cachedPersons.expiresAt > Date.now()) {
-    return cachedPersons.list;
-  }
-  const list = await fetchRhidActivePersons();
-  cachedPersons = {
-    list,
-    expiresAt: Date.now() + 30 * 60 * 1000, // 30 min
-  };
-  return list;
-}
-
-function tokenizeName(raw: string): string[] {
-  return String(raw || "")
-    .toLowerCase()
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .replace(/\bsoftcom\b/g, "")
-    .replace(/[^a-z0-9\s]/g, " ")
-    .split(/\s+/)
-    .filter((t) => t.length >= 2);
-}
-
-const OPERATOR_NAME_ALIASES: Record<string, string[]> = {
-  nanda: ["fernanda"],
-};
+export { getRhidPersonsCached, matchOperatorsToRhidPersons };
 
 export function matchRhidPersonForOperator(
   operatorName: string,
   operatorKey: string,
   persons: RawRhidPerson[]
 ): RawRhidPerson | null {
-  if (persons.length === 0) return null;
-  const opNorm = normalizeWorkdeskOperatorKey(operatorName || operatorKey);
-  if (!opNorm) return null;
-
-  // 1) Exact normalized match
-  for (const p of persons) {
-    if (normalizeWorkdeskOperatorKey(p.name) === opNorm) return p;
-  }
-
-  // 2) All operator tokens contained in RHiD person tokens (unique match preferred)
-  const opTokens = tokenizeName(operatorName);
-  if (opTokens.length > 0) {
-    const allTokenMatches = persons.filter((p) => {
-      const pTokens = tokenizeName(p.name);
-      return opTokens.every((tok) => pTokens.includes(tok));
-    });
-    if (allTokenMatches.length === 1) return allTokenMatches[0];
-    if (allTokenMatches.length > 1) {
-      // prefer starts-with first token
-      const starts = allTokenMatches.find(
-        (p) => tokenizeName(p.name)[0] === opTokens[0]
-      );
-      if (starts) return starts;
-      return allTokenMatches[0];
-    }
-  }
-
-  // 3) Substring match on normalized name
-  const subMatches = persons.filter((p) => {
-    const pk = normalizeWorkdeskOperatorKey(p.name);
-    return pk.includes(opNorm) || opNorm.includes(pk);
-  });
-  if (subMatches.length === 1) return subMatches[0];
-
-  // 4) Single-token alias (ex: Nanda -> Fernanda if unique among non-control-desk)
-  if (opTokens.length === 1) {
-    const aliases = OPERATOR_NAME_ALIASES[opTokens[0]] || [];
-    for (const al of aliases) {
-      const hit = persons.filter((p) => tokenizeName(p.name).includes(al));
-      if (hit.length === 1) return hit[0];
-    }
-    const partial = persons.filter((p) =>
-      tokenizeName(p.name).some((pt) => pt.includes(opTokens[0]))
-    );
-    if (partial.length === 1) return partial[0];
-  }
-
-  return null;
+  const map = matchOperatorsToRhidPersons(
+    [{ key: operatorKey || operatorName, name: operatorName || operatorKey }],
+    persons
+  );
+  return map.get(operatorKey || operatorName) ?? null;
 }
 
 export function parseRhidPunchToUtcMs(
@@ -287,20 +218,14 @@ export async function auditPauseEventsWithRhid(
     };
   }
 
-  // Map unique operators to RHiD persons & fetch punches ONCE per person
-  const personByOpKey = new Map<string, RawRhidPerson | null>();
+  // Map unique operators to RHiD persons in two passes (prevents surname collisions like Santos vs Fabio)
+  const uniqueOps = Array.from(
+    new Map(
+      rows.map((r) => [r.operator_key, { key: r.operator_key, name: r.operator_name }])
+    ).values()
+  );
+  const personByOpKey = matchOperatorsToRhidPersons(uniqueOps, persons);
   const punchesByPersonId = new Map<number, RhidPunch[]>();
-
-  for (const r of rows) {
-    if (!personByOpKey.has(r.operator_key)) {
-      const matched = matchRhidPersonForOperator(
-        r.operator_name,
-        r.operator_key,
-        persons
-      );
-      personByOpKey.set(r.operator_key, matched);
-    }
-  }
 
   const uniquePersonIds = Array.from(
     new Set(
@@ -539,20 +464,26 @@ export async function auditPauseEventsWithRhid(
         if (ok) {
           updatePayload.alert_return_sent_at = nowIso;
           alertsSent += 1;
-          try {
-            await dispatchPauseAuditDiscordAlert({
-              supabase,
-              snapshotDate: dateIso,
-              eventId: ev.id,
-              kind: "return",
-              operatorName: ev.operator_name,
-              title: liveReturnViolation
-                ? `🐍 ALERTA AO VIVO — Segue em Pausa (> 5 min): ${ev.operator_name}`
-                : `🐍 Pausa × Ponto — Volta (> 5 min): ${ev.operator_name}`,
-              bodyText: msg,
-            });
-          } catch {
-            // silencioso
+          // No Discord: só dispara quando demorou > 5 min para voltar APÓS bater o ponto de retorno
+          if (returnGapSec > 0) {
+            const discordBody = liveReturnViolation
+              ? `Bateu o ponto de volta às **${pIn.time}**, mas segue em pausa (**${ev.pause_name}**) há **+${formatDurationPtBr(returnGapSec)}**.`
+              : `Bateu o ponto de volta às **${pIn.time}** e só retirou a pausa (**${ev.pause_name}**) às **${endBrtStr}** (**+${formatDurationPtBr(returnGapSec)}** depois).`;
+            try {
+              await dispatchPauseAuditDiscordAlert({
+                supabase,
+                snapshotDate: dateIso,
+                eventId: ev.id,
+                kind: "return",
+                operatorName: ev.operator_name,
+                title: liveReturnViolation
+                  ? `⏰ VOLTOU NO PONTO E SEGUE EM PAUSA (> 5m) — ${ev.operator_name}`
+                  : `⏰ ATRASO NO RETORNO DA PAUSA (> 5m) — ${ev.operator_name}`,
+                bodyText: discordBody,
+              });
+            } catch {
+              // silencioso
+            }
           }
         }
       }

@@ -3,7 +3,12 @@ import { unstable_noStore as noStore } from "next/cache";
 import { getServerSessionUser } from "@/lib/authSession";
 import { createNoStoreSupabaseClient } from "@/lib/supabase";
 import { auditPauseEventsWithRhid } from "@/lib/pausePointAudit";
-import { evaluateAndDispatchDiscordAlerts } from "@/lib/discordVoldemort";
+import { auditShiftLatenessForDate } from "@/lib/shiftLatenessAudit";
+import {
+  dispatchShiftLateDiscordAlert,
+  evaluateAndDispatchDiscordAlerts,
+  loadDiscordConfig,
+} from "@/lib/discordVoldemort";
 import {
   WORKDESK_CAPTURE_RULE_LABEL,
   WORKDESK_SYNC_SECRET,
@@ -100,6 +105,30 @@ async function handleSync(request: NextRequest) {
         auditErr instanceof Error ? auditErr.message : "Erro na auditoria RHiD.";
     }
 
+    let shiftLateness = {
+      checkedCount: 0,
+      lateFound: 0,
+      alertsSent: 0,
+      skippedCount: 0,
+      rhidError: null as string | null,
+    };
+    try {
+      const dCfg = await loadDiscordConfig(supabase);
+      shiftLateness = await auditShiftLatenessForDate(supabase, clock.dateIso, {
+        sendAlerts: true,
+        toleranceMin: dCfg.shiftLateToleranceMin,
+        alertsAllowed: dCfg.enabled && dCfg.alertShiftLateEnabled,
+        onLateAgent: (ev) =>
+          dispatchShiftLateDiscordAlert({
+            supabase,
+            ...ev,
+          }),
+      });
+    } catch (lateErr) {
+      shiftLateness.rhidError =
+        lateErr instanceof Error ? lateErr.message : "Erro na auditoria de atrasos.";
+    }
+
     let discordAlerts = { checked: false, sentCount: 0, skippedCount: 0 };
     try {
       discordAlerts = await evaluateAndDispatchDiscordAlerts(supabase, live);
@@ -117,6 +146,7 @@ async function handleSync(request: NextRequest) {
         closedNowCount: pauseEvents.closedNowCount,
       },
       pauseAudit,
+      shiftLateness,
       discordAlerts,
       summary: {
         received: live.telephony.received,

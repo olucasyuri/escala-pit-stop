@@ -1,6 +1,11 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { getBrtClockInfo, normalizeWorkdeskOperatorKey } from "@/lib/workdeskTv";
 import {
+  backfillWeekLatenessWithRhid,
+  getWeeklyLatenessSummary,
+} from "@/lib/shiftLatenessAudit";
+import { formatBrDate } from "@/lib/scheduleEngine";
+import {
   VOLDEMORT_BOT_DESCRIPTION,
   type DiscordAlertLogItem,
   type DiscordAlertSeverity,
@@ -26,6 +31,8 @@ const COLORS: Record<DiscordAlertType | "emerald", number> = {
   rechamado: 0x7c3aed, // roxo (rechamado em linha)
   pause_overrun: 0xe11d48, // rosa-crimson (estouro de pausa)
   pause_audit: 0x059669, // verde Sonserina
+  shift_late: 0xeab308, // âmbar-ouro (atraso na entrada)
+  weekly_late_report: 0x4f46e5, // índigo executivo (relatório semanal)
   daily_map: 0x0d9488, // teal executivo
   test: 0x10b981, // esmeralda vivo
   emerald: 0x059669,
@@ -50,6 +57,11 @@ export interface DiscordBotConfigInternal {
   alertRechamadoEnabled: boolean;
   alertPauseOverrunEnabled: boolean;
   alertPauseAuditEnabled: boolean;
+  pauseAuditReturnOnly: boolean;
+  alertShiftLateEnabled: boolean;
+  shiftLateToleranceMin: number;
+  alertWeeklyLateReportEnabled: boolean;
+  weeklyLateReportTime: string;
   alertDailyMapEnabled: boolean;
   queueMinWaiting: number;
   queueCooldownMin: number;
@@ -79,6 +91,11 @@ interface RawConfigRow {
   alert_rechamado_enabled: boolean;
   alert_pause_overrun_enabled?: boolean | null;
   alert_pause_audit_enabled: boolean;
+  pause_audit_return_only?: boolean | null;
+  alert_shift_late_enabled?: boolean | null;
+  shift_late_tolerance_min?: number | null;
+  alert_weekly_late_report_enabled?: boolean | null;
+  weekly_late_report_time?: string | null;
   alert_daily_map_enabled: boolean;
   queue_min_waiting: number;
   queue_cooldown_min: number;
@@ -206,7 +223,7 @@ export async function loadDiscordConfig(
   return {
     enabled: Boolean(row?.enabled ?? false),
     deliveryMode,
-    livePanelEnabled: row?.live_panel_enabled ?? true,
+    livePanelEnabled: row?.live_panel_enabled ?? false,
     botToken: (row?.bot_token || "").trim() || envToken,
     webhookUrl: (row?.webhook_url || "").trim() || envWebhook,
     defaultChannelId: (row?.default_channel_id || "").trim() || envChannel,
@@ -215,11 +232,18 @@ export async function loadDiscordConfig(
     summaryChannelId: (row?.summary_channel_id || "").trim(),
     managerDiscordIds: normalizeDiscordManagerList(row?.manager_discord_ids),
     alert7minEnabled: row?.alert_7min_enabled ?? false,
-    alert9minEnabled: row?.alert_9min_enabled ?? true,
+    alert9minEnabled: row?.alert_9min_enabled ?? false,
     alertQueueEnabled: row?.alert_queue_enabled ?? false,
-    alertRechamadoEnabled: row?.alert_rechamado_enabled ?? true,
+    alertRechamadoEnabled: row?.alert_rechamado_enabled ?? false,
     alertPauseOverrunEnabled: row?.alert_pause_overrun_enabled ?? true,
     alertPauseAuditEnabled: row?.alert_pause_audit_enabled ?? true,
+    pauseAuditReturnOnly: row?.pause_audit_return_only ?? true,
+    alertShiftLateEnabled: row?.alert_shift_late_enabled ?? true,
+    shiftLateToleranceMin: Math.max(1, Number(row?.shift_late_tolerance_min ?? 5)),
+    alertWeeklyLateReportEnabled: row?.alert_weekly_late_report_enabled ?? true,
+    weeklyLateReportTime: /^\d{2}:\d{2}$/.test(String(row?.weekly_late_report_time || ""))
+      ? String(row?.weekly_late_report_time)
+      : "18:30",
     alertDailyMapEnabled: row?.alert_daily_map_enabled ?? false,
     queueMinWaiting: Math.max(1, Number(row?.queue_min_waiting ?? 3)),
     queueCooldownMin: Math.max(1, Number(row?.queue_cooldown_min ?? 15)),
@@ -254,6 +278,11 @@ export function toPublicDiscordConfig(
     alertRechamadoEnabled: cfg.alertRechamadoEnabled,
     alertPauseOverrunEnabled: cfg.alertPauseOverrunEnabled,
     alertPauseAuditEnabled: cfg.alertPauseAuditEnabled,
+    pauseAuditReturnOnly: cfg.pauseAuditReturnOnly,
+    alertShiftLateEnabled: cfg.alertShiftLateEnabled,
+    shiftLateToleranceMin: cfg.shiftLateToleranceMin,
+    alertWeeklyLateReportEnabled: cfg.alertWeeklyLateReportEnabled,
+    weeklyLateReportTime: cfg.weeklyLateReportTime,
     alertDailyMapEnabled: cfg.alertDailyMapEnabled,
     queueMinWaiting: cfg.queueMinWaiting,
     queueCooldownMin: cfg.queueCooldownMin,
@@ -1708,6 +1737,24 @@ export async function evaluateAndDispatchDiscordAlerts(
     }
   }
 
+  // 5) Relatório semanal de atrasos toda sexta-feira no horário configurado (padrão 18:30 BRT)
+  if (cfg.alertWeeklyLateReportEnabled && clock.weekday === 5) {
+    const [rh, rm] = cfg.weeklyLateReportTime.split(":").map(Number);
+    const targetMin = (rh || 18) * 60 + (rm || 30);
+    const nowMin = clock.hour * 60 + clock.minute;
+    if (nowMin >= targetMin) {
+      try {
+        const repRes = await sendWeeklyLatenessReportToDiscord(supabase, clock.dateIso, {
+          manual: false,
+        });
+        if (repRes.sent) sentCount += 1;
+        else if (repRes.skipped) skippedCount += 1;
+      } catch {
+        // relatório semanal nunca bloqueia sync
+      }
+    }
+  }
+
   return {
     checked: true,
     sentCount,
@@ -1729,6 +1776,7 @@ export async function dispatchPauseAuditDiscordAlert(params: {
   const { supabase, snapshotDate, eventId, kind, operatorName, title, bodyText } = params;
   const cfg = await loadDiscordConfig(supabase);
   if (!cfg.enabled || !cfg.alertPauseAuditEnabled) return;
+  if (cfg.pauseAuditReturnOnly && kind !== "return") return;
 
   const ch = resolveChannelForType(cfg, "pause_audit");
   if (!hasAnyTransport(cfg, ch)) return;
@@ -1754,6 +1802,154 @@ export async function dispatchPauseAuditDiscordAlert(params: {
       description: bodyText.slice(0, 1800),
       color: COLORS.pause_audit,
     },
+  });
+}
+
+export async function dispatchShiftLateDiscordAlert(params: {
+  supabase: SupabaseClient;
+  snapshotDate: string;
+  agentId: string;
+  agentName: string;
+  operatorKey: string;
+  scheduledStart: string;
+  firstPunch: string;
+  delayMinutes: number;
+  toleranceMin: number;
+}): Promise<boolean> {
+  const {
+    supabase,
+    snapshotDate,
+    agentName,
+    operatorKey,
+    scheduledStart,
+    firstPunch,
+    delayMinutes,
+    toleranceMin,
+  } = params;
+
+  const cfg = await loadDiscordConfig(supabase);
+  if (!cfg.enabled || !cfg.alertShiftLateEnabled) return false;
+
+  const ch = resolveChannelForType(cfg, "shift_late");
+  if (!hasAnyTransport(cfg, ch)) return false;
+
+  const linksMap = await loadOperatorLinksMap(supabase);
+  const opLink = matchDiscordOperatorLink(agentName, linksMap);
+  const pings = buildManagerPingString(cfg);
+
+  const res = await claimAndSendAlert({
+    supabase,
+    cfg,
+    snapshotDate,
+    dedupKey: `shift_late:${snapshotDate}:${operatorKey}`,
+    alertType: "shift_late",
+    severity: delayMinutes >= 15 ? "critical" : "warning",
+    title: `🕐 ATRASO NA ENTRADA — ${agentName} (+${delayMinutes} min)`,
+    summary: `${agentName} bateu o ponto às ${firstPunch} (escala: ${scheduledStart}, atraso: +${delayMinutes} min).`,
+    operatorName: agentName,
+    operatorLink: opLink,
+    content: pings || undefined,
+    embed: {
+      title: `🕐 ATRASO NA ENTRADA — ${agentName} (+${delayMinutes} min)`,
+      description: `Bateu o ponto com **+${delayMinutes} min** de atraso sobre o horário da escala.`,
+      color: delayMinutes >= 15 ? COLORS.talk_9m : COLORS.shift_late,
+      fields: [
+        { name: "Previsto", value: `**${scheduledStart}**`, inline: true },
+        { name: "Ponto RHiD", value: `**${firstPunch}**`, inline: true },
+        { name: "Tolerância", value: `${toleranceMin} min`, inline: true },
+      ],
+    },
+  });
+  return res.sent;
+}
+
+export async function sendWeeklyLatenessReportToDiscord(
+  supabase: SupabaseClient,
+  referenceDateIso: string,
+  options: { manual?: boolean } = {}
+): Promise<{ sent: boolean; skipped: boolean; error: string | null }> {
+  const cfg = await loadDiscordConfig(supabase);
+  if (!options.manual && (!cfg.enabled || !cfg.alertWeeklyLateReportEnabled)) {
+    return { sent: false, skipped: true, error: null };
+  }
+
+  const ch = resolveChannelForType(cfg, "weekly_late_report");
+  if (!hasAnyTransport(cfg, ch)) {
+    return {
+      sent: false,
+      skipped: true,
+      error: "Transporte Discord não configurado.",
+    };
+  }
+
+  try {
+    await backfillWeekLatenessWithRhid(
+      supabase,
+      referenceDateIso,
+      cfg.shiftLateToleranceMin
+    );
+  } catch {
+    // continua com os registros já salvos no banco
+  }
+
+  const summary = await getWeeklyLatenessSummary(supabase, referenceDateIso);
+  const startLabel = formatBrDate(summary.weekStart).slice(0, 5);
+  const endLabel = formatBrDate(summary.weekEnd).slice(0, 5);
+  const title = `📊 RELATÓRIO SEMANAL DE ATRASOS (${startLabel} a ${endLabel})`;
+
+  const medals = ["🥇", "🥈", "🥉"];
+  let embed: DiscordEmbed;
+
+  if (summary.ranking.length === 0) {
+    embed = {
+      title,
+      description: `✅ Nenhum colaborador registrou atraso acima da tolerância (**${cfg.shiftLateToleranceMin} min**) nesta semana!`,
+      color: COLORS.emerald,
+      fields: [
+        { name: "Total de atrasos", value: "**0**", inline: true },
+        { name: "100% pontuais", value: `**${summary.punctualCount}**`, inline: true },
+      ],
+    };
+  } else {
+    const lines = summary.ranking.slice(0, 15).map((item, idx) => {
+      const rankIcon = idx < 3 ? medals[idx] : `${idx + 1}.`;
+      const occ = item.occurrences
+        .slice(0, 6)
+        .map((o) => `${o.weekdayShort} ${o.firstPunch} (+${o.delayMinutes}m)`)
+        .join(" · ");
+      return `${rankIcon} **${item.agentName}** — **${item.lateCount} atraso(s)** · total **+${item.totalDelayMinutes} min**\n   ↳ ${occ}`;
+    });
+
+    embed = {
+      title,
+      description: lines.join("\n").slice(0, 3900),
+      color: COLORS.weekly_late_report,
+      fields: [
+        { name: "Total de atrasos", value: `**${summary.totalEvents}**`, inline: true },
+        {
+          name: "Minutos acumulados",
+          value: `**+${summary.totalDelayMinutes} min**`,
+          inline: true,
+        },
+        { name: "100% pontuais", value: `**${summary.punctualCount}**`, inline: true },
+      ],
+    };
+  }
+
+  return claimAndSendAlert({
+    supabase,
+    cfg,
+    snapshotDate: referenceDateIso,
+    dedupKey: `weekly_late_report:${referenceDateIso}`,
+    alertType: "weekly_late_report",
+    severity: "info",
+    title,
+    summary:
+      summary.ranking.length === 0
+        ? "Nenhum atraso registrado na semana."
+        : `${summary.totalEvents} atraso(s) · +${summary.totalDelayMinutes} min acumulados · Top: ${summary.ranking[0].agentName}.`,
+    embed,
+    skipDedup: Boolean(options.manual),
   });
 }
 
@@ -1799,16 +1995,22 @@ export async function sendVoldemortDiscordTest(
         { name: "Disparado por", value: triggeredByName, inline: true },
         { name: "Horário BRT", value: `${clock.weekdayLabel} ${clock.timeHHMM}`, inline: true },
         {
-          name: "Monitoramentos Ativos",
+          name: "Alertas Ativos (Modo Focado)",
           value: [
-            cfg.livePanelEnabled ? "✅ Painel Vivo Único (1 msg editada)" : "⏸️ Painel Vivo",
-            cfg.alert7minEnabled ? `✅ Telefone Vermelho (${cfg.talkWarnMin}m)` : "⏸️ 7m (só no Painel Vivo)",
-            cfg.alert9minEnabled ? `✅ Crítico (${cfg.talkCritMin}m+)` : "⏸️ 9m",
-            cfg.alertPauseOverrunEnabled ? `✅ Estouro de Pausas (+${cfg.pauseOverrunGraceMin}m)` : "⏸️ Estouro de Pausas",
-            cfg.alertQueueEnabled ? `✅ Fila (≥${cfg.queueMinWaiting})` : "⏸️ Fila (só no Painel Vivo)",
-            cfg.alertRechamadoEnabled ? `✅ Rechamados (≥${cfg.rechamadoMinCount}x / ${cfg.rechamadoCooldownMin}m)` : "⏸️ Rechamados",
-            cfg.alertPauseAuditEnabled ? "✅ Pausa × Ponto (>5m)" : "⏸️ Pausa × Ponto",
-            cfg.alertDailyMapEnabled ? "✅ Mapa do Dia" : "⏸️ Mapa do Dia",
+            cfg.alertPauseOverrunEnabled
+              ? `✅ Pausas estouradas (+${cfg.pauseOverrunGraceMin}m)`
+              : "⏸️ Pausas estouradas",
+            cfg.alertPauseAuditEnabled
+              ? cfg.pauseAuditReturnOnly
+                ? "✅ Demora > 5m para voltar após ponto"
+                : "✅ Pausa × Ponto completo (> 5m)"
+              : "⏸️ Pausa × Ponto",
+            cfg.alertShiftLateEnabled
+              ? `✅ Atraso na entrada (> ${cfg.shiftLateToleranceMin} min)`
+              : "⏸️ Atraso na entrada",
+            cfg.alertWeeklyLateReportEnabled
+              ? `✅ Relatório semanal toda sexta (${cfg.weeklyLateReportTime} BRT)`
+              : "⏸️ Relatório semanal",
           ].join("\n"),
           inline: false,
         },
@@ -1823,7 +2025,7 @@ export async function getDiscordDashboard(
   supabase: SupabaseClient
 ): Promise<DiscordDashboardResponse> {
   const clock = getBrtClockInfo();
-  const [cfg, operatorLinks, logsRes, panelsRes] = await Promise.all([
+  const [cfg, operatorLinks, logsRes, panelsRes, weeklyLateness] = await Promise.all([
     loadDiscordConfig(supabase),
     loadOperatorLinksList(supabase),
     supabase
@@ -1832,6 +2034,7 @@ export async function getDiscordDashboard(
       .order("created_at", { ascending: false })
       .limit(50),
     supabase.from("discord_live_panels").select("target_key,updated_at"),
+    getWeeklyLatenessSummary(supabase, clock.dateIso),
   ]);
 
   const panelRows = (panelsRes.data || []) as Array<{
@@ -1873,6 +2076,7 @@ export async function getDiscordDashboard(
       activeTargets: panelRows.length,
       lastUpdatedAt: lastPanelUpdatedAt,
     },
+    weeklyLateness,
     operatorLinks,
     recentLogs,
     todayStats: {
@@ -1884,6 +2088,7 @@ export async function getDiscordDashboard(
       rechamado: todayLogs.filter((l) => l.alertType === "rechamado" && l.status === "sent").length,
       pauseOverrun: todayLogs.filter((l) => l.alertType === "pause_overrun" && l.status === "sent").length,
       pauseAudit: todayLogs.filter((l) => l.alertType === "pause_audit" && l.status === "sent").length,
+      shiftLate: todayLogs.filter((l) => l.alertType === "shift_late" && l.status === "sent").length,
     },
   };
 }

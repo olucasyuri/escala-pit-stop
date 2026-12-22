@@ -3,13 +3,18 @@ import { unstable_noStore as noStore } from "next/cache";
 import { getServerSessionUser } from "@/lib/authSession";
 import { createNoStoreSupabaseClient } from "@/lib/supabase";
 import {
+  dispatchShiftLateDiscordAlert,
   evaluateAndDispatchDiscordAlerts,
   getDiscordDashboard,
+  loadDiscordConfig,
   normalizeDiscordManagerList,
   sendDailyMapToDiscord,
   sendVoldemortDiscordTest,
+  sendWeeklyLatenessReportToDiscord,
   upsertLivePanelsToDiscord,
 } from "@/lib/discordVoldemort";
+import { auditShiftLatenessForDate } from "@/lib/shiftLatenessAudit";
+import { getSaoPauloTodayIso } from "@/lib/rhidClient";
 import {
   fetchWorkdeskLiveSnapshot,
   normalizeWorkdeskOperatorKey,
@@ -83,6 +88,11 @@ export async function PUT(request: NextRequest) {
       alertRechamadoEnabled?: boolean;
       alertPauseOverrunEnabled?: boolean;
       alertPauseAuditEnabled?: boolean;
+      pauseAuditReturnOnly?: boolean;
+      alertShiftLateEnabled?: boolean;
+      shiftLateToleranceMin?: number;
+      alertWeeklyLateReportEnabled?: boolean;
+      weeklyLateReportTime?: string;
       alertDailyMapEnabled?: boolean;
       queueMinWaiting?: number;
       queueCooldownMin?: number;
@@ -134,11 +144,23 @@ export async function PUT(request: NextRequest) {
       summary_channel_id: (body.summaryChannelId || "").trim() || null,
       manager_discord_ids: normalizeDiscordManagerList(body.managerDiscordIds),
       alert_7min_enabled: Boolean(body.alert7minEnabled),
-      alert_9min_enabled: body.alert9minEnabled !== false,
+      alert_9min_enabled: Boolean(body.alert9minEnabled),
       alert_queue_enabled: Boolean(body.alertQueueEnabled),
-      alert_rechamado_enabled: body.alertRechamadoEnabled !== false,
+      alert_rechamado_enabled: Boolean(body.alertRechamadoEnabled),
       alert_pause_overrun_enabled: body.alertPauseOverrunEnabled !== false,
       alert_pause_audit_enabled: body.alertPauseAuditEnabled !== false,
+      pause_audit_return_only: body.pauseAuditReturnOnly !== false,
+      alert_shift_late_enabled: body.alertShiftLateEnabled !== false,
+      shift_late_tolerance_min: Math.max(
+        1,
+        Math.min(60, Number(body.shiftLateToleranceMin ?? 5))
+      ),
+      alert_weekly_late_report_enabled: body.alertWeeklyLateReportEnabled !== false,
+      weekly_late_report_time: /^\d{2}:\d{2}$/.test(
+        String(body.weeklyLateReportTime || "").trim()
+      )
+        ? String(body.weeklyLateReportTime).trim()
+        : "18:30",
       alert_daily_map_enabled: Boolean(body.alertDailyMapEnabled),
       queue_min_waiting: Math.max(1, Math.min(20, Number(body.queueMinWaiting ?? 3))),
       queue_cooldown_min: Math.max(1, Math.min(60, Number(body.queueCooldownMin ?? 15))),
@@ -273,6 +295,40 @@ export async function POST(request: NextRequest) {
         );
       }
       return NextResponse.json({ ok: true, result: res });
+    }
+
+    if (body?.action === "check_lateness_now") {
+      const dCfg = await loadDiscordConfig(supabase);
+      const res = await auditShiftLatenessForDate(supabase, getSaoPauloTodayIso(), {
+        sendAlerts: true,
+        forceRecheck: true,
+        toleranceMin: dCfg.shiftLateToleranceMin,
+        alertsAllowed: dCfg.enabled && dCfg.alertShiftLateEnabled,
+        onLateAgent: (ev) =>
+          dispatchShiftLateDiscordAlert({
+            supabase,
+            ...ev,
+          }),
+      });
+      if (res.rhidError && res.checkedCount === 0) {
+        return NextResponse.json({ error: res.rhidError }, { status: 400 });
+      }
+      return NextResponse.json({ ok: true, result: res });
+    }
+
+    if (body?.action === "send_weekly_late_report") {
+      const res = await sendWeeklyLatenessReportToDiscord(
+        supabase,
+        getSaoPauloTodayIso(),
+        { manual: true }
+      );
+      if (!res.sent) {
+        return NextResponse.json(
+          { error: res.error || "Falha ao enviar Relatório Semanal de Atrasos." },
+          { status: 400 }
+        );
+      }
+      return NextResponse.json({ ok: true });
     }
 
     return NextResponse.json({ error: "Ação inválida." }, { status: 400 });

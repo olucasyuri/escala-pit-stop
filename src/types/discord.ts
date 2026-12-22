@@ -15,6 +15,8 @@ export type DiscordAlertType =
   | "rechamado"
   | "pause_overrun"
   | "pause_audit"
+  | "shift_late"
+  | "weekly_late_report"
   | "daily_map"
   | "test";
 
@@ -52,6 +54,11 @@ export interface DiscordBotConfigPublic {
   alertRechamadoEnabled: boolean;
   alertPauseOverrunEnabled: boolean;
   alertPauseAuditEnabled: boolean;
+  pauseAuditReturnOnly: boolean;
+  alertShiftLateEnabled: boolean;
+  shiftLateToleranceMin: number;
+  alertWeeklyLateReportEnabled: boolean;
+  weeklyLateReportTime: string;
   alertDailyMapEnabled: boolean;
   queueMinWaiting: number;
   queueCooldownMin: number;
@@ -61,6 +68,32 @@ export interface DiscordBotConfigPublic {
   rechamadoMinCount: number;
   rechamadoCooldownMin: number;
   updatedAt: string | null;
+}
+
+export interface WeeklyLatenessOccurrence {
+  date: string;
+  weekdayShort: string;
+  scheduledStart: string;
+  firstPunch: string;
+  delayMinutes: number;
+}
+
+export interface WeeklyLatenessRankingItem {
+  agentId: string;
+  agentName: string;
+  lateCount: number;
+  totalDelayMinutes: number;
+  avgDelayMinutes: number;
+  occurrences: WeeklyLatenessOccurrence[];
+}
+
+export interface WeeklyLatenessSummary {
+  weekStart: string;
+  weekEnd: string;
+  totalEvents: number;
+  totalDelayMinutes: number;
+  punctualCount: number;
+  ranking: WeeklyLatenessRankingItem[];
 }
 
 export interface DiscordAlertLogItem {
@@ -86,6 +119,7 @@ export interface DiscordDashboardResponse {
     activeTargets: number;
     lastUpdatedAt: string | null;
   };
+  weeklyLateness: WeeklyLatenessSummary;
   operatorLinks: DiscordOperatorLink[];
   recentLogs: DiscordAlertLogItem[];
   todayStats: {
@@ -97,5 +131,6 @@ export interface DiscordDashboardResponse {
     rechamado: number;
     pauseOverrun: number;
     pauseAudit: number;
+    shiftLate: number;
   };
 }

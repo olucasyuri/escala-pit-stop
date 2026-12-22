@@ -158,6 +158,169 @@ export async function fetchRhidActivePersons(): Promise<RawRhidPerson[]> {
     .sort((a, b) => a.name.localeCompare(b.name, "pt-BR"));
 }
 
+let cachedRhidPersons: { list: RawRhidPerson[]; expiresAt: number } | null = null;
+
+export async function getRhidPersonsCached(): Promise<RawRhidPerson[]> {
+  if (cachedRhidPersons && cachedRhidPersons.expiresAt > Date.now()) {
+    return cachedRhidPersons.list;
+  }
+  const list = await fetchRhidActivePersons();
+  cachedRhidPersons = {
+    list,
+    expiresAt: Date.now() + 30 * 60 * 1000, // 30 min
+  };
+  return list;
+}
+
+function normalizeRhidMatchKey(raw: string): string {
+  return String(raw || "")
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/\bsoftcom\b/g, "")
+    .replace(/[^a-z0-9]/g, "")
+    .trim();
+}
+
+function tokenizeRhidName(raw: string): string[] {
+  return String(raw || "")
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/\bsoftcom\b/g, "")
+    .replace(/[^a-z0-9\s]/g, " ")
+    .split(/\s+/)
+    .filter((t) => t.length >= 2);
+}
+
+const RHID_OPERATOR_ALIASES: Record<string, string[]> = {
+  nanda: ["fernanda"],
+};
+
+/**
+ * Matching em duas passagens para evitar colisões de sobrenome
+ * (ex.: "Santos" nunca deve capturar "FABIO FELIPE SANTOS VIANA" antes de "Fabio").
+ */
+export function matchOperatorsToRhidPersons(
+  items: Array<{ key: string; name: string }>,
+  persons: RawRhidPerson[]
+): Map<string, RawRhidPerson | null> {
+  const result = new Map<string, RawRhidPerson | null>();
+  if (items.length === 0 || persons.length === 0) {
+    for (const item of items) result.set(item.key, null);
+    return result;
+  }
+
+  // Deduplica por key mantendo o primeiro nome informado
+  const uniqueItems: Array<{ key: string; name: string }> = [];
+  const seenKeys = new Set<string>();
+  for (const item of items) {
+    if (!item.key || seenKeys.has(item.key)) continue;
+    seenKeys.add(item.key);
+    uniqueItems.push(item);
+  }
+
+  const claimedIds = new Set<number>();
+  const unresolved: Array<{ key: string; name: string }> = [];
+
+  // Passagem 1: correspondências exatas, únicas ou pelo primeiro nome
+  for (const item of uniqueItems) {
+    const opNorm = normalizeRhidMatchKey(item.name || item.key);
+    const opTokens = tokenizeRhidName(item.name || item.key);
+    if (!opNorm) {
+      result.set(item.key, null);
+      continue;
+    }
+
+    const available = persons.filter((p) => !claimedIds.has(p.id));
+
+    // 1) Match exato normalizado
+    const exact = available.find((p) => normalizeRhidMatchKey(p.name) === opNorm);
+    if (exact) {
+      result.set(item.key, exact);
+      claimedIds.add(exact.id);
+      continue;
+    }
+
+    // 2) Todos os tokens contidos
+    if (opTokens.length > 0) {
+      const allTokenMatches = available.filter((p) => {
+        const pTokens = tokenizeRhidName(p.name);
+        return opTokens.every((tok) => pTokens.includes(tok));
+      });
+      if (allTokenMatches.length === 1) {
+        result.set(item.key, allTokenMatches[0]);
+        claimedIds.add(allTokenMatches[0].id);
+        continue;
+      }
+      if (allTokenMatches.length > 1) {
+        const starts = allTokenMatches.filter(
+          (p) => tokenizeRhidName(p.name)[0] === opTokens[0]
+        );
+        if (starts.length === 1) {
+          result.set(item.key, starts[0]);
+          claimedIds.add(starts[0].id);
+          continue;
+        }
+      }
+    }
+
+    unresolved.push(item);
+  }
+
+  // Passagem 2: itens restantes APENAS contra pessoas ainda não reivindicadas
+  for (const item of unresolved) {
+    const opNorm = normalizeRhidMatchKey(item.name || item.key);
+    const opTokens = tokenizeRhidName(item.name || item.key);
+    const unclaimed = persons.filter((p) => !claimedIds.has(p.id));
+    let matched: RawRhidPerson | null = null;
+
+    if (opTokens.length > 0) {
+      const allTokenMatches = unclaimed.filter((p) => {
+        const pTokens = tokenizeRhidName(p.name);
+        return opTokens.every((tok) => pTokens.includes(tok));
+      });
+      if (allTokenMatches.length === 1) {
+        matched = allTokenMatches[0];
+      }
+    }
+
+    if (!matched && opNorm) {
+      const subMatches = unclaimed.filter((p) => {
+        const pk = normalizeRhidMatchKey(p.name);
+        return pk.includes(opNorm) || opNorm.includes(pk);
+      });
+      if (subMatches.length === 1) {
+        matched = subMatches[0];
+      }
+    }
+
+    if (!matched && opTokens.length === 1) {
+      const aliases = RHID_OPERATOR_ALIASES[opTokens[0]] || [];
+      for (const al of aliases) {
+        const hit = unclaimed.filter((p) => tokenizeRhidName(p.name).includes(al));
+        if (hit.length === 1) {
+          matched = hit[0];
+          break;
+        }
+      }
+      if (!matched) {
+        const partial = unclaimed.filter((p) =>
+          tokenizeRhidName(p.name).some((pt) => pt.includes(opTokens[0]))
+        );
+        if (partial.length === 1) {
+          matched = partial[0];
+        }
+      }
+    }
+
+    result.set(item.key, matched);
+    if (matched) claimedIds.add(matched.id);
+  }
+
+  return result;
+}
+
 function parseDateIso(day: RawApuracaoDay): string {
   if (day.dateTimeStr && /^\d{8}$/.test(day.dateTimeStr)) {
     return `${day.dateTimeStr.slice(0, 4)}-${day.dateTimeStr.slice(

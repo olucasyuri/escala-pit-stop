@@ -84,6 +84,14 @@ const ALERT_TYPE_META: Record<
     label: "Pausa × Ponto",
     cls: "bg-emerald-100 text-emerald-800 border-emerald-200",
   },
+  shift_late: {
+    label: "Atraso Entrada",
+    cls: "bg-amber-100 text-amber-900 border-amber-300",
+  },
+  weekly_late_report: {
+    label: "Relat. Semanal",
+    cls: "bg-indigo-100 text-indigo-800 border-indigo-200",
+  },
   daily_map: {
     label: "Mapa do Dia",
     cls: "bg-teal-100 text-teal-800 border-teal-200",
@@ -100,12 +108,13 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
   const [saving, setSaving] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [showGuide, setShowGuide] = useState(true);
+  const [showExtraTvAlerts, setShowExtraTvAlerts] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   // Editable form state
   const [enabled, setEnabled] = useState(false);
   const [deliveryMode, setDeliveryMode] = useState<DiscordDeliveryMode>("dm");
-  const [livePanelEnabled, setLivePanelEnabled] = useState(true);
+  const [livePanelEnabled, setLivePanelEnabled] = useState(false);
   const [botToken, setBotToken] = useState("");
   const [webhookUrl, setWebhookUrl] = useState("");
   const [defaultChannelId, setDefaultChannelId] = useState("");
@@ -114,11 +123,16 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
   const [summaryChannelId, setSummaryChannelId] = useState("");
   const [managers, setManagers] = useState<DiscordManagerLink[]>([]);
   const [alert7min, setAlert7min] = useState(false);
-  const [alert9min, setAlert9min] = useState(true);
+  const [alert9min, setAlert9min] = useState(false);
   const [alertQueue, setAlertQueue] = useState(false);
-  const [alertRechamado, setAlertRechamado] = useState(true);
+  const [alertRechamado, setAlertRechamado] = useState(false);
   const [alertPauseOverrun, setAlertPauseOverrun] = useState(true);
   const [alertPauseAudit, setAlertPauseAudit] = useState(true);
+  const [pauseAuditReturnOnly, setPauseAuditReturnOnly] = useState(true);
+  const [alertShiftLate, setAlertShiftLate] = useState(true);
+  const [shiftLateToleranceMin, setShiftLateToleranceMin] = useState(5);
+  const [alertWeeklyLateReport, setAlertWeeklyLateReport] = useState(true);
+  const [weeklyLateReportTime, setWeeklyLateReportTime] = useState("18:30");
   const [alertDailyMap, setAlertDailyMap] = useState(false);
   const [queueMinWaiting, setQueueMinWaiting] = useState(3);
   const [queueCooldownMin, setQueueCooldownMin] = useState(15);
@@ -158,6 +172,11 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
       setAlertRechamado(d.config.alertRechamadoEnabled);
       setAlertPauseOverrun(d.config.alertPauseOverrunEnabled);
       setAlertPauseAudit(d.config.alertPauseAuditEnabled);
+      setPauseAuditReturnOnly(d.config.pauseAuditReturnOnly ?? true);
+      setAlertShiftLate(d.config.alertShiftLateEnabled ?? true);
+      setShiftLateToleranceMin(d.config.shiftLateToleranceMin ?? 5);
+      setAlertWeeklyLateReport(d.config.alertWeeklyLateReportEnabled ?? true);
+      setWeeklyLateReportTime(d.config.weeklyLateReportTime || "18:30");
       setAlertDailyMap(d.config.alertDailyMapEnabled);
       setQueueMinWaiting(d.config.queueMinWaiting);
       setQueueCooldownMin(d.config.queueCooldownMin);
@@ -234,6 +253,11 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
           alertRechamadoEnabled: alertRechamado,
           alertPauseOverrunEnabled: alertPauseOverrun,
           alertPauseAuditEnabled: alertPauseAudit,
+          pauseAuditReturnOnly,
+          alertShiftLateEnabled: alertShiftLate,
+          shiftLateToleranceMin,
+          alertWeeklyLateReportEnabled: alertWeeklyLateReport,
+          weeklyLateReportTime,
           alertDailyMapEnabled: alertDailyMap,
           queueMinWaiting,
           queueCooldownMin,
@@ -261,7 +285,13 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
   };
 
   const runAction = async (
-    action: "test" | "scan_now" | "send_daily_map" | "refresh_live_panel",
+    action:
+      | "test"
+      | "scan_now"
+      | "send_daily_map"
+      | "refresh_live_panel"
+      | "check_lateness_now"
+      | "send_weekly_late_report",
     successMsg: string
   ) => {
     setBusyAction(action);
@@ -272,12 +302,20 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action }),
       });
-      const json = (await res.json()) as { ok?: boolean; error?: string; result?: { sentCount?: number } };
+      const json = (await res.json()) as {
+        ok?: boolean;
+        error?: string;
+        result?: { sentCount?: number; checkedCount?: number; lateFound?: number; alertsSent?: number };
+      };
       if (!res.ok || !json.ok) {
         throw new Error(json.error || `HTTP ${res.status}`);
       }
       if (action === "scan_now") {
         onToast(`TV varrida! Alertas disparados no Discord: ${json.result?.sentCount ?? 0}`);
+      } else if (action === "check_lateness_now") {
+        onToast(
+          `Atrasos checados (${json.result?.checkedCount ?? 0} avaliados · ${json.result?.lateFound ?? 0} atrasos · ${json.result?.alertsSent ?? 0} enviados)!`
+        );
       } else {
         onToast(successMsg);
       }
@@ -341,7 +379,7 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
                 )}
               </div>
               <p className="mt-1 whitespace-pre-line text-xs text-emerald-100/80">
-                <em>&ldquo;Eu estou sempre observando...&rdquo;</em> · Vigia Fila, Rechamados em Linha, Ligações ≥ 7m (telefone vermelho), ≥ 9m, Mapa do Dia e Pausa × Ponto (&gt; 5m) com botão clicável para abrir o Discord da pessoa.
+                <em>&ldquo;Eu estou sempre observando...&rdquo;</em> · <strong>Modo Focado (Zero Poluição):</strong> envia apenas <strong>Pausas Estouradas</strong>, <strong>Demora &gt; 5m para voltar após bater ponto</strong>, <strong>Atrasos na Entrada (&gt; {shiftLateToleranceMin}m)</strong> e o <strong>Relatório Semanal toda sexta</strong>.
               </p>
             </div>
           </div>
@@ -363,18 +401,36 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
                   disabled={busyAction !== null}
                   onClick={() =>
                     void runAction(
-                      "refresh_live_panel",
-                      "📌 Painel Vivo criado/atualizado no seu Discord!"
+                      "check_lateness_now",
+                      "Atrasos de entrada checados!"
                     )
                   }
                   className="inline-flex items-center gap-1.5 rounded-xl border border-amber-300/40 bg-amber-500/25 px-3 py-2 text-xs font-bold text-amber-100 hover:bg-amber-500/40 disabled:opacity-60"
                 >
-                  {busyAction === "refresh_live_panel" ? (
+                  {busyAction === "check_lateness_now" ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
                   ) : (
                     <Radio className="h-3.5 w-3.5" />
                   )}
-                  📌 Painel Vivo Agora
+                  🕐 Checar Atrasos
+                </button>
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={() =>
+                    void runAction(
+                      "send_weekly_late_report",
+                      "📊 Relatório semanal de atrasos enviado no Discord!"
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-300/40 bg-indigo-500/25 px-3 py-2 text-xs font-bold text-indigo-100 hover:bg-indigo-500/40 disabled:opacity-60"
+                >
+                  {busyAction === "send_weekly_late_report" ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <MapIcon className="h-3.5 w-3.5" />
+                  )}
+                  📊 Relatório Semanal
                 </button>
                 <button
                   type="button"
@@ -382,29 +438,14 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
                   onClick={() =>
                     void runAction("scan_now", "TV varrida e alertas processados!")
                   }
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-300/40 bg-indigo-500/25 px-3 py-2 text-xs font-bold text-indigo-100 hover:bg-indigo-500/40 disabled:opacity-60"
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-teal-300/40 bg-teal-500/25 px-3 py-2 text-xs font-bold text-teal-100 hover:bg-teal-500/40 disabled:opacity-60"
                 >
                   {busyAction === "scan_now" ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
                   ) : (
                     <Bot className="h-3.5 w-3.5" />
                   )}
-                  Varrer TV Agora
-                </button>
-                <button
-                  type="button"
-                  disabled={busyAction !== null}
-                  onClick={() =>
-                    void runAction("send_daily_map", "Mapa do Dia enviado no Discord!")
-                  }
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-teal-300/40 bg-teal-500/25 px-3 py-2 text-xs font-bold text-teal-100 hover:bg-teal-500/40 disabled:opacity-60"
-                >
-                  {busyAction === "send_daily_map" ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <MapIcon className="h-3.5 w-3.5" />
-                  )}
-                  Enviar Mapa do Dia
+                  Varrer TV
                 </button>
                 <button
                   type="button"
@@ -481,15 +522,13 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
       )}
 
       {/* KPIs de Hoje */}
-      <section className="grid grid-cols-2 gap-3 sm:grid-cols-4 xl:grid-cols-7">
+      <section className="grid grid-cols-2 gap-3 sm:grid-cols-5">
         {[
           ["Enviados Hoje", data?.todayStats.sent ?? 0, "text-emerald-700"],
-          ["7m Vermelho", data?.todayStats.talk7m ?? 0, "text-orange-700"],
-          ["9m Crítico", data?.todayStats.talk9m ?? 0, "text-rose-700"],
-          ["Estouro Pausa", data?.todayStats.pauseOverrun ?? 0, "text-rose-800"],
-          ["Rechamados", data?.todayStats.rechamado ?? 0, "text-purple-700"],
-          ["Fila", data?.todayStats.queue ?? 0, "text-amber-700"],
-          ["Pausa × Ponto", data?.todayStats.pauseAudit ?? 0, "text-emerald-800"],
+          ["Estouro Pausa", data?.todayStats.pauseOverrun ?? 0, "text-rose-700"],
+          ["Volta > 5m", data?.todayStats.pauseAudit ?? 0, "text-emerald-800"],
+          ["Atrasos Hoje", data?.todayStats.shiftLate ?? 0, "text-amber-700"],
+          ["Atrasos Semana", data?.weeklyLateness.totalEvents ?? 0, "text-indigo-700"],
         ].map(([label, val, cls]) => (
           <div key={String(label)} className="rounded-2xl border border-slate-200 bg-white p-3.5 shadow-sm">
             <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
@@ -691,38 +730,19 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
 
               {/* Gatilhos + Gestores */}
               <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/70 p-4">
-                <label className="flex cursor-pointer items-center justify-between gap-2 rounded-lg border border-emerald-300 bg-emerald-50/90 px-3 py-2.5 text-xs font-extrabold text-emerald-950">
-                  <div>
-                    <span>📌 Painel Vivo Único (1 msg que se auto-edita a cada 1 min — Zero Spam)</span>
-                    <p className="mt-0.5 text-[10px] font-medium text-emerald-800">
-                      Mostra ligações ≥ {talkWarnMin}m, rechamados ≥ 2x, pausas estouradas e fila sem poluir o privado.
-                    </p>
-                  </div>
-                  <input
-                    type="checkbox"
-                    checked={livePanelEnabled}
-                    disabled={!isAdmin}
-                    onChange={(e) => setLivePanelEnabled(e.target.checked)}
-                    className="h-4 w-4 shrink-0 accent-emerald-600"
-                  />
-                </label>
-
-                <p className="text-[11px] font-bold uppercase tracking-wider text-slate-600">
-                  Notificações Sonoras (nova msg — somente exceções)
+                <p className="text-[11px] font-bold uppercase tracking-wider text-emerald-800">
+                  Alertas Principais (Modo Focado — Zero Poluição)
                 </p>
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                   {[
-                    ["Telefone Vermelho (7m+ — se off, só no Painel)", alert7min, setAlert7min],
-                    ["Ligações Críticas (>9m)", alert9min, setAlert9min],
-                    ["Estouro de Pausas (10/20/Banh.)", alertPauseOverrun, setAlertPauseOverrun],
-                    ["Rechamados em Linha", alertRechamado, setAlertRechamado],
-                    ["Pausa × Ponto (>5m)", alertPauseAudit, setAlertPauseAudit],
-                    ["Clientes em Fila (se off, só no Painel)", alertQueue, setAlertQueue],
-                    ["Mapa do Dia (12h/15h/18:30)", alertDailyMap, setAlertDailyMap],
+                    ["⏰ Pausas estouradas (10/20/Banh.)", alertPauseOverrun, setAlertPauseOverrun],
+                    ["🔙 Demora > 5m p/ voltar após ponto", alertPauseAudit, setAlertPauseAudit],
+                    [`🕐 Atraso na entrada (> ${shiftLateToleranceMin}m)`, alertShiftLate, setAlertShiftLate],
+                    [`📊 Relatório semanal toda sexta (${weeklyLateReportTime})`, alertWeeklyLateReport, setAlertWeeklyLateReport],
                   ].map(([lbl, checked, setter]) => (
                     <label
                       key={String(lbl)}
-                      className="flex cursor-pointer items-center gap-2 rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs font-semibold text-slate-800"
+                      className="flex cursor-pointer items-center gap-2 rounded-lg border border-emerald-200 bg-white px-2.5 py-2 text-xs font-bold text-slate-900"
                     >
                       <input
                         type="checkbox"
@@ -740,35 +760,18 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
                   ))}
                 </div>
 
-                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-7">
-                  <div>
-                    <label className="block text-[10px] font-bold text-slate-600">
-                      Aviso Lig. (m)
-                    </label>
-                    <input
-                      type="number"
-                      min={1}
-                      max={30}
-                      value={talkWarnMin}
-                      disabled={!isAdmin}
-                      onChange={(e) => setTalkWarnMin(Number(e.target.value) || 7)}
-                      className="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-xs"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[10px] font-bold text-slate-600">
-                      Crítico (m)
-                    </label>
-                    <input
-                      type="number"
-                      min={2}
-                      max={60}
-                      value={talkCritMin}
-                      disabled={!isAdmin}
-                      onChange={(e) => setTalkCritMin(Number(e.target.value) || 9)}
-                      className="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-xs"
-                    />
-                  </div>
+                <label className="flex cursor-pointer items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-[11px] font-semibold text-slate-700">
+                  <span>No Discord, avisar Pausa × Ponto apenas quando demorar &gt; 5m para voltar após bater o ponto</span>
+                  <input
+                    type="checkbox"
+                    checked={pauseAuditReturnOnly}
+                    disabled={!isAdmin}
+                    onChange={(e) => setPauseAuditReturnOnly(e.target.checked)}
+                    className="h-3.5 w-3.5 shrink-0 accent-emerald-600"
+                  />
+                </label>
+
+                <div className="grid grid-cols-3 gap-2">
                   <div>
                     <label className="block text-[10px] font-bold text-slate-600">
                       Estouro +(m)
@@ -779,70 +782,216 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
                       max={15}
                       value={pauseOverrunGraceMin}
                       disabled={!isAdmin}
-                      onChange={(e) => setPauseOverrunGraceMin(Math.max(0, Number(e.target.value) || 0))}
+                      onChange={(e) =>
+                        setPauseOverrunGraceMin(Math.max(0, Number(e.target.value) || 0))
+                      }
                       className="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-xs"
                     />
                   </div>
                   <div>
                     <label className="block text-[10px] font-bold text-slate-600">
-                      Fila mín.
-                    </label>
-                    <input
-                      type="number"
-                      min={1}
-                      max={20}
-                      value={queueMinWaiting}
-                      disabled={!isAdmin}
-                      onChange={(e) => setQueueMinWaiting(Number(e.target.value) || 3)}
-                      className="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-xs"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[10px] font-bold text-slate-600">
-                      Cooldown Fila (m)
+                      Tol. Atraso (m)
                     </label>
                     <input
                       type="number"
                       min={1}
                       max={60}
-                      value={queueCooldownMin}
-                      disabled={!isAdmin}
-                      onChange={(e) => setQueueCooldownMin(Number(e.target.value) || 15)}
-                      className="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-xs"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[10px] font-bold text-slate-600">
-                      Recham. mín. (x)
-                    </label>
-                    <input
-                      type="number"
-                      min={2}
-                      max={10}
-                      value={rechamadoMinCount}
+                      value={shiftLateToleranceMin}
                       disabled={!isAdmin}
                       onChange={(e) =>
-                        setRechamadoMinCount(Math.max(2, Number(e.target.value) || 3))
+                        setShiftLateToleranceMin(Math.max(1, Number(e.target.value) || 5))
                       }
                       className="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-xs"
                     />
                   </div>
                   <div>
                     <label className="block text-[10px] font-bold text-slate-600">
-                      Cooldown Rech. (m)
+                      Sexta às (HH:MM)
                     </label>
                     <input
-                      type="number"
-                      min={5}
-                      max={180}
-                      value={rechamadoCooldownMin}
+                      type="text"
+                      value={weeklyLateReportTime}
                       disabled={!isAdmin}
-                      onChange={(e) =>
-                        setRechamadoCooldownMin(Math.max(5, Number(e.target.value) || 60))
-                      }
+                      placeholder="18:30"
+                      onChange={(e) => setWeeklyLateReportTime(e.target.value)}
                       className="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-xs"
                     />
                   </div>
+                </div>
+
+                {/* Alertas extras recolhidos por padrão */}
+                <div className="rounded-lg border border-slate-200 bg-white">
+                  <button
+                    type="button"
+                    onClick={() => setShowExtraTvAlerts((v) => !v)}
+                    className="flex w-full items-center justify-between px-3 py-2 text-[11px] font-bold text-slate-600 hover:bg-slate-50"
+                  >
+                    <span>Alertas Extras da TV (desligados para evitar poluição)</span>
+                    <span className="text-[10px] text-slate-400">
+                      {showExtraTvAlerts ? "Ocultar ▲" : "Expandir ▼"}
+                    </span>
+                  </button>
+                  {showExtraTvAlerts && (
+                    <div className="space-y-2.5 border-t border-slate-100 p-3">
+                      <label className="flex cursor-pointer items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2 text-xs font-semibold text-slate-800">
+                        <span>📌 Painel Vivo Único (1 msg que se auto-edita)</span>
+                        <input
+                          type="checkbox"
+                          checked={livePanelEnabled}
+                          disabled={!isAdmin}
+                          onChange={(e) => setLivePanelEnabled(e.target.checked)}
+                          className="h-3.5 w-3.5 accent-emerald-600"
+                        />
+                      </label>
+                      <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                        {[
+                          ["Telefone Vermelho (7m+)", alert7min, setAlert7min],
+                          ["Ligações Críticas (>9m)", alert9min, setAlert9min],
+                          ["Rechamados em Linha", alertRechamado, setAlertRechamado],
+                          ["Clientes em Fila", alertQueue, setAlertQueue],
+                          ["Mapa do Dia (12h/15h/18:30)", alertDailyMap, setAlertDailyMap],
+                        ].map(([lbl, checked, setter]) => (
+                          <label
+                            key={String(lbl)}
+                            className="flex cursor-pointer items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[11px] font-semibold text-slate-700"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={Boolean(checked)}
+                              disabled={!isAdmin}
+                              onChange={(e) =>
+                                (setter as React.Dispatch<React.SetStateAction<boolean>>)(
+                                  e.target.checked
+                                )
+                              }
+                              className="h-3.5 w-3.5 accent-emerald-600"
+                            />
+                            <span>{String(lbl)}</span>
+                          </label>
+                        ))}
+                      </div>
+                      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                        <div>
+                          <label className="block text-[10px] font-bold text-slate-600">
+                            Aviso Lig. (m)
+                          </label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={30}
+                            value={talkWarnMin}
+                            disabled={!isAdmin}
+                            onChange={(e) => setTalkWarnMin(Number(e.target.value) || 7)}
+                            className="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-xs"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[10px] font-bold text-slate-600">
+                            Crítico (m)
+                          </label>
+                          <input
+                            type="number"
+                            min={2}
+                            max={60}
+                            value={talkCritMin}
+                            disabled={!isAdmin}
+                            onChange={(e) => setTalkCritMin(Number(e.target.value) || 9)}
+                            className="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-xs"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[10px] font-bold text-slate-600">
+                            Fila mín.
+                          </label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={20}
+                            value={queueMinWaiting}
+                            disabled={!isAdmin}
+                            onChange={(e) => setQueueMinWaiting(Number(e.target.value) || 3)}
+                            className="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-xs"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[10px] font-bold text-slate-600">
+                            Cooldown Fila (m)
+                          </label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={60}
+                            value={queueCooldownMin}
+                            disabled={!isAdmin}
+                            onChange={(e) => setQueueCooldownMin(Number(e.target.value) || 15)}
+                            className="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-xs"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[10px] font-bold text-slate-600">
+                            Recham. mín. (x)
+                          </label>
+                          <input
+                            type="number"
+                            min={2}
+                            max={10}
+                            value={rechamadoMinCount}
+                            disabled={!isAdmin}
+                            onChange={(e) =>
+                              setRechamadoMinCount(Math.max(2, Number(e.target.value) || 3))
+                            }
+                            className="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-xs"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[10px] font-bold text-slate-600">
+                            Cooldown Rech. (m)
+                          </label>
+                          <input
+                            type="number"
+                            min={5}
+                            max={180}
+                            value={rechamadoCooldownMin}
+                            disabled={!isAdmin}
+                            onChange={(e) =>
+                              setRechamadoCooldownMin(Math.max(5, Number(e.target.value) || 60))
+                            }
+                            className="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-xs"
+                          />
+                        </div>
+                      </div>
+                      {isAdmin && (
+                        <div className="flex flex-wrap gap-2 pt-1">
+                          <button
+                            type="button"
+                            disabled={busyAction !== null}
+                            onClick={() =>
+                              void runAction(
+                                "refresh_live_panel",
+                                "📌 Painel Vivo criado/atualizado no seu Discord!"
+                              )
+                            }
+                            className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-bold text-slate-700 hover:bg-slate-100"
+                          >
+                            📌 Painel Vivo Agora
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busyAction !== null}
+                            onClick={() =>
+                              void runAction(
+                                "send_daily_map",
+                                "Mapa do Dia enviado no Discord!"
+                              )
+                            }
+                            className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-bold text-slate-700 hover:bg-slate-100"
+                          >
+                            Enviar Mapa do Dia
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 {/* Destinatários no Privado (DM) / Gestores */}
@@ -1021,6 +1170,71 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
                 </tbody>
               </table>
             </div>
+          </section>
+
+          {/* Ranking Semanal de Atrasos (Seg–Sex) */}
+          <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-5 py-4">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">
+                  📊 Ranking de Atrasos da Semana ({data?.weeklyLateness.weekStart.slice(8, 10)}/{data?.weeklyLateness.weekStart.slice(5, 7)} a {data?.weeklyLateness.weekEnd.slice(8, 10)}/{data?.weeklyLateness.weekEnd.slice(5, 7)})
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Batidas com mais de <strong>{shiftLateToleranceMin} min</strong> após o início definido na escala. Enviado automaticamente toda sexta às <strong>{weeklyLateReportTime}</strong>.
+                </p>
+              </div>
+              <span className="rounded-full bg-indigo-50 px-3 py-1 text-[11px] font-bold text-indigo-800 ring-1 ring-indigo-200">
+                {data?.weeklyLateness.totalEvents ?? 0} atraso(s) · +{data?.weeklyLateness.totalDelayMinutes ?? 0} min · {data?.weeklyLateness.punctualCount ?? 0} pontuais
+              </span>
+            </div>
+            {(data?.weeklyLateness.ranking.length ?? 0) === 0 ? (
+              <div className="px-6 py-7 text-center text-xs text-slate-500">
+                <CheckCircle2 className="mx-auto mb-2 h-6 w-6 text-emerald-500" />
+                Nenhum atraso acima de {shiftLateToleranceMin} min registrado nesta semana até o momento.
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[680px] border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200 bg-slate-50 text-left text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                      <th className="px-4 py-2.5">#</th>
+                      <th className="px-3 py-2.5">Colaborador</th>
+                      <th className="px-3 py-2.5 text-center">Qtd.</th>
+                      <th className="px-3 py-2.5 text-center">Total Atraso</th>
+                      <th className="px-4 py-2.5">Ocorrências (Escala → Ponto)</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {data?.weeklyLateness.ranking.map((item, idx) => (
+                      <tr key={item.agentId} className="hover:bg-slate-50">
+                        <td className="px-4 py-2 font-mono font-bold text-slate-600">
+                          {idx === 0 ? "🥇" : idx === 1 ? "🥈" : idx === 2 ? "🥉" : `${idx + 1}.`}
+                        </td>
+                        <td className="px-3 py-2 font-bold text-slate-900">
+                          {item.agentName}
+                        </td>
+                        <td className="px-3 py-2 text-center">
+                          <span className="inline-flex rounded-full bg-amber-100 px-2 py-0.5 font-mono text-[11px] font-extrabold text-amber-900">
+                            {item.lateCount}x
+                          </span>
+                        </td>
+                        <td className="px-3 py-2 text-center font-mono font-bold text-rose-700">
+                          +{item.totalDelayMinutes}m
+                        </td>
+                        <td className="px-4 py-2 text-[11px] text-slate-600">
+                          {item.occurrences
+                            .map(
+                              (o) =>
+                                `${o.weekdayShort} ${o.scheduledStart}→${o.firstPunch} (+${o.delayMinutes}m)`
+                            )
+                            .join(" · ")}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </section>
 
           {/* Log de Alertas Disparados */}
