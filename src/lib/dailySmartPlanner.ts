@@ -17,6 +17,7 @@ import {
 } from "@/lib/scheduleEngine";
 import {
   COLLEGE_MAX_1820,
+  FIXED_CLOSERS_1820,
   FIXED_CLOSERS_19,
   matchTelephonyStatForAgent,
   measurePauseStats,
@@ -192,7 +193,7 @@ export interface MonthlySmartPlan {
 }
 
 const MORNING_CANDIDATES = ["07:00", "07:30", "08:00", "08:30", "09:00"];
-const AFTERNOON_MID_CANDIDATES = ["09:48", "10:00", "10:30", "10:48", "11:08"];
+const AFTERNOON_MID_CANDIDATES = ["10:30", "10:48"];
 const INTERN_CANDIDATES = ["07:00", "07:30", "08:00"];
 
 const WEEKDAY_SHORT_BY_IDX: Record<number, string> = {
@@ -709,11 +710,19 @@ function buildSingleDaySmartPlan(
       if (FIXED_CLOSERS_19.has(nk)) {
         assignedStart.set(e.agent.id, "11:48");
         lockedIds.add(e.agent.id);
+      } else if (FIXED_CLOSERS_1820.has(nk)) {
+        assignedStart.set(e.agent.id, "11:08");
+        lockedIds.add(e.agent.id);
+      } else if (
+        e.agent.period === "tarde" &&
+        !AFTERNOON_MID_CANDIDATES.includes(e.currentStart)
+      ) {
+        assignedStart.set(e.agent.id, "10:48");
       } else if (
         COLLEGE_MAX_1820.has(nk) &&
         timeToMinutes(e.currentStart) + e.agent.dailyMinutes > 18 * 60 + 20
       ) {
-        assignedStart.set(e.agent.id, "11:08");
+        assignedStart.set(e.agent.id, "10:48");
       } else {
         assignedStart.set(e.agent.id, e.currentStart);
       }
@@ -721,6 +730,8 @@ function buildSingleDaySmartPlan(
 
     const morningOrIntern = workingEntries.filter((e) => e.agent.period !== "tarde");
     const minOpeners = Math.min(2, morningOrIntern.length);
+    const workingAfternoonCount = workingEntries.filter((x) => x.agent.period === "tarde").length;
+    const min17hTarget = Math.min(5, workingAfternoonCount);
 
     const ensureOpeners = () => {
       const curOpeners = workingEntries.filter(
@@ -762,6 +773,20 @@ function buildSingleDaySmartPlan(
         const excess = Math.max(0, cap - (dem + 6));
         const w = peakHours.has(h) ? 3.2 : dem >= 14 ? 1.8 : 1.0;
         score += deficit * deficit * w + excess * 0.08;
+      }
+      // Garante cobertura mínima nas 17h–18h sem invadir o horário das 18h+ (restrito ao quarteto de fechamento)
+      if ((demandByHour[17] ?? 0) >= 10) {
+        let full17hCount = 0;
+        for (const t of trialList) {
+          const sMin = timeToMinutes(t.start);
+          const eMin = sMin + t.agent.dailyMinutes;
+          if (sMin <= 17 * 60 && eMin >= 18 * 60) {
+            full17hCount += 1;
+          }
+        }
+        if (full17hCount < min17hTarget) {
+          score += (min17hTarget - full17hCount) * 45;
+        }
       }
       for (const e of workingEntries) {
         if ((startMap.get(e.agent.id) ?? e.currentStart) !== e.currentStart) {
@@ -882,11 +907,13 @@ function buildSingleDaySmartPlan(
     const constraintTag =
       FIXED_CLOSERS_19.has(nk) && !dayInfo.isSaturday
         ? "Fechamento 19h"
-        : COLLEGE_MAX_1820.has(nk) && !dayInfo.isSaturday
-          ? "Faculdade ≤18:20"
-          : e.profile.avgPausesPerDay >= 8
-            ? `Alerta ${e.profile.avgPausesPerDay.toFixed(0)} pausas/d`
-            : undefined;
+        : FIXED_CLOSERS_1820.has(nk) && !dayInfo.isSaturday
+          ? "Fechamento 18:20"
+          : COLLEGE_MAX_1820.has(nk) && !dayInfo.isSaturday
+            ? "Faculdade ≤18:20"
+            : e.profile.avgPausesPerDay >= 8
+              ? `Alerta ${e.profile.avgPausesPerDay.toFixed(0)} pausas/d`
+              : undefined;
 
     const { p1Label, lancheLabel, p2Label, pausesSummary } = computePauseLabels(
       e.agent,
@@ -904,8 +931,15 @@ function buildSingleDaySmartPlan(
       reason = closerOffToday
         ? "Fechamento prioritário 11:48–19:00 (cobrindo folga/férias no trio de fechamento)."
         : "Mantido no trio fixo de fechamento até 19:00 com pausas NR-17 escalonadas.";
+    } else if (FIXED_CLOSERS_1820.has(nk)) {
+      reason =
+        "Fechamento fixo 11:08–18:20 compondo o quarteto das 18h (Jonas, Marlisson, Nanda e Fábio).";
+    } else if (e.agent.period === "tarde" && sugStart === "10:48") {
+      reason = COLLEGE_MAX_1820.has(nk)
+        ? "Mantido em 10:48–18:00 garantindo cobertura das 17h–18h (respeita faculdade ≤18:20 e libera 18h+ ao quarteto)."
+        : "Alocado em 10:48–18:00 garantindo cobertura das 17h–18h e deixando 18h+ apenas para o quarteto de fechamento.";
     } else if (changedArrival && COLLEGE_MAX_1820.has(nk)) {
-      reason = `Antecipado para ${sugStart}–${sugEnd} (respeita faculdade ≤18:20) para reforçar o pico das 10h–11h.`;
+      reason = `Ajustado para ${sugStart}–${sugEnd} (respeita faculdade ≤18:20) reforçando a tarde sem passar das 18:00.`;
     } else if (changedArrival && sugStart === "07:00" && openerOffToday) {
       reason = `Cobre abertura às 07:00 devido à folga/OFF na abertura deste dia.`;
     } else if (changedArrival && vacationOffCount > 0) {
@@ -1317,11 +1351,13 @@ export function buildMonthlySmartPlan(params: {
       ? "Em Férias"
       : FIXED_CLOSERS_19.has(nk)
         ? "Fechamento 19h"
-        : COLLEGE_MAX_1820.has(nk)
-          ? "Faculdade ≤18:20"
-          : profile.avgPausesPerDay >= 8
-            ? `Alerta ${profile.avgPausesPerDay.toFixed(0)} pausas/d`
-            : undefined;
+        : FIXED_CLOSERS_1820.has(nk)
+          ? "Fechamento 18:20"
+          : COLLEGE_MAX_1820.has(nk)
+            ? "Faculdade ≤18:20"
+            : profile.avgPausesPerDay >= 8
+              ? `Alerta ${profile.avgPausesPerDay.toFixed(0)} pausas/d`
+              : undefined;
 
     let monthNote = "";
     if (d.isFullMonthVacation) {
@@ -1330,6 +1366,13 @@ export function buildMonthlySmartPlan(params: {
       monthNote = `Férias parciais (${d.vacationRangeLabel}) — trabalha ${d.workingDaysCount}d no mês.`;
     } else if (FIXED_CLOSERS_19.has(nk)) {
       monthNote = "Fechamento fixo 11:48–19:00 com pausas NR-17 escalonadas.";
+    } else if (FIXED_CLOSERS_1820.has(nk)) {
+      monthNote =
+        "Fechamento fixo 11:08–18:20 (quarteto das 18h com Marlisson, Nanda e Fábio).";
+    } else if (ag.period === "tarde" && d.recommendedWeekdayStart === "10:48") {
+      monthNote = COLLEGE_MAX_1820.has(nk)
+        ? "10:48–18:00 cobrindo 17h–18h (respeita faculdade ≤18:20 e libera 18h+ ao quarteto)."
+        : "10:48–18:00 cobrindo 17h–18h e deixando 18h+ apenas para o quarteto de fechamento.";
     } else if (changedWeekdayArrival && COLLEGE_MAX_1820.has(nk)) {
       monthNote = `Ajustado p/ ${d.recommendedWeekdayStart}–${d.recommendedWeekdayEnd} (faculdade ≤18:20) reforçando picos.`;
     } else if (changedWeekdayArrival && vacationVoiceAgentsCount > 0) {

@@ -90,13 +90,15 @@ export interface AgentCoachingInsight {
 }
 
 const MORNING_CANDIDATES = ["07:00", "07:30", "08:00", "08:30", "09:00"];
-const AFTERNOON_MID_CANDIDATES = ["09:48", "10:00", "10:30", "10:48", "11:08"];
+const AFTERNOON_MID_CANDIDATES = ["10:30", "10:48"];
 const INTERN_CANDIDATES = ["07:00", "07:30", "08:00"];
 
 // Restrições operacionais da gestão:
 // - Fechamento 19:00 (11:48-19:00): apenas Fábio, Nanda e Marlisson
-// - Maria Fernanda: faculdade à noite (saída máxima 18:20)
+// - Fechamento 18:20 (11:08-18:20): Jonas (compõe o quarteto das 18h)
+// - Maria Fernanda: faculdade à noite (saída máxima 18:20; demais da tarde saem até 18:00)
 export const FIXED_CLOSERS_19 = new Set(["fabio", "nanda", "marlisson"]);
+export const FIXED_CLOSERS_1820 = new Set(["jonas"]);
 export const COLLEGE_MAX_1820 = new Set(["mariafernanda"]);
 
 export function normalizeAgentNameKey(name: string): string {
@@ -652,6 +654,7 @@ export function buildScheduleOptimizationPlan(
     const baseNeed = slot ? slot.erlangNeededAvg : 0;
     targetOnline[h] = baseNeed;
     if (h === 7 && dem >= 1) targetOnline[h] = Math.max(2, targetOnline[h]);
+    if (h === 17 && dem >= 10) targetOnline[h] = Math.max(5, targetOnline[h]);
     if (h === 18 && dem >= 3) targetOnline[h] = Math.max(3, targetOnline[h]);
     if (h === 19) targetOnline[h] = 0;
 
@@ -693,13 +696,18 @@ export function buildScheduleOptimizationPlan(
 
   // Otimização global iterativa (coordinate descent) partindo da escala atual:
   // - Mantém Fábio, Nanda e Marlisson fixos no fechamento 11:48–19:00 (3 fechadores)
-  // - Bloqueia Maria Fernanda (faculdade) e demais da tarde intermediária para sair até no máximo 18:20
+  // - Mantém Jonas fixo em 11:08–18:20 (quarteto das 18h: Jonas, Marlisson, Nanda e Fábio)
+  // - Demais operadores da tarde ficam entre 10:30–17:42 e 10:48–18:00 (cobertura 17h–18h sem passar das 18h)
   const assignedStart = new Map<string, string>(
     voiceAgents.map((a) => {
       const nk = normalizeKey(a.name);
       if (FIXED_CLOSERS_19.has(nk)) return [a.id, "11:48"];
+      if (FIXED_CLOSERS_1820.has(nk)) return [a.id, "11:08"];
+      if (a.period === "tarde" && !AFTERNOON_MID_CANDIDATES.includes(a.defaultStart)) {
+        return [a.id, "10:48"];
+      }
       if (COLLEGE_MAX_1820.has(nk) && timeToMinutes(a.defaultStart) + a.dailyMinutes > 18 * 60 + 20) {
-        return [a.id, "11:08"];
+        return [a.id, "10:48"];
       }
       return [a.id, a.defaultStart];
     })
@@ -714,8 +722,8 @@ export function buildScheduleOptimizationPlan(
     let improvedAny = false;
     for (const ag of voiceAgents) {
       const nk = normalizeKey(ag.name);
-      // Os 3 fechadores fixos (Fábio, Nanda, Marlisson) ficam travados em 11:48–19:00
-      if (FIXED_CLOSERS_19.has(nk)) continue;
+      // Quarteto das 18h fixo (Fábio, Nanda, Marlisson às 19:00; Jonas às 18:20)
+      if (FIXED_CLOSERS_19.has(nk) || FIXED_CLOSERS_1820.has(nk)) continue;
 
       const candidates =
         ag.period === "estagiário"
@@ -883,17 +891,25 @@ export function buildScheduleOptimizationPlan(
     const nk = normalizeKey(ag.name);
     const constraintTag = FIXED_CLOSERS_19.has(nk)
       ? "Fechamento 19h"
-      : COLLEGE_MAX_1820.has(nk)
-        ? "Faculdade ≤18:20"
-        : undefined;
+      : FIXED_CLOSERS_1820.has(nk)
+        ? "Fechamento 18:20"
+        : COLLEGE_MAX_1820.has(nk)
+          ? "Faculdade ≤18:20"
+          : undefined;
 
     let reason = FIXED_CLOSERS_19.has(nk)
       ? "Mantido no trio de fechamento até 19:00 (Fábio, Nanda e Marlisson) com pausas NR-17 sem choque."
-      : "Horário já bem posicionado nos picos da Central; apenas escalonamento NR-17 sem choque de pausas.";
-    if (changedWeekday) {
+      : FIXED_CLOSERS_1820.has(nk)
+        ? "Fechamento fixo 11:08–18:20 compondo o quarteto das 18h (Jonas, Marlisson, Nanda e Fábio)."
+        : ag.period === "tarde" && sugStart === "10:48"
+          ? "Ajustado para 10:48–18:00 cobrindo toda a faixa das 17h–18h sem passar das 18h."
+          : "Horário já bem posicionado nos picos da Central; apenas escalonamento NR-17 sem choque de pausas.";
+    if (changedWeekday && !FIXED_CLOSERS_19.has(nk) && !FIXED_CLOSERS_1820.has(nk)) {
       const diffMin = timeToMinutes(sugStart) - timeToMinutes(ag.defaultStart);
       if (COLLEGE_MAX_1820.has(nk)) {
-        reason = `Antecipa para ${sugStart}–${sugEnd} (respeita aula na faculdade saindo antes das 18:20) e reforça o pico das 10h–11h (${peakMorningAbd.toFixed(0)}% abandono).`;
+        reason = `Ajustado para ${sugStart}–${sugEnd} (respeita faculdade ≤18:20 e reforça 17h–18h sem passar das 18:00).`;
+      } else if (ag.period === "tarde" && sugStart === "10:48") {
+        reason = `Alocado em 10:48–18:00 garantindo cobertura das 17h–18h e deixando 18h+ apenas para o quarteto de fechamento.`;
       } else if (ag.period === "tarde" && diffMin < 0) {
         reason = `Antecipa entrada para ${sugStart}–${sugEnd} para reforçar o pico crítico das 10h–11h (${peakMorningAbd.toFixed(0)}% abandono).`;
       } else if (ag.period === "manhã" && diffMin > 0) {
