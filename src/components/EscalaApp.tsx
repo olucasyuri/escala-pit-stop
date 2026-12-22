@@ -101,6 +101,7 @@ import {
   getTodayIso,
   getTodayWeekdayIndex,
   getWeekday,
+  parseIsoDate,
   resolveAgentShiftForDate,
   timeToMinutes,
 } from "@/lib/scheduleEngine";
@@ -110,9 +111,11 @@ import {
   buildScheduleOptimizationPlan,
 } from "@/lib/scheduleOptimizer";
 import {
+  buildMonthlySmartPlan,
   buildWeeklySmartPlan,
   type DailySmartAgentItem,
   type DailySmartPlan,
+  type MonthlySmartPlan,
   type WeeklySmartPlan,
 } from "@/lib/dailySmartPlanner";
 import type { TelephonyAnalyticsResponse } from "@/types/telephony";
@@ -153,8 +156,8 @@ const SECTION_META: Record<
     subtitle: "Linha do tempo em cascata, ajuste rápido de horários/pausas e sobra/falta",
   },
   smart_planner: {
-    title: "Escala Inteligente — Chegadas & Pausas por Dia",
-    subtitle: "Sugestão diária de chegada e pausas NR-17 cruzando desempenho da Central com as folgas de cada dia",
+    title: "Projeção Mensal — Chegadas, Pausas & Férias",
+    subtitle: "Sugestão mensal e diária de chegadas e pausas NR-17 cruzando desempenho da Central, folgas e férias",
   },
   controldesk: {
     title: "Control Desk — Torre de Sábados & Folgas",
@@ -227,6 +230,13 @@ export function EscalaApp({
   const [hourlyDayIdx, setHourlyDayIdx] = useState<number>(() =>
     getTodayWeekdayIndex()
   );
+  const [plannerMonth, setPlannerMonth] = useState<{ year: number; month: number }>(() => {
+    const { year, month, day } = parseIsoDate(getTodayIso());
+    if (day >= 15) {
+      return month === 12 ? { year: year + 1, month: 1 } : { year, month: month + 1 };
+    }
+    return { year, month };
+  });
   const lastCalendarDayRef = useRef<string>(getTodayIso());
 
   // Ao virar o dia com o site aberto, acompanha automaticamente o calendário
@@ -672,6 +682,7 @@ export function EscalaApp({
         agents: workspace.agents,
         shifts: workspace.shifts,
         absences: workspace.absences,
+        specialDates: workspace.specialDates,
         weekMonday,
         settings: workspace.settings,
         telephony: telephonyData,
@@ -681,7 +692,34 @@ export function EscalaApp({
       workspace.agents,
       workspace.shifts,
       workspace.absences,
+      workspace.specialDates,
       weekMonday,
+      workspace.settings,
+      telephonyData,
+      workdeskHistory,
+    ]
+  );
+
+  const monthlySmartPlan = useMemo(
+    () =>
+      buildMonthlySmartPlan({
+        year: plannerMonth.year,
+        month: plannerMonth.month,
+        agents: workspace.agents,
+        shifts: workspace.shifts,
+        absences: workspace.absences,
+        specialDates: workspace.specialDates,
+        settings: workspace.settings,
+        telephony: telephonyData,
+        workdeskHistory,
+      }),
+    [
+      plannerMonth.year,
+      plannerMonth.month,
+      workspace.agents,
+      workspace.shifts,
+      workspace.absences,
+      workspace.specialDates,
       workspace.settings,
       telephonyData,
       workdeskHistory,
@@ -1278,10 +1316,14 @@ export function EscalaApp({
       if (shiftsToSave.length === 0) return;
       setApplyingOptimization(true);
       try {
-        const res = await upsertCallCenterShiftsBulk(shiftsToSave, mode);
-        if (res.error) {
-          showToast(`Erro ao gravar escala sugerida: ${res.error}`);
-          return;
+        const CHUNK_SIZE = 100;
+        for (let i = 0; i < shiftsToSave.length; i += CHUNK_SIZE) {
+          const chunk = shiftsToSave.slice(i, i + CHUNK_SIZE);
+          const res = await upsertCallCenterShiftsBulk(chunk, mode);
+          if (res.error) {
+            showToast(`Erro ao gravar escala sugerida: ${res.error}`);
+            return;
+          }
         }
         const byId = new Map(shiftsToSave.map((s) => [s.id, s]));
         setWorkspace((prev) => {
@@ -1325,6 +1367,7 @@ export function EscalaApp({
     async (plan: WeeklySmartPlan) => {
       const payload: CallCenterShift[] = [];
       for (const d of plan.days) {
+        if (d.isHoliday) continue;
         for (const item of d.items) {
           payload.push({
             id: `${item.agentId}__${d.date}`,
@@ -1340,6 +1383,31 @@ export function EscalaApp({
       await applySmartShiftsBulk(
         payload,
         `Semana inteira atualizada com chegadas e pausas NR-17 (${payload.length} turnos)!`
+      );
+    },
+    [applySmartShiftsBulk]
+  );
+
+  const handleApplySmartMonth = useCallback(
+    async (plan: MonthlySmartPlan) => {
+      const payload: CallCenterShift[] = [];
+      for (const d of plan.days) {
+        if (d.isHoliday) continue;
+        for (const item of d.items) {
+          payload.push({
+            id: `${item.agentId}__${d.date}`,
+            agentId: item.agentId,
+            shiftDate: d.date,
+            isOff: false,
+            startTime: item.suggestedStart,
+            endTime: item.suggestedEnd,
+            customPauses: item.suggestedPauses,
+          });
+        }
+      }
+      await applySmartShiftsBulk(
+        payload,
+        `${plan.monthLabel} aplicado na escala (${payload.length} turnos · férias e feriados respeitados)!`
       );
     },
     [applySmartShiftsBulk]
@@ -2307,12 +2375,17 @@ export function EscalaApp({
               weekMonday={weekMonday}
               weekPlan={weeklySmartPlan}
               selectedDayIdx={hourlyDayIdx}
+              plannerMonth={plannerMonth}
+              monthlyPlan={monthlySmartPlan}
               applying={applyingOptimization}
               onChangeWeekMonday={setWeekMonday}
               onSelectDayIdx={setHourlyDayIdx}
+              onChangePlannerMonth={setPlannerMonth}
               onApplyDay={handleApplySmartDay}
               onApplyWeek={handleApplySmartWeek}
+              onApplyMonth={handleApplySmartMonth}
               onApplySingle={handleApplySmartSingle}
+              onOpenVacations={() => navigateTo("vacations")}
               onToast={showToast}
             />
           )}
