@@ -3,7 +3,7 @@ import { unstable_noStore as noStore } from "next/cache";
 import { getServerSessionUser } from "@/lib/authSession";
 import { createNoStoreSupabaseClient } from "@/lib/supabase";
 import {
-  dispatchShiftLateDiscordAlert,
+  dispatchShiftLateBatchDiscordAlert,
   evaluateAndDispatchDiscordAlerts,
   getDiscordDashboard,
   loadDiscordConfig,
@@ -304,11 +304,7 @@ export async function POST(request: NextRequest) {
         forceRecheck: true,
         toleranceMin: dCfg.shiftLateToleranceMin,
         alertsAllowed: dCfg.enabled && dCfg.alertShiftLateEnabled,
-        onLateAgent: (ev) =>
-          dispatchShiftLateDiscordAlert({
-            supabase,
-            ...ev,
-          }),
+        onLateBatch: (items) => dispatchShiftLateBatchDiscordAlert(supabase, items),
       });
       if (res.rhidError && res.checkedCount === 0) {
         return NextResponse.json({ error: res.rhidError }, { status: 400 });

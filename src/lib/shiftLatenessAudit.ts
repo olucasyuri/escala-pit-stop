@@ -200,6 +200,7 @@ export async function auditShiftLatenessForDate(
     toleranceMin?: number;
     alertsAllowed?: boolean;
     onLateAgent?: (ev: LateAgentNotification) => Promise<boolean>;
+    onLateBatch?: (items: LateAgentNotification[]) => Promise<Set<string>>;
   } = {}
 ): Promise<{
   checkedCount: number;
@@ -253,7 +254,8 @@ export async function auditShiftLatenessForDate(
     Boolean(options.sendAlerts) &&
     Boolean(options.alertsAllowed) &&
     dateIso === todayIso &&
-    typeof options.onLateAgent === "function";
+    (typeof options.onLateBatch === "function" ||
+      typeof options.onLateAgent === "function");
 
   const toCheck: ScheduledAgentEntry[] = [];
   let skippedCount = 0;
@@ -353,6 +355,7 @@ export async function auditShiftLatenessForDate(
   let checkedCount = 0;
   let lateFound = 0;
   let alertsSent = 0;
+  const newlyLate: Array<{ notif: LateAgentNotification; rowId: string }> = [];
 
   for (const entry of toCheck) {
     checkedCount += 1;
@@ -414,24 +417,29 @@ export async function auditShiftLatenessForDate(
     if (isLate) lateFound += 1;
 
     let alertSentAt = existing?.discord_alert_sent_at ?? null;
-    if (isLate && canSendAlerts && !alertSentAt && options.onLateAgent) {
-      try {
-        const sent = await options.onLateAgent({
-          snapshotDate: dateIso,
-          agentId: entry.agentId,
-          agentName: entry.agentName,
-          operatorKey: entry.operatorKey,
-          scheduledStart: entry.scheduledStart,
-          firstPunch,
-          delayMinutes: delayMin,
-          toleranceMin,
-        });
-        if (sent) {
-          alertSentAt = nowIso;
-          alertsSent += 1;
+    if (isLate && canSendAlerts && !alertSentAt) {
+      const notif: LateAgentNotification = {
+        snapshotDate: dateIso,
+        agentId: entry.agentId,
+        agentName: entry.agentName,
+        operatorKey: entry.operatorKey,
+        scheduledStart: entry.scheduledStart,
+        firstPunch,
+        delayMinutes: delayMin,
+        toleranceMin,
+      };
+      if (options.onLateBatch) {
+        newlyLate.push({ notif, rowId });
+      } else if (options.onLateAgent) {
+        try {
+          const sent = await options.onLateAgent(notif);
+          if (sent) {
+            alertSentAt = nowIso;
+            alertsSent += 1;
+          }
+        } catch {
+          // Discord nunca bloqueia persistência da auditoria
         }
-      } catch {
-        // Discord nunca bloqueia persistência da auditoria
       }
     }
 
@@ -454,6 +462,24 @@ export async function auditShiftLatenessForDate(
       },
       { onConflict: "id" }
     );
+  }
+
+  if (newlyLate.length > 0 && options.onLateBatch) {
+    try {
+      const sentAgentIds = await options.onLateBatch(newlyLate.map((x) => x.notif));
+      const sentRowIds = newlyLate
+        .filter((x) => sentAgentIds.has(x.notif.agentId))
+        .map((x) => x.rowId);
+      if (sentRowIds.length > 0) {
+        await supabase
+          .from("shift_lateness_events")
+          .update({ discord_alert_sent_at: nowIso, updated_at: nowIso })
+          .in("id", sentRowIds);
+        alertsSent += sentRowIds.length;
+      }
+    } catch {
+      // Discord nunca bloqueia persistência da auditoria
+    }
   }
 
   return {

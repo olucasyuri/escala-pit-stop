@@ -5,7 +5,7 @@ import { createNoStoreSupabaseClient } from "@/lib/supabase";
 import { auditPauseEventsWithRhid } from "@/lib/pausePointAudit";
 import { auditShiftLatenessForDate } from "@/lib/shiftLatenessAudit";
 import {
-  dispatchShiftLateDiscordAlert,
+  dispatchShiftLateBatchDiscordAlert,
   evaluateAndDispatchDiscordAlerts,
   loadDiscordConfig,
 } from "@/lib/discordVoldemort";
@@ -118,11 +118,7 @@ async function handleSync(request: NextRequest) {
         sendAlerts: true,
         toleranceMin: dCfg.shiftLateToleranceMin,
         alertsAllowed: dCfg.enabled && dCfg.alertShiftLateEnabled,
-        onLateAgent: (ev) =>
-          dispatchShiftLateDiscordAlert({
-            supabase,
-            ...ev,
-          }),
+        onLateBatch: (items) => dispatchShiftLateBatchDiscordAlert(supabase, items),
       });
     } catch (lateErr) {
       shiftLateness.rhidError =

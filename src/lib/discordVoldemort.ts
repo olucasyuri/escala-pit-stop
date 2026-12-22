@@ -157,7 +157,7 @@ interface DiscordEmbedField {
 }
 
 interface DiscordEmbed {
-  title: string;
+  title?: string;
   description?: string;
   color: number;
   fields?: DiscordEmbedField[];
@@ -519,6 +519,33 @@ function getPauseLimitInfo(
   };
 }
 
+function buildCompactOperatorButtons(
+  items: Array<{ name: string; link: DiscordOperatorLink | null }>
+): Array<{ type: 1; components: DiscordButton[] }> {
+  const buttons: DiscordButton[] = [];
+  const seenIds = new Set<string>();
+  for (const item of items) {
+    if (!item.link || !isValidSnowflake(item.link.discordUserId)) continue;
+    const uid = item.link.discordUserId.trim();
+    if (seenIds.has(uid)) continue;
+    seenIds.add(uid);
+    const shortName = (item.name || item.link.operatorName).split(" ")[0].slice(0, 20);
+    buttons.push({
+      type: 2,
+      style: 5,
+      label: `💬 ${shortName}`,
+      url: `https://discord.com/users/${uid}`,
+    });
+    if (buttons.length >= 10) break;
+  }
+  if (buttons.length === 0) return [];
+  const rows: Array<{ type: 1; components: DiscordButton[] }> = [];
+  for (let i = 0; i < buttons.length; i += 5) {
+    rows.push({ type: 1, components: buttons.slice(i, i + 5) });
+  }
+  return rows;
+}
+
 function buildActionButtons(options: {
   operatorName?: string | null;
   operatorLink?: DiscordOperatorLink | null;
@@ -613,16 +640,19 @@ export async function sendDiscordMessage(params: {
   content?: string;
   embed: DiscordEmbed;
   buttons?: Array<{ type: 1; components: DiscordButton[] }>;
+  compact?: boolean;
 }): Promise<{ ok: boolean; messageId: string | null; error: string | null }> {
-  const { cfg, channelId, alertType, content, embed, buttons } = params;
+  const { cfg, channelId, alertType, content, embed, buttons, compact = false } = params;
 
-  const finalEmbed: DiscordEmbed = {
-    ...embed,
-    footer: embed.footer || {
-      text: "Lord Voldemort · Eu estou sempre observando... 🐍",
-    },
-    timestamp: embed.timestamp || new Date().toISOString(),
-  };
+  const finalEmbed: DiscordEmbed = compact
+    ? embed
+    : {
+        ...embed,
+        footer: embed.footer || {
+          text: "Lord Voldemort · Eu estou sempre observando... 🐍",
+        },
+        timestamp: embed.timestamp || new Date().toISOString(),
+      };
 
   let anyOk = false;
   let lastMessageId: string | null = null;
@@ -738,6 +768,7 @@ async function claimAndSendAlert(params: {
   content?: string;
   operatorLink?: DiscordOperatorLink | null;
   skipDedup?: boolean;
+  compact?: boolean;
 }): Promise<{ sent: boolean; skipped: boolean; error: string | null }> {
   const {
     supabase,
@@ -754,6 +785,7 @@ async function claimAndSendAlert(params: {
     content,
     operatorLink = null,
     skipDedup = false,
+    compact = false,
   } = params;
 
   const channelId = resolveChannelForType(cfg, alertType);
@@ -789,13 +821,20 @@ async function claimAndSendAlert(params: {
     return { sent: false, skipped: false, error: ins.error.message };
   }
 
+  const buttons = compact
+    ? buildCompactOperatorButtons(
+        operatorName ? [{ name: operatorName, link: operatorLink }] : []
+      )
+    : buildActionButtons({ operatorName, operatorLink });
+
   const sendRes = await sendDiscordMessage({
     cfg,
     channelId,
     alertType,
     content,
     embed,
-    buttons: buildActionButtons({ operatorName, operatorLink }),
+    buttons,
+    compact,
   });
 
   await supabase
@@ -808,6 +847,116 @@ async function claimAndSendAlert(params: {
     .eq("id", logId);
 
   return { sent: sendRes.ok, skipped: false, error: sendRes.error };
+}
+
+interface BatchAlertItem {
+  key: string;
+  dedupKey: string;
+  title: string;
+  summary: string;
+  operatorName: string;
+  clientName?: string | null;
+  operatorLink?: DiscordOperatorLink | null;
+}
+
+async function claimBatchAndSendCompactAlert<T extends BatchAlertItem>(params: {
+  supabase: SupabaseClient;
+  cfg: DiscordBotConfigInternal;
+  snapshotDate: string;
+  alertType: DiscordAlertType;
+  severity: DiscordAlertSeverity;
+  items: T[];
+  buildEmbed: (claimed: T[]) => DiscordEmbed;
+  content?: string;
+}): Promise<{ sentCount: number; skippedCount: number; sentKeys: Set<string> }> {
+  const {
+    supabase,
+    cfg,
+    snapshotDate,
+    alertType,
+    severity,
+    items,
+    buildEmbed,
+    content,
+  } = params;
+
+  const sentKeys = new Set<string>();
+  if (items.length === 0) {
+    return { sentCount: 0, skippedCount: 0, sentKeys };
+  }
+
+  const channelId = resolveChannelForType(cfg, alertType);
+  if (!hasAnyTransport(cfg, channelId, alertType)) {
+    return { sentCount: 0, skippedCount: items.length, sentKeys };
+  }
+
+  const claimed: T[] = [];
+  const claimedIds: string[] = [];
+  let skippedCount = 0;
+
+  for (const item of items) {
+    const logId = `dsc-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const ins = await supabase.from("discord_alert_log").insert({
+      id: logId,
+      snapshot_date: snapshotDate,
+      dedup_key: item.dedupKey,
+      alert_type: alertType,
+      severity,
+      title: item.title.slice(0, 200),
+      summary: item.summary.slice(0, 500),
+      operator_name: item.operatorName,
+      client_name: item.clientName ?? null,
+      channel_id: channelId || null,
+      status: "sending",
+    });
+
+    if (ins.error) {
+      if (
+        ins.error.code === "23505" ||
+        String(ins.error.message || "").toLowerCase().includes("duplicate")
+      ) {
+        skippedCount += 1;
+      }
+      continue;
+    }
+
+    claimed.push(item);
+    claimedIds.push(logId);
+  }
+
+  if (claimed.length === 0) {
+    return { sentCount: 0, skippedCount, sentKeys };
+  }
+
+  const buttons = buildCompactOperatorButtons(
+    claimed.map((c) => ({ name: c.operatorName, link: c.operatorLink ?? null }))
+  );
+
+  const sendRes = await sendDiscordMessage({
+    cfg,
+    channelId,
+    alertType,
+    content,
+    embed: buildEmbed(claimed),
+    buttons,
+    compact: true,
+  });
+
+  await supabase
+    .from("discord_alert_log")
+    .update({
+      status: sendRes.ok ? "sent" : "failed",
+      discord_message_id: sendRes.messageId,
+      error_message: sendRes.error,
+    })
+    .in("id", claimedIds);
+
+  if (sendRes.ok) {
+    for (const c of claimed) sentKeys.add(c.key);
+    return { sentCount: claimed.length, skippedCount, sentKeys };
+  }
+
+  return { sentCount: 0, skippedCount, sentKeys };
 }
 
 function buildDailyMapEmbed(live: WorkdeskLiveSnapshot, label: string): DiscordEmbed {
@@ -917,7 +1066,7 @@ export async function sendDailyMapToDiscord(
     dedupKey: `dailymap:${clock.dateIso}:${manual ? "manual" : `${clock.hour}:${Math.floor(clock.minute / 10)}`}`,
     alertType: "daily_map",
     severity: "info",
-    title: embed.title,
+    title: embed.title || "Mapa do Dia",
     summary: `${live.telephony.received} rec · ${live.telephony.answered} atend · ${live.telephony.abandoned} abd (${live.telephony.abandonRate}%)`,
     embed,
     content: ping,
@@ -1425,7 +1574,24 @@ export async function evaluateAndDispatchDiscordAlerts(
   const warnSec = cfg.talkWarnMin * 60;
   const critSec = Math.max(warnSec + 60, cfg.talkCritMin * 60);
 
-  // 1) Telefone Vermelho (>= 7 min) e Ligação Crítica (>= 9 min) — MÁXIMO 1 ping por ligação
+  // 1) Telefone Vermelho (>= 7 min) e Ligação Crítica (>= 9 min) — MÁXIMO 1 ping por ligação, agrupados em 1 msg compacta
+  const pendingTalk7: Array<
+    BatchAlertItem & {
+      normalizedKey: string;
+      liveTalk: number;
+      answered: number;
+      overdue: number;
+    }
+  > = [];
+  const pendingTalk9: Array<
+    BatchAlertItem & {
+      normalizedKey: string;
+      liveTalk: number;
+      answered: number;
+      overdue: number;
+    }
+  > = [];
+
   for (const op of live.telephony.operators) {
     if (op.status !== "talking") continue;
     const liveTalk = op.liveTalkSeconds ?? 0;
@@ -1445,72 +1611,37 @@ export async function evaluateAndDispatchDiscordAlerts(
 
     const callBucket = Math.floor((nowSec - liveTalk) / 180);
     const opLink = matchDiscordOperatorLink(op.name, linksMap);
-    const mention =
-      opLink && isValidSnowflake(opLink.discordUserId)
-        ? `<@${opLink.discordUserId}>`
-        : "";
 
     if (liveTalk >= critSec && cfg.alert9minEnabled) {
-      const content = [pings, mention].filter(Boolean).join(" ") || undefined;
-      const res = await claimAndSendAlert({
-        supabase,
-        cfg,
-        snapshotDate: clock.dateIso,
+      pendingTalk9.push({
+        key: op.normalizedKey,
+        normalizedKey: op.normalizedKey,
         dedupKey: `talk9:${clock.dateIso}:${op.normalizedKey}:${callBucket}`,
-        alertType: "talk_9m",
-        severity: "critical",
-        title: `🚨 LIGAÇÃO ACIMA DE ${cfg.talkCritMin} MIN — ${op.name}`,
-        summary: `${op.name} atingiu ${formatMmSs(liveTalk)} em ligação (atend. hoje: ${op.answered}, >9m: ${op.overdue}).`,
+        title: `🚨 ${cfg.talkCritMin}+ min — ${op.name}`,
+        summary: `${op.name} atingiu ${formatMmSs(liveTalk)} em ligação (atend: ${op.answered}, >9m: ${op.overdue}).`,
         operatorName: op.name,
         operatorLink: opLink,
-        content,
-        embed: {
-          title: `🚨 LIGAÇÃO ACIMA DE ${cfg.talkCritMin} MIN — ${op.name}`,
-          description: `O operador ultrapassou o limite crítico de **${cfg.talkCritMin} minutos** em linha.`,
-          color: COLORS.talk_9m,
-          fields: [
-            { name: "Operador", value: `**${op.name}**`, inline: true },
-            { name: "Tempo em Linha", value: `**${formatMmSs(liveTalk)}**`, inline: true },
-            { name: "Atend. / >9m Hoje", value: `${op.answered} / ${op.overdue}`, inline: true },
-          ],
-        },
+        liveTalk,
+        answered: op.answered,
+        overdue: op.overdue,
       });
-      if (res.sent) {
-        sentCount += 1;
-        recordSentEvent("talk_9m", op.normalizedKey);
-      } else if (res.skipped) skippedCount += 1;
     } else if (
       liveTalk >= warnSec &&
       (!cfg.alert9minEnabled || liveTalk < critSec) &&
       cfg.alert7minEnabled
     ) {
-      const res = await claimAndSendAlert({
-        supabase,
-        cfg,
-        snapshotDate: clock.dateIso,
+      pendingTalk7.push({
+        key: op.normalizedKey,
+        normalizedKey: op.normalizedKey,
         dedupKey: `talk7:${clock.dateIso}:${op.normalizedKey}:${callBucket}`,
-        alertType: "talk_7m",
-        severity: "warning",
-        title: `🔴 TELEFONE VERMELHO (${cfg.talkWarnMin}+ MIN) — ${op.name}`,
-        summary: `${op.name} atingiu ${formatMmSs(liveTalk)} em ligação (telefone vermelho na TV).`,
+        title: `🔴 Tel. Vermelho (${cfg.talkWarnMin}m+) — ${op.name}`,
+        summary: `${op.name} atingiu ${formatMmSs(liveTalk)} em ligação.`,
         operatorName: op.name,
         operatorLink: opLink,
-        content: mention || undefined,
-        embed: {
-          title: `🔴 TELEFONE VERMELHO (${cfg.talkWarnMin}+ MIN) — ${op.name}`,
-          description: `O telefone ficou vermelho na TV ao atingir **${cfg.talkWarnMin} minutos** de ligação.`,
-          color: COLORS.talk_7m,
-          fields: [
-            { name: "Operador", value: `**${op.name}**`, inline: true },
-            { name: "Tempo em Linha", value: `**${formatMmSs(liveTalk)}**`, inline: true },
-            { name: "Atend. / >9m Hoje", value: `${op.answered} / ${op.overdue}`, inline: true },
-          ],
-        },
+        liveTalk,
+        answered: op.answered,
+        overdue: op.overdue,
       });
-      if (res.sent) {
-        sentCount += 1;
-        recordSentEvent("talk_7m", op.normalizedKey);
-      } else if (res.skipped) skippedCount += 1;
     }
   }
 
@@ -1540,33 +1671,80 @@ export async function evaluateAndDispatchDiscordAlerts(
       const talkMin = ov.talkMinutes ?? Math.round((ov.seconds ?? 540) / 60);
       const slot20 = Math.floor(nowMs / (20 * 60_000));
       const opLink = matchDiscordOperatorLink(ov.name, linksMap);
-      const res = await claimAndSendAlert({
-        supabase,
-        cfg,
-        snapshotDate: clock.dateIso,
+      pendingTalk9.push({
+        key: ovKey,
+        normalizedKey: ovKey,
         dedupKey: `talk9_ov:${clock.dateIso}:${ovKey}:${slot20}`,
-        alertType: "talk_9m",
-        severity: "critical",
-        title: `🚨 ATENDIMENTO > 9 MIN — ${ov.name}`,
+        title: `🚨 ${cfg.talkCritMin}+ min — ${ov.name}`,
         summary: `${ov.name} sinalizado no bloco Ligações > 9 min (${talkMin} min em linha).`,
         operatorName: ov.name,
         operatorLink: opLink,
-        content: pings || undefined,
-        embed: {
-          title: `🚨 ATENDIMENTO > 9 MIN — ${ov.name}`,
-          description: `Operador listado no bloco de **Ligações com mais de 9 minutos**.`,
-          color: COLORS.talk_9m,
-          fields: [
-            { name: "Operador", value: `**${ov.name}**`, inline: true },
-            { name: "Tempo", value: `**${talkMin} min**`, inline: true },
-            { name: "Qtd. Ativa", value: String(ov.count ?? 1), inline: true },
-          ],
-        },
+        liveTalk: talkMin * 60,
+        answered: 0,
+        overdue: ov.count ?? 1,
       });
-      if (res.sent) {
-        sentCount += 1;
-        recordSentEvent("talk_9m", ovKey);
-      } else if (res.skipped) skippedCount += 1;
+    }
+  }
+
+  if (pendingTalk7.length > 0) {
+    const batchRes = await claimBatchAndSendCompactAlert({
+      supabase,
+      cfg,
+      snapshotDate: clock.dateIso,
+      alertType: "talk_7m",
+      severity: "warning",
+      items: pendingTalk7,
+      buildEmbed: (claimed) => ({
+        color: COLORS.talk_7m,
+        description:
+          claimed.length === 1
+            ? `🔴 **${claimed[0].operatorName}** · ligação em \`${formatMmSs(claimed[0].liveTalk)}\` *(atend: ${claimed[0].answered} · >9m: ${claimed[0].overdue})*`
+            : [
+                `🔴 **Telefone Vermelho (${cfg.talkWarnMin}m+)**`,
+                ...claimed.map(
+                  (c) =>
+                    `• **${c.operatorName}** — \`${formatMmSs(c.liveTalk)}\` *(atend: ${c.answered})*`
+                ),
+              ]
+                .join("\n")
+                .slice(0, 3900),
+      }),
+    });
+    sentCount += batchRes.sentCount;
+    skippedCount += batchRes.skippedCount;
+    for (const k of Array.from(batchRes.sentKeys)) {
+      recordSentEvent("talk_7m", k);
+    }
+  }
+
+  if (pendingTalk9.length > 0) {
+    const batchRes = await claimBatchAndSendCompactAlert({
+      supabase,
+      cfg,
+      snapshotDate: clock.dateIso,
+      alertType: "talk_9m",
+      severity: "critical",
+      items: pendingTalk9,
+      buildEmbed: (claimed) => ({
+        color: COLORS.talk_9m,
+        description:
+          claimed.length === 1
+            ? `🚨 **${claimed[0].operatorName}** · ligação crítica em \`${formatMmSs(claimed[0].liveTalk)}\` *(atend: ${claimed[0].answered} · >9m: ${claimed[0].overdue})*`
+            : [
+                `🚨 **Ligações Críticas (${cfg.talkCritMin}m+)**`,
+                ...claimed.map(
+                  (c) =>
+                    `• **${c.operatorName}** — \`${formatMmSs(c.liveTalk)}\` *(>9m: ${c.overdue})*`
+                ),
+              ]
+                .join("\n")
+                .slice(0, 3900),
+      }),
+    });
+    sentCount += batchRes.sentCount;
+    skippedCount += batchRes.skippedCount;
+    for (const k of Array.from(batchRes.sentKeys)) {
+      recordSentEvent("talk_9m", k);
     }
   }
 
@@ -1695,8 +1873,16 @@ export async function evaluateAndDispatchDiscordAlerts(
     }
   }
 
-  // 3b) Estouro de Pausas AO VIVO (10m / 20m / 15m / Banheiro)
+  // 3b) Estouro de Pausas AO VIVO (10m / 20m / 15m / Banheiro) — agrupado em 1 msg compacta
   if (cfg.alertPauseOverrunEnabled) {
+    const pendingOverruns: Array<
+      BatchAlertItem & {
+        pauseLabel: string;
+        elapsedSec: number;
+        overSec: number;
+      }
+    > = [];
+
     for (const op of live.telephony.operators) {
       if (op.status !== "paused" || !op.pauseStartedAt) continue;
       const startMs = Date.parse(op.pauseStartedAt);
@@ -1706,40 +1892,46 @@ export async function evaluateAndDispatchDiscordAlerts(
       if (elapsedSec < limit.triggerSec) continue;
 
       const overSec = Math.max(0, elapsedSec - limit.nominalMin * 60);
-      const startBrt = new Intl.DateTimeFormat("pt-BR", {
-        timeZone: "America/Sao_Paulo",
-        hour: "2-digit",
-        minute: "2-digit",
-        second: "2-digit",
-        hour12: false,
-      }).format(new Date(startMs));
-
       const opLink = matchDiscordOperatorLink(op.name, linksMap);
-      const res = await claimAndSendAlert({
+      pendingOverruns.push({
+        key: `${op.normalizedKey}:${op.pauseStartedAt}`,
+        dedupKey: `pause_overrun:${clock.dateIso}:${op.normalizedKey}:${op.pauseStartedAt}`,
+        title: `⏰ Estouro de Pausa — ${op.name}`,
+        summary: `${op.name} estourou ${limit.label}: ${formatMmSs(elapsedSec)} (+${formatMmSs(overSec)}).`,
+        operatorName: op.name,
+        operatorLink: opLink,
+        pauseLabel: limit.label,
+        elapsedSec,
+        overSec,
+      });
+    }
+
+    if (pendingOverruns.length > 0) {
+      const batchRes = await claimBatchAndSendCompactAlert({
         supabase,
         cfg,
         snapshotDate: clock.dateIso,
-        dedupKey: `pause_overrun:${clock.dateIso}:${op.normalizedKey}:${op.pauseStartedAt}`,
         alertType: "pause_overrun",
         severity: "critical",
-        title: `⏰ ESTOURO DE PAUSA — ${op.name}`,
-        summary: `${op.name} estourou ${limit.label}: ${formatMmSs(elapsedSec)} (+${formatMmSs(overSec)} além do limite de ${limit.nominalMin}m).`,
-        operatorName: op.name,
-        operatorLink: opLink,
-        embed: {
-          title: `⏰ ESTOURO DE PAUSA — ${op.name}`,
-          description: `Operador ultrapassou o tempo permitido em **${limit.label}**.`,
+        items: pendingOverruns,
+        buildEmbed: (claimed) => ({
           color: COLORS.pause_overrun,
-          fields: [
-            { name: "Operador", value: `**${op.name}**`, inline: true },
-            { name: "Tempo Atual", value: `**${formatMmSs(elapsedSec)}** (+${formatMmSs(overSec)})`, inline: true },
-            { name: "Limite / Início", value: `${limit.nominalMin} min · ${startBrt}`, inline: true },
-            { name: "Pausas Hoje", value: String(op.pausesToday), inline: true },
-          ],
-        },
+          description:
+            claimed.length === 1
+              ? `⏰ **${claimed[0].operatorName}** · **${claimed[0].pauseLabel}** estourada: \`${formatMmSs(claimed[0].elapsedSec)}\` (**+${formatMmSs(claimed[0].overSec)}**)`
+              : [
+                  `⏰ **Pausas Estouradas**`,
+                  ...claimed.map(
+                    (c) =>
+                      `• **${c.operatorName}** — ${c.pauseLabel}: \`${formatMmSs(c.elapsedSec)}\` (**+${formatMmSs(c.overSec)}**)`
+                  ),
+                ]
+                  .join("\n")
+                  .slice(0, 3900),
+        }),
       });
-      if (res.sent) sentCount += 1;
-      else if (res.skipped) skippedCount += 1;
+      sentCount += batchRes.sentCount;
+      skippedCount += batchRes.skippedCount;
     }
   }
 
@@ -1761,7 +1953,7 @@ export async function evaluateAndDispatchDiscordAlerts(
           dedupKey: `dailymap:${clock.dateIso}:${cp.key}`,
           alertType: "daily_map",
           severity: "info",
-          title: embed.title,
+          title: embed.title || "Mapa do Dia",
           summary: `${live.telephony.received} rec · ${live.telephony.answered} atend · ${live.telephony.abandoned} abd (${live.telephony.abandonRate}%)`,
           embed,
         });
@@ -1849,12 +2041,77 @@ export async function dispatchPauseAuditDiscordAlert(params: {
     operatorName,
     operatorLink: opLink,
     content: pings || undefined,
+    compact: true,
     embed: {
-      title,
       description: bodyText.slice(0, 1800),
       color: COLORS.pause_audit,
     },
   });
+}
+
+export async function dispatchShiftLateBatchDiscordAlert(
+  supabase: SupabaseClient,
+  items: Array<{
+    snapshotDate: string;
+    agentId: string;
+    agentName: string;
+    operatorKey: string;
+    scheduledStart: string;
+    firstPunch: string;
+    delayMinutes: number;
+    toleranceMin: number;
+  }>
+): Promise<Set<string>> {
+  const sentAgentIds = new Set<string>();
+  if (items.length === 0) return sentAgentIds;
+
+  const cfg = await loadDiscordConfig(supabase);
+  if (!cfg.enabled || !cfg.alertShiftLateEnabled) return sentAgentIds;
+
+  const linksMap = await loadOperatorLinksMap(supabase);
+  const snapshotDate = items[0].snapshotDate;
+  const hasCritical = items.some((i) => i.delayMinutes >= 15);
+  const toleranceMin = items[0].toleranceMin;
+
+  const batchItems = items.map((item) => ({
+    key: item.agentId,
+    dedupKey: `shift_late:${item.snapshotDate}:${item.operatorKey}`,
+    title: `🕐 Atraso — ${item.agentName} (+${item.delayMinutes}m)`,
+    summary: `${item.agentName} bateu às ${item.firstPunch} (escala ${item.scheduledStart}, +${item.delayMinutes}m).`,
+    operatorName: item.agentName,
+    operatorLink: matchDiscordOperatorLink(item.agentName, linksMap),
+    scheduledStart: item.scheduledStart,
+    firstPunch: item.firstPunch,
+    delayMinutes: item.delayMinutes,
+  }));
+
+  const batchRes = await claimBatchAndSendCompactAlert({
+    supabase,
+    cfg,
+    snapshotDate,
+    alertType: "shift_late",
+    severity: hasCritical ? "critical" : "warning",
+    items: batchItems,
+    buildEmbed: (claimed) => ({
+      color: claimed.some((c) => c.delayMinutes >= 15)
+        ? COLORS.talk_9m
+        : COLORS.shift_late,
+      description:
+        claimed.length === 1
+          ? `🕐 **${claimed[0].operatorName}** · atraso **+${claimed[0].delayMinutes}m** *(escala \`${claimed[0].scheduledStart}\` → ponto \`${claimed[0].firstPunch}\`)*`
+          : [
+              `🕐 **Atrasos na Entrada (> ${toleranceMin}m)**`,
+              ...claimed.map(
+                (c) =>
+                  `• **${c.operatorName}** — **+${c.delayMinutes}m** *(\`${c.scheduledStart}\` → \`${c.firstPunch}\`)*`
+              ),
+            ]
+              .join("\n")
+              .slice(0, 3900),
+    }),
+  });
+
+  return batchRes.sentKeys;
 }
 
 export async function dispatchShiftLateDiscordAlert(params: {
@@ -1868,51 +2125,8 @@ export async function dispatchShiftLateDiscordAlert(params: {
   delayMinutes: number;
   toleranceMin: number;
 }): Promise<boolean> {
-  const {
-    supabase,
-    snapshotDate,
-    agentName,
-    operatorKey,
-    scheduledStart,
-    firstPunch,
-    delayMinutes,
-    toleranceMin,
-  } = params;
-
-  const cfg = await loadDiscordConfig(supabase);
-  if (!cfg.enabled || !cfg.alertShiftLateEnabled) return false;
-
-  const ch = resolveChannelForType(cfg, "shift_late");
-  if (!hasAnyTransport(cfg, ch)) return false;
-
-  const linksMap = await loadOperatorLinksMap(supabase);
-  const opLink = matchDiscordOperatorLink(agentName, linksMap);
-  const pings = buildManagerPingString(cfg);
-
-  const res = await claimAndSendAlert({
-    supabase,
-    cfg,
-    snapshotDate,
-    dedupKey: `shift_late:${snapshotDate}:${operatorKey}`,
-    alertType: "shift_late",
-    severity: delayMinutes >= 15 ? "critical" : "warning",
-    title: `🕐 ATRASO NA ENTRADA — ${agentName} (+${delayMinutes} min)`,
-    summary: `${agentName} bateu o ponto às ${firstPunch} (escala: ${scheduledStart}, atraso: +${delayMinutes} min).`,
-    operatorName: agentName,
-    operatorLink: opLink,
-    content: pings || undefined,
-    embed: {
-      title: `🕐 ATRASO NA ENTRADA — ${agentName} (+${delayMinutes} min)`,
-      description: `Bateu o ponto com **+${delayMinutes} min** de atraso sobre o horário da escala.`,
-      color: delayMinutes >= 15 ? COLORS.talk_9m : COLORS.shift_late,
-      fields: [
-        { name: "Previsto", value: `**${scheduledStart}**`, inline: true },
-        { name: "Ponto RHiD", value: `**${firstPunch}**`, inline: true },
-        { name: "Tolerância", value: `${toleranceMin} min`, inline: true },
-      ],
-    },
-  });
-  return res.sent;
+  const sent = await dispatchShiftLateBatchDiscordAlert(params.supabase, [params]);
+  return sent.has(params.agentId);
 }
 
 export async function sendWeeklyLatenessReportToDiscord(

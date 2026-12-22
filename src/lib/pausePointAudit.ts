@@ -467,8 +467,8 @@ export async function auditPauseEventsWithRhid(
           // No Discord: só dispara quando demorou > 5 min para voltar APÓS bater o ponto de retorno
           if (returnGapSec > 0) {
             const discordBody = liveReturnViolation
-              ? `Bateu o ponto de volta às **${pIn.time}**, mas segue em pausa (**${ev.pause_name}**) há **+${formatDurationPtBr(returnGapSec)}**.`
-              : `Bateu o ponto de volta às **${pIn.time}** e só retirou a pausa (**${ev.pause_name}**) às **${endBrtStr}** (**+${formatDurationPtBr(returnGapSec)}** depois).`;
+              ? `🔙 **${ev.operatorName}** · bateu ponto às \`${pIn.time}\`, segue em pausa há **+${formatDurationPtBr(returnGapSec)}** *(${ev.pause_name})*`
+              : `🔙 **${ev.operatorName}** · ponto \`${pIn.time}\` → tirou pausa \`${endBrtStr}\` (**+${formatDurationPtBr(returnGapSec)}**) *(${ev.pause_name})*`;
             try {
               await dispatchPauseAuditDiscordAlert({
                 supabase,
@@ -476,9 +476,7 @@ export async function auditPauseEventsWithRhid(
                 eventId: ev.id,
                 kind: "return",
                 operatorName: ev.operator_name,
-                title: liveReturnViolation
-                  ? `⏰ VOLTOU NO PONTO E SEGUE EM PAUSA (> 5m) — ${ev.operator_name}`
-                  : `⏰ ATRASO NO RETORNO DA PAUSA (> 5m) — ${ev.operator_name}`,
+                title: `🔙 Volta > 5m — ${ev.operator_name}`,
                 bodyText: discordBody,
               });
             } catch {
