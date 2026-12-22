@@ -96,9 +96,11 @@ const INTERN_CANDIDATES = ["07:00", "07:30", "08:00"];
 // Restrições operacionais da gestão:
 // - Fechamento 19:00 (11:48-19:00): apenas Fábio, Nanda e Marlisson
 // - Fechamento 18:20 (11:08-18:20): Jonas (compõe o quarteto das 18h)
+// - Santos e Maria Fernanda: mantêm horário atual definido pela gestão
 // - Maria Fernanda: faculdade à noite (saída máxima 18:20; demais da tarde saem até 18:00)
 export const FIXED_CLOSERS_19 = new Set(["fabio", "nanda", "marlisson"]);
 export const FIXED_CLOSERS_1820 = new Set(["jonas"]);
+export const FIXED_CURRENT_SCHEDULE = new Set(["santos", "mariafernanda"]);
 export const COLLEGE_MAX_1820 = new Set(["mariafernanda"]);
 
 export function normalizeAgentNameKey(name: string): string {
@@ -697,12 +699,14 @@ export function buildScheduleOptimizationPlan(
   // Otimização global iterativa (coordinate descent) partindo da escala atual:
   // - Mantém Fábio, Nanda e Marlisson fixos no fechamento 11:48–19:00 (3 fechadores)
   // - Mantém Jonas fixo em 11:08–18:20 (quarteto das 18h: Jonas, Marlisson, Nanda e Fábio)
+  // - Mantém Santos e Maria Fernanda no horário atual da escala
   // - Demais operadores da tarde ficam entre 10:30–17:42 e 10:48–18:00 (cobertura 17h–18h sem passar das 18h)
   const assignedStart = new Map<string, string>(
     voiceAgents.map((a) => {
       const nk = normalizeKey(a.name);
       if (FIXED_CLOSERS_19.has(nk)) return [a.id, "11:48"];
       if (FIXED_CLOSERS_1820.has(nk)) return [a.id, "11:08"];
+      if (FIXED_CURRENT_SCHEDULE.has(nk)) return [a.id, a.defaultStart];
       if (a.period === "tarde" && !AFTERNOON_MID_CANDIDATES.includes(a.defaultStart)) {
         return [a.id, "10:48"];
       }
@@ -722,8 +726,14 @@ export function buildScheduleOptimizationPlan(
     let improvedAny = false;
     for (const ag of voiceAgents) {
       const nk = normalizeKey(ag.name);
-      // Quarteto das 18h fixo (Fábio, Nanda, Marlisson às 19:00; Jonas às 18:20)
-      if (FIXED_CLOSERS_19.has(nk) || FIXED_CLOSERS_1820.has(nk)) continue;
+      // Quarteto das 18h fixo + horários mantidos pela gestão (Santos e Maria Fernanda)
+      if (
+        FIXED_CLOSERS_19.has(nk) ||
+        FIXED_CLOSERS_1820.has(nk) ||
+        FIXED_CURRENT_SCHEDULE.has(nk)
+      ) {
+        continue;
+      }
 
       const candidates =
         ag.period === "estagiário"
@@ -895,16 +905,27 @@ export function buildScheduleOptimizationPlan(
         ? "Fechamento 18:20"
         : COLLEGE_MAX_1820.has(nk)
           ? "Faculdade ≤18:20"
-          : undefined;
+          : FIXED_CURRENT_SCHEDULE.has(nk)
+            ? "Horário Mantido"
+            : undefined;
 
     let reason = FIXED_CLOSERS_19.has(nk)
       ? "Mantido no trio de fechamento até 19:00 (Fábio, Nanda e Marlisson) com pausas NR-17 sem choque."
       : FIXED_CLOSERS_1820.has(nk)
         ? "Fechamento fixo 11:08–18:20 compondo o quarteto das 18h (Jonas, Marlisson, Nanda e Fábio)."
-        : ag.period === "tarde" && sugStart === "10:48"
-          ? "Ajustado para 10:48–18:00 cobrindo toda a faixa das 17h–18h sem passar das 18h."
-          : "Horário já bem posicionado nos picos da Central; apenas escalonamento NR-17 sem choque de pausas.";
-    if (changedWeekday && !FIXED_CLOSERS_19.has(nk) && !FIXED_CLOSERS_1820.has(nk)) {
+        : FIXED_CURRENT_SCHEDULE.has(nk)
+          ? COLLEGE_MAX_1820.has(nk)
+            ? `Horário atual mantido (${sugStart}–${sugEnd}) conforme definição da gestão (respeita faculdade ≤18:20); pausas NR-17 sem choque.`
+            : `Horário atual mantido (${sugStart}–${sugEnd}) conforme definição da gestão; pausas NR-17 sem choque.`
+          : ag.period === "tarde" && sugStart === "10:48"
+            ? "Ajustado para 10:48–18:00 cobrindo toda a faixa das 17h–18h sem passar das 18h."
+            : "Horário já bem posicionado nos picos da Central; apenas escalonamento NR-17 sem choque de pausas.";
+    if (
+      changedWeekday &&
+      !FIXED_CLOSERS_19.has(nk) &&
+      !FIXED_CLOSERS_1820.has(nk) &&
+      !FIXED_CURRENT_SCHEDULE.has(nk)
+    ) {
       const diffMin = timeToMinutes(sugStart) - timeToMinutes(ag.defaultStart);
       if (COLLEGE_MAX_1820.has(nk)) {
         reason = `Ajustado para ${sugStart}–${sugEnd} (respeita faculdade ≤18:20 e reforça 17h–18h sem passar das 18:00).`;

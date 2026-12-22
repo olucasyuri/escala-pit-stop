@@ -19,6 +19,7 @@ import {
   COLLEGE_MAX_1820,
   FIXED_CLOSERS_1820,
   FIXED_CLOSERS_19,
+  FIXED_CURRENT_SCHEDULE,
   matchTelephonyStatForAgent,
   measurePauseStats,
   normalizeAgentNameKey,
@@ -713,6 +714,9 @@ function buildSingleDaySmartPlan(
       } else if (FIXED_CLOSERS_1820.has(nk)) {
         assignedStart.set(e.agent.id, "11:08");
         lockedIds.add(e.agent.id);
+      } else if (FIXED_CURRENT_SCHEDULE.has(nk)) {
+        assignedStart.set(e.agent.id, e.currentStart);
+        lockedIds.add(e.agent.id);
       } else if (
         e.agent.period === "tarde" &&
         !AFTERNOON_MID_CANDIDATES.includes(e.currentStart)
@@ -911,9 +915,11 @@ function buildSingleDaySmartPlan(
           ? "Fechamento 18:20"
           : COLLEGE_MAX_1820.has(nk) && !dayInfo.isSaturday
             ? "Faculdade ≤18:20"
-            : e.profile.avgPausesPerDay >= 8
-              ? `Alerta ${e.profile.avgPausesPerDay.toFixed(0)} pausas/d`
-              : undefined;
+            : FIXED_CURRENT_SCHEDULE.has(nk) && !dayInfo.isSaturday
+              ? "Horário Mantido"
+              : e.profile.avgPausesPerDay >= 8
+                ? `Alerta ${e.profile.avgPausesPerDay.toFixed(0)} pausas/d`
+                : undefined;
 
     const { p1Label, lancheLabel, p2Label, pausesSummary } = computePauseLabels(
       e.agent,
@@ -934,6 +940,10 @@ function buildSingleDaySmartPlan(
     } else if (FIXED_CLOSERS_1820.has(nk)) {
       reason =
         "Fechamento fixo 11:08–18:20 compondo o quarteto das 18h (Jonas, Marlisson, Nanda e Fábio).";
+    } else if (FIXED_CURRENT_SCHEDULE.has(nk)) {
+      reason = COLLEGE_MAX_1820.has(nk)
+        ? `Horário atual mantido (${sugStart}–${sugEnd}) conforme definição da gestão (respeita faculdade ≤18:20); pausas NR-17 sem sobreposição.`
+        : `Horário atual mantido (${sugStart}–${sugEnd}) conforme definição da gestão; pausas NR-17 sem sobreposição.`;
     } else if (e.agent.period === "tarde" && sugStart === "10:48") {
       reason = COLLEGE_MAX_1820.has(nk)
         ? "Mantido em 10:48–18:00 garantindo cobertura das 17h–18h (respeita faculdade ≤18:20 e libera 18h+ ao quarteto)."
@@ -1355,9 +1365,11 @@ export function buildMonthlySmartPlan(params: {
           ? "Fechamento 18:20"
           : COLLEGE_MAX_1820.has(nk)
             ? "Faculdade ≤18:20"
-            : profile.avgPausesPerDay >= 8
-              ? `Alerta ${profile.avgPausesPerDay.toFixed(0)} pausas/d`
-              : undefined;
+            : FIXED_CURRENT_SCHEDULE.has(nk)
+              ? "Horário Mantido"
+              : profile.avgPausesPerDay >= 8
+                ? `Alerta ${profile.avgPausesPerDay.toFixed(0)} pausas/d`
+                : undefined;
 
     let monthNote = "";
     if (d.isFullMonthVacation) {
@@ -1369,6 +1381,10 @@ export function buildMonthlySmartPlan(params: {
     } else if (FIXED_CLOSERS_1820.has(nk)) {
       monthNote =
         "Fechamento fixo 11:08–18:20 (quarteto das 18h com Marlisson, Nanda e Fábio).";
+    } else if (FIXED_CURRENT_SCHEDULE.has(nk)) {
+      monthNote = COLLEGE_MAX_1820.has(nk)
+        ? `Horário atual mantido (${d.recommendedWeekdayStart}–${d.recommendedWeekdayEnd}) · respeita faculdade ≤18:20 e pausas NR-17 sem choque.`
+        : `Horário atual mantido (${d.recommendedWeekdayStart}–${d.recommendedWeekdayEnd}) conforme definição da gestão · pausas NR-17 sem choque.`;
     } else if (ag.period === "tarde" && d.recommendedWeekdayStart === "10:48") {
       monthNote = COLLEGE_MAX_1820.has(nk)
         ? "10:48–18:00 cobrindo 17h–18h (respeita faculdade ≤18:20 e libera 18h+ ao quarteto)."
