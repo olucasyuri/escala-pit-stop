@@ -172,7 +172,7 @@ export async function fetchWorkdeskLiveSnapshot(): Promise<WorkdeskLiveSnapshot>
     : [];
   const reqRaw = Array.isArray(snap.requesters) ? snap.requesters : [];
 
-  const operators: WorkdeskTvOperator[] = opsRaw.map((item) => {
+  const rawOperators: WorkdeskTvOperator[] = opsRaw.map((item) => {
     const o = (item || {}) as Record<string, unknown>;
     const rawName = String(o.name || "Operador");
     const avgTalk =
@@ -208,6 +208,48 @@ export async function fetchWorkdeskLiveSnapshot(): Promise<WorkdeskLiveSnapshot>
       pauseStartedAt,
     };
   });
+
+  // Deduplica operadores caso a API da TV retorne ramal fantasma offline duplicado (ex.: 2x "Santos Softcom")
+  const STATUS_RANK: Record<string, number> = {
+    talking: 5,
+    busy: 4,
+    paused: 4,
+    free: 3,
+    online: 3,
+    offline: 0,
+  };
+  const dedupOpsMap = new Map<string, WorkdeskTvOperator>();
+  for (const op of rawOperators) {
+    const prev = dedupOpsMap.get(op.normalizedKey);
+    if (!prev) {
+      dedupOpsMap.set(op.normalizedKey, op);
+      continue;
+    }
+    const prevRank = STATUS_RANK[prev.status] ?? 1;
+    const curRank = STATUS_RANK[op.status] ?? 1;
+    const pickCur =
+      curRank > prevRank ||
+      (curRank === prevRank && op.answered > prev.answered) ||
+      (curRank === prevRank &&
+        op.answered === prev.answered &&
+        op.pausesToday > prev.pausesToday);
+    if (pickCur) {
+      dedupOpsMap.set(op.normalizedKey, {
+        ...op,
+        answered: Math.max(op.answered, prev.answered),
+        overdue: Math.max(op.overdue, prev.overdue),
+        pausesToday: Math.max(op.pausesToday, prev.pausesToday),
+      });
+    } else {
+      dedupOpsMap.set(op.normalizedKey, {
+        ...prev,
+        answered: Math.max(prev.answered, op.answered),
+        overdue: Math.max(prev.overdue, op.overdue),
+        pausesToday: Math.max(prev.pausesToday, op.pausesToday),
+      });
+    }
+  }
+  const operators: WorkdeskTvOperator[] = Array.from(dedupOpsMap.values());
 
   const hourly: WorkdeskHourlyBucket[] = [];
   const hourMap = new Map<number, number>();
