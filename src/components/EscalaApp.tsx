@@ -6,6 +6,7 @@ import {
   Bot,
   CalendarDays,
   CheckCircle2,
+  ClipboardList,
   Clock,
   Cloud,
   CloudOff,
@@ -59,6 +60,7 @@ import { ChangePasswordModal } from "@/components/ChangePasswordModal";
 import { ChatTab } from "@/components/ChatTab";
 import { NotificationBell } from "@/components/NotificationBell";
 import { RhidAttendanceTab } from "@/components/RhidAttendanceTab";
+import { SofthubsAgendaTab } from "@/components/SofthubsAgendaTab";
 import { PauseAuditTab } from "@/components/PauseAuditTab";
 import { DiscordBotTab } from "@/components/DiscordBotTab";
 import { UserManagementTab } from "@/components/UserManagementTab";
@@ -175,6 +177,11 @@ const SECTION_META: Record<
     title: "Central Telefônica — TV Workdesk (Ao Vivo)",
     subtitle:
       "Monitoramento em tempo real (30s), histórico automático Seg–Sex 07h–23:59, relatórios Excel e otimizador NR-17",
+  },
+  agenda_ocs: {
+    title: "Agenda & OCs — PITSTOP (Softhubs)",
+    subtitle:
+      "Ocorrências abertas e fechadas, filas do setor, Produtividade 360° (OCs × TV × RHiD) e detector de rechamados de 15 dias",
   },
   rhid: {
     title: "Ponto & Banco de Horas (RHiD)",
@@ -1882,6 +1889,12 @@ export function EscalaApp({
           icon: <PhoneCall className="h-4 w-4" />,
         },
         {
+          id: "agenda_ocs",
+          label: "Agenda & OCs",
+          icon: <ClipboardList className="h-4 w-4" />,
+          badge: { text: "PITSTOP", tone: "navy" },
+        },
+        {
           id: "rhid",
           label: "Ponto & Banco (RHiD)",
           icon: <Fingerprint className="h-4 w-4" />,
@@ -2466,6 +2479,14 @@ export function EscalaApp({
               onApplyOptimizationAll={handleApplyOptimizationAll}
               onApplyOptimizationSingle={handleApplyOptimizationSingle}
               onLiveUpdated={setWorkdeskLive}
+              onToast={showToast}
+            />
+          )}
+
+          {activeTab === "agenda_ocs" && (
+            <SofthubsAgendaTab
+              isAdmin={currentUser.isAdmin}
+              agents={workspace.agents}
               onToast={showToast}
             />
           )}

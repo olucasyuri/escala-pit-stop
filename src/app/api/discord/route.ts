@@ -9,6 +9,7 @@ import {
   getDiscordDashboard,
   loadDiscordConfig,
   normalizeDiscordManagerList,
+  sendAgendaEodReportToDiscord,
   sendDailyMapToDiscord,
   sendVoldemortDiscordTest,
   sendWatchlistReportToDiscord,
@@ -382,6 +383,21 @@ export async function POST(request: NextRequest) {
       if (!res.sent) {
         return NextResponse.json(
           { error: res.error || "Falha ao enviar Relatório Semanal de Atrasos." },
+          { status: 400 }
+        );
+      }
+      return NextResponse.json({ ok: true });
+    }
+
+    if (body?.action === "agenda_eod_report") {
+      const res = await sendAgendaEodReportToDiscord(
+        supabase,
+        getSaoPauloTodayIso(),
+        { manual: true }
+      );
+      if (!res.sent) {
+        return NextResponse.json(
+          { error: res.error || "Falha ao enviar Fechamento da Agenda." },
           { status: 400 }
         );
       }

@@ -19,6 +19,7 @@ export type DiscordAlertType =
   | "weekly_late_report"
   | "watchlist_report"
   | "watchlist_pause"
+  | "agenda_eod_report"
   | "daily_map"
   | "test";
 
@@ -157,6 +158,10 @@ export interface WatchlistOperatorDossier {
   overdueToday: number;
   avgTalkSec: number;
   lastStatus: string;
+  ocsClosedToday: number;
+  ocsOpenNow: number;
+  ocsAvgMin: number;
+  ocsAvailable: boolean;
 }
 
 export interface WeeklyLatenessOccurrence {

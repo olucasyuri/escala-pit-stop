@@ -5,6 +5,10 @@ import {
   getWeeklyLatenessSummary,
 } from "@/lib/shiftLatenessAudit";
 import { buildWatchedOperatorDossiers } from "@/lib/watchlistMonitor";
+import {
+  buildSofthubsDashboard,
+  loadSofthubsConfig,
+} from "@/lib/softhubsClient";
 import { formatBrDate } from "@/lib/scheduleEngine";
 import {
   ALL_ROUTABLE_ALERT_TYPES,
@@ -39,6 +43,7 @@ const COLORS: Record<DiscordAlertType | "emerald", number> = {
   weekly_late_report: 0x4f46e5, // índigo executivo (relatório semanal)
   watchlist_report: 0x0f766e, // teal escuro (vigilância individual)
   watchlist_pause: 0xbe123c, // carmesim (pausa extra de vigiado)
+  agenda_eod_report: 0x0284c7, // azul-céu (fechamento diário da agenda)
   daily_map: 0x0d9488, // teal executivo
   test: 0x10b981, // esmeralda vivo
   emerald: 0x059669,
@@ -480,6 +485,23 @@ function getValidManagerRecipientIdsForAlert(
 ): string[] {
   if (alertType === "test") {
     return getValidManagerRecipientIds(cfg);
+  }
+  if (alertType === "agenda_eod_report") {
+    const chosen = Array.from(
+      new Set(
+        cfg.managerDiscordIds
+          .filter((m) => {
+            if (!isValidSnowflake(m.discordUserId)) return false;
+            if (m.alerts === undefined) return true;
+            return (
+              m.alerts.includes("weekly_late_report") ||
+              m.alerts.includes("daily_map")
+            );
+          })
+          .map((m) => m.discordUserId.trim())
+      )
+    );
+    return chosen.length > 0 ? chosen : getValidManagerRecipientIds(cfg);
   }
   return Array.from(
     new Set(
@@ -2221,6 +2243,27 @@ export async function evaluateAndDispatchDiscordAlerts(
     }
   }
 
+  // 7) Fechamento diário automático da Agenda PITSTOP (Softhubs) Seg–Sex no horário configurado (padrão 19:05 BRT)
+  if (clock.weekday >= 1 && clock.weekday <= 5) {
+    try {
+      const shCfg = await loadSofthubsConfig(supabase);
+      if (shCfg.enabled && shCfg.eodReportEnabled) {
+        const [eh, em] = shCfg.eodReportTime.split(":").map(Number);
+        const targetMin = (eh || 19) * 60 + (em || 5);
+        const nowMin = clock.hour * 60 + clock.minute;
+        if (nowMin >= targetMin && nowMin <= targetMin + 15) {
+          const eodRes = await sendAgendaEodReportToDiscord(supabase, clock.dateIso, {
+            manual: false,
+          });
+          if (eodRes.sent) sentCount += 1;
+          else if (eodRes.skipped) skippedCount += 1;
+        }
+      }
+    } catch {
+      // fechamento da agenda nunca bloqueia sync da TV
+    }
+  }
+
   return {
     checked: true,
     sentCount,
@@ -2500,13 +2543,19 @@ export async function sendWatchlistReportToDiscord(
       `Extras: \`${formatDurationCompact(d.nonNr17PauseSec)}\` (${extraCount}x)`,
     ].join("\n");
 
-    // Bloco 3: Voz Hoje
+    // Bloco 3: Voz Hoje (+ OCs da Agenda PITSTOP quando disponível)
     const voiceLines = [
       `Atendidas: **${d.answeredToday}**`,
       `Acima 9m: **${d.overdueToday}**`,
     ];
     if (d.avgTalkSec > 0) {
       voiceLines.push(`TMA: \`${formatDurationCompact(d.avgTalkSec)}\``);
+    }
+    if (d.ocsAvailable) {
+      voiceLines.push(
+        `OCs: **${d.ocsClosedToday}** fech. · **${d.ocsOpenNow}** ab.` +
+          (d.ocsAvgMin > 0 ? ` (\`${d.ocsAvgMin}m\`)` : "")
+      );
     }
 
     // Bloco 4: Resumo por Motivo (1 linha por motivo)
@@ -2524,7 +2573,11 @@ export async function sendWatchlistReportToDiscord(
     const fields: DiscordEmbedField[] = [
       { name: "⏰ Escala & Ponto", value: shiftPointValue.slice(0, 1000), inline: true },
       { name: "⏸️ Pausas na TV", value: pausesValue.slice(0, 1000), inline: true },
-      { name: "📞 Voz Hoje", value: voiceLines.join("\n").slice(0, 1000), inline: true },
+      {
+        name: d.ocsAvailable ? "📞 Voz & OCs" : "📞 Voz Hoje",
+        value: voiceLines.join("\n").slice(0, 1000),
+        inline: true,
+      },
       { name: "📋 Resumo por Motivo", value: reasonsValue, inline: false },
     ];
 
@@ -2586,6 +2639,157 @@ export async function sendWatchlistReportToDiscord(
     .eq("id", logId);
 
   return { sent: anySent, skipped: false, error: lastError, dossiers };
+}
+
+export async function sendAgendaEodReportToDiscord(
+  supabase: SupabaseClient,
+  dateIso: string,
+  options: { manual?: boolean } = {}
+): Promise<{ sent: boolean; skipped: boolean; error: string | null }> {
+  const [cfg, shCfg] = await Promise.all([
+    loadDiscordConfig(supabase),
+    loadSofthubsConfig(supabase),
+  ]);
+
+  if (!options.manual && (!cfg.enabled || !shCfg.enabled || !shCfg.eodReportEnabled)) {
+    return { sent: false, skipped: true, error: null };
+  }
+  if (!shCfg.username || !shCfg.password) {
+    return {
+      sent: false,
+      skipped: true,
+      error: "Credenciais do Softhubs não configuradas.",
+    };
+  }
+
+  const ch = resolveChannelForType(cfg, "agenda_eod_report");
+  if (!hasAnyTransport(cfg, ch, "agenda_eod_report")) {
+    return {
+      sent: false,
+      skipped: true,
+      error: "Transporte Discord não configurado.",
+    };
+  }
+
+  const dedupBase = `agenda_eod_report:${dateIso}`;
+  const effectiveDedup = options.manual ? `${dedupBase}:${Date.now()}` : dedupBase;
+  const logId = `dsc-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const brDate = formatBrDate(dateIso).slice(0, 5);
+
+  const ins = await supabase.from("discord_alert_log").insert({
+    id: logId,
+    snapshot_date: dateIso,
+    dedup_key: effectiveDedup,
+    alert_type: "agenda_eod_report",
+    severity: "info",
+    title: `📋 Fechamento Agenda PITSTOP — ${brDate}`,
+    summary: "Resumo diário de OCs fechadas e filas em aberto na virada.",
+    channel_id: ch || null,
+    status: "sending",
+  });
+  if (ins.error) {
+    if (
+      ins.error.code === "23505" ||
+      String(ins.error.message || "").toLowerCase().includes("duplicate")
+    ) {
+      return { sent: false, skipped: true, error: null };
+    }
+    return { sent: false, skipped: false, error: ins.error.message };
+  }
+
+  const dash = await buildSofthubsDashboard(supabase, {
+    period: "today",
+    referenceDate: dateIso,
+  });
+  if (dash.warning && dash.kpis.totalPeriodOcs === 0) {
+    await supabase
+      .from("discord_alert_log")
+      .update({ status: "failed", error_message: dash.warning })
+      .eq("id", logId);
+    return { sent: false, skipped: false, error: dash.warning };
+  }
+
+  const clock = getBrtClockInfo();
+  const topRanking = dash.agentRanking
+    .filter((a) => a.closedCount > 0 || a.openCount > 0)
+    .slice(0, 15);
+  const rankingLines = [
+    "Operador         Fech  Ab  TMA",
+    "------------------------------",
+  ];
+  for (const a of topRanking) {
+    const nm = a.name.slice(0, 15).padEnd(15, " ");
+    const cl = String(a.closedCount).padStart(4, " ");
+    const op = String(a.openCount).padStart(4, " ");
+    const tm = (a.avgDurationMin > 0 ? `${a.avgDurationMin}m` : "—").padStart(4, " ");
+    rankingLines.push(`${nm}  ${cl} ${op} ${tm}`);
+  }
+
+  const topQueues = dash.queues.filter((q) => q.openCount > 0).slice(0, 8);
+  const queuesText =
+    topQueues.length > 0
+      ? topQueues.map((q) => `• **${q.queueName}**: \`${q.openCount}\``).join("\n")
+      : "*Nenhuma fila com OCs abertas*";
+
+  const embed: DiscordEmbed = {
+    title: `📋 Fechamento da Agenda ${shCfg.sectorName} — ${brDate} (${clock.timeHHMM})`,
+    description:
+      dash.kpis.openTotalNow > 0
+        ? `Virada do dia com **${dash.kpis.closedInPeriod} OCs fechadas** e **${dash.kpis.openTotalNow} em aberto**.`
+        : `Dia encerrado com **${dash.kpis.closedInPeriod} OCs fechadas** e fila zerada!`,
+    color: COLORS.agenda_eod_report,
+    fields: [
+      {
+        name: "✅ Fechadas Hoje",
+        value: `**${dash.kpis.closedInPeriod}** OCs\nEquipe: \`${dash.kpis.teamOcsClosed}\` (${dash.kpis.goalPct}% meta)`,
+        inline: true,
+      },
+      {
+        name: "📂 Em Aberto (Virada)",
+        value: `**${dash.kpis.openTotalNow}** OCs\nFilas: \`${dash.kpis.openQueuesNow}\` · Eq: \`${dash.kpis.openAgentsNow}\``,
+        inline: true,
+      },
+      {
+        name: "🚨 Atenção",
+        value: `Urgentes: \`${dash.kpis.urgentOpenNow}\`\nFalta cont.: \`${dash.kpis.faltaContatoOpenNow}\`\nRecham. 15d: \`${dash.kpis.rechamadoClientsCount}\``,
+        inline: true,
+      },
+      {
+        name: "🏆 Ranking da Equipe (OCs)",
+        value:
+          topRanking.length > 0
+            ? `\`\`\`text\n${rankingLines.join("\n").slice(0, 960)}\n\`\`\``
+            : "*Sem OCs registradas para a equipe hoje*",
+        inline: false,
+      },
+      {
+        name: "📦 Filas em Aberto na Virada",
+        value: queuesText.slice(0, 1000),
+        inline: false,
+      },
+    ],
+    footer: { text: "Lord Voldemort · Agenda PITSTOP (Softhubs)" },
+  };
+
+  const sendRes = await sendDiscordMessage({
+    cfg,
+    channelId: ch,
+    alertType: "agenda_eod_report",
+    embed,
+    compact: true,
+  });
+
+  await supabase
+    .from("discord_alert_log")
+    .update({
+      status: sendRes.ok ? "sent" : "failed",
+      discord_message_id: sendRes.messageId,
+      error_message: sendRes.error,
+      summary: `${dash.kpis.closedInPeriod} fech. · ${dash.kpis.openTotalNow} ab. (${dash.kpis.openQueuesNow} filas)`,
+    })
+    .eq("id", logId);
+
+  return { sent: sendRes.ok, skipped: false, error: sendRes.error };
 }
 
 export async function dispatchPauseAuditDiscordAlert(params: {

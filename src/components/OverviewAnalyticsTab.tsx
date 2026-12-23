@@ -44,6 +44,7 @@ export type AppSectionId =
   | "controldesk"
   | "holidays"
   | "telephony"
+  | "agenda_ocs"
   | "rhid"
   | "pause_audit"
   | "discord_bot"

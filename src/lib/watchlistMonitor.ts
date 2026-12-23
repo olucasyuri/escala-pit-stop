@@ -12,6 +12,7 @@ import {
   timeToMinutes,
 } from "@/lib/scheduleEngine";
 import { getBrtClockInfo, normalizeWorkdeskOperatorKey } from "@/lib/workdeskTv";
+import { fetchPitstopAgentOcsForDate } from "@/lib/softhubsClient";
 import type {
   WatchlistOperatorDossier,
   WatchlistPauseDetail,
@@ -110,7 +111,7 @@ export async function buildWatchedOperatorDossiers(
   const nowBrtMin = clock.hour * 60 + clock.minute;
   const weekday = getWeekday(dateIso);
 
-  const [agentsRes, shiftsRes, absencesRes, pausesRes, dailyOpsRes] =
+  const [agentsRes, shiftsRes, absencesRes, pausesRes, dailyOpsRes, ocsResult] =
     await Promise.all([
       supabase
         .from("cc_agents")
@@ -141,6 +142,7 @@ export async function buildWatchedOperatorDossiers(
           "operator_key,operator_name,answered,overdue,pauses_today,avg_talk_sec,last_status"
         )
         .eq("snapshot_date", dateIso),
+      fetchPitstopAgentOcsForDate(supabase, dateIso),
     ]);
 
   const allActiveAgents = (agentsRes.data || []) as RawAgentRow[];
@@ -399,6 +401,13 @@ export async function buildWatchedOperatorDossiers(
       Number(dailyOp?.pauses_today ?? 0)
     );
 
+    const ocStats =
+      ocsResult.map.get(opKey) ??
+      Array.from(ocsResult.map.entries()).find(
+        ([k]) => opKey.length >= 4 && (k.startsWith(opKey) || opKey.startsWith(k))
+      )?.[1] ??
+      null;
+
     dossiers.push({
       agentId: ag.id,
       agentName: ag.name,
@@ -427,6 +436,10 @@ export async function buildWatchedOperatorDossiers(
       overdueToday: Number(dailyOp?.overdue ?? 0),
       avgTalkSec: Number(dailyOp?.avg_talk_sec ?? 0),
       lastStatus: String(dailyOp?.last_status || "offline"),
+      ocsClosedToday: ocStats?.closed ?? 0,
+      ocsOpenNow: ocStats?.open ?? 0,
+      ocsAvgMin: ocStats?.avgDurationMin ?? 0,
+      ocsAvailable: ocsResult.available,
     });
   }
 

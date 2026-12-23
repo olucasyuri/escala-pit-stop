@@ -137,6 +137,10 @@ const ALERT_TYPE_META: Record<
     label: "Pausa Vigiado",
     cls: "bg-rose-100 text-rose-900 border-rose-300",
   },
+  agenda_eod_report: {
+    label: "Agenda Fim Dia",
+    cls: "bg-sky-100 text-sky-900 border-sky-300",
+  },
   daily_map: {
     label: "Mapa do Dia",
     cls: "bg-teal-100 text-teal-800 border-teal-200",
@@ -1508,6 +1512,20 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
                           : `${d.scheduledStart || "—"}–${d.scheduledEnd || "—"}`}
                       </span>
                     </div>
+                    {d.ocsAvailable && (
+                      <div className="flex flex-wrap items-center gap-2 rounded-lg border border-sky-100 bg-sky-50/70 px-2.5 py-1 text-[10px] font-bold text-sky-900">
+                        <span>📋 Agenda PITSTOP:</span>
+                        <span>{d.ocsClosedToday} fechada(s)</span>
+                        <span>·</span>
+                        <span>{d.ocsOpenNow} aberta(s)</span>
+                        {d.ocsAvgMin > 0 && (
+                          <>
+                            <span>·</span>
+                            <span>TMA {d.ocsAvgMin}m</span>
+                          </>
+                        )}
+                      </div>
+                    )}
                     <div className="grid grid-cols-3 gap-2 rounded-lg bg-slate-50 p-2 text-[11px]">
                       <div>
                         <span className="block text-[9px] font-bold uppercase text-slate-400">
