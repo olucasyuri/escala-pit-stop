@@ -1,0 +1,559 @@
+import type { SupabaseClient } from "@supabase/supabase-js";
+import { getSaoPauloTodayIso, shiftIsoDate } from "@/lib/rhidClient";
+import { loadSofthubsConfig, querySofthubs } from "@/lib/softhubsClient";
+import { fetchWorkdeskLiveSnapshot } from "@/lib/workdeskTv";
+import type { WorkdeskRequester } from "@/types/workdesk";
+import type {
+  RechamadoChannel,
+  RechamadoEntryItem,
+  RechamadoLiveOperator,
+  RechamadoScope,
+  RechamadosMonitorResponse,
+  SameDayRechamadoClient,
+} from "@/types/rechamados";
+
+interface RawOcRow {
+  id?: string | number | null;
+  oc_id?: number | string | null;
+  cliente?: string | null;
+  uf?: string | null;
+  cidade?: string | null;
+  abertura_data?: string | null;
+  abertura_hora?: string | null;
+  inicio?: string | null;
+  termino?: string | null;
+  abriu?: string | null;
+  fechou?: string | null;
+  fechou_setor?: string | null;
+  motivo?: string | null;
+  solucao?: string | null;
+  comoUrgente?: string | null;
+}
+
+function normalizeClientNameKey(raw: string): string {
+  return String(raw || "")
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9]/g, "")
+    .trim();
+}
+
+function isExcludedOc(raw: RawOcRow): boolean {
+  const abriu = String(raw.abriu || "")
+    .trim()
+    .toLowerCase();
+  if (abriu === "pollyana") return true;
+
+  const motivoLower = String(raw.motivo || "")
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "");
+  if (motivoLower.includes("sucesso do cliente: realizar pos remota")) {
+    return true;
+  }
+  return false;
+}
+
+function extractCleanReason(rawMotivo: string): string {
+  const lines = String(rawMotivo || "")
+    .replace(/\r/g, "\n")
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  if (lines.length === 0) return "Motivo não informado";
+
+  let first = lines[0]
+    .replace(/\[[^\]]*>[^\]]*\]/g, "")
+    .replace(/<[^>]+>/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (!first || first.length < 4) {
+    first = lines.slice(0, 2).join(" · ").replace(/\s+/g, " ").trim();
+  }
+  if (first.length > 130) {
+    return `${first.slice(0, 127).trim()}...`;
+  }
+  return first;
+}
+
+function extractSolutionSnippet(rawSolucao: string): string {
+  const text = String(rawSolucao || "").replace(/\r/g, "\n").trim();
+  if (!text) return "";
+
+  const diagMatch = text.match(
+    /\[DIAGN[OÓ]STICO\]\s*([\s\S]*?)(?=\n\s*\[|$)/i
+  );
+  const actionMatch = text.match(
+    /\[A[CÇ][AÃ]O REALIZADA\]\s*([\s\S]*?)(?=\n\s*\[|$)/i
+  );
+
+  const parts: string[] = [];
+  if (diagMatch && diagMatch[1]) {
+    const d = diagMatch[1].replace(/\s+/g, " ").trim();
+    if (d && d.toLowerCase() !== "nao se aplica" && d.toLowerCase() !== "não se aplica") {
+      parts.push(d);
+    }
+  }
+  if (actionMatch && actionMatch[1]) {
+    const a = actionMatch[1].replace(/\s+/g, " ").trim();
+    if (a && a.toLowerCase() !== "nao se aplica" && a.toLowerCase() !== "não se aplica") {
+      parts.push(a);
+    }
+  }
+
+  let out = parts.length > 0 ? parts.join(" — ") : "";
+  if (!out) {
+    out = text
+      .split("\n")
+      .map((l) => l.trim())
+      .filter((l) => Boolean(l) && !/^\[.*\]$/.test(l))
+      .slice(0, 2)
+      .join(" · ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+  if (out.length > 180) {
+    return `${out.slice(0, 177).trim()}...`;
+  }
+  return out;
+}
+
+function detectSignals(
+  owner: string,
+  motivo: string,
+  solucao: string,
+  isUrgent: boolean
+): string[] {
+  const out: string[] = [];
+  if (isUrgent) out.push("Urgente");
+
+  const norm = `${motivo} ${solucao}`
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "");
+  const ownerNorm = owner
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "");
+
+  if (
+    ownerNorm.includes("falta contato") ||
+    norm.includes("falta de contato") ||
+    norm.includes("sem contato") ||
+    norm.includes("tentativa de contato sem sucesso")
+  ) {
+    out.push("Falta de contato");
+  }
+  if (norm.includes("aguardando")) out.push("Aguardando");
+  if (norm.includes("escalado")) out.push("Escalado");
+  if (/caso\s*\d{4,}/i.test(norm)) out.push("Caso aberto");
+  if (norm.includes("paliativo")) out.push("Paliativo");
+  if (norm.includes("rechamado") || norm.includes("retorno")) {
+    out.push("Retorno");
+  }
+  return out;
+}
+
+function toChannel(setor: string): RechamadoChannel {
+  const up = setor.trim().toUpperCase();
+  if (up === "CHAT") return "CHAT";
+  if (up === "ESPECIALISTA") return "ESPECIALISTA";
+  return "PITSTOP";
+}
+
+function channelLabelPt(ch: RechamadoChannel): string {
+  if (ch === "CHAT") return "Chat";
+  if (ch === "ESPECIALISTA") return "Especialista";
+  if (ch === "TV_LIVE") return "Telefone ao Vivo";
+  return "PITSTOP";
+}
+
+function buildProblemSummary(params: {
+  primaryReason: string;
+  entriesCount: number;
+  channels: RechamadoChannel[];
+  latestSolution: string;
+  signals: string[];
+  openOcsCount: number;
+}): string {
+  const chLabels = params.channels.map(channelLabelPt).join(" + ");
+  const pieces: string[] = [];
+
+  if (params.primaryReason && params.primaryReason !== "Motivo não informado") {
+    pieces.push(`Problema principal: ${params.primaryReason}`);
+  } else {
+    pieces.push(
+      `Cliente entrou ${params.entriesCount}x hoje (${chLabels})`
+    );
+  }
+
+  if (params.channels.length >= 2) {
+    pieces.push(`Passou por ${chLabels} (${params.entriesCount}x hoje)`);
+  } else {
+    pieces.push(`${params.entriesCount} entradas hoje em ${chLabels}`);
+  }
+
+  if (params.latestSolution) {
+    pieces.push(`Último andamento: ${params.latestSolution}`);
+  } else if (params.openOcsCount > 0) {
+    pieces.push(`Ainda possui ${params.openOcsCount} ocorrência(s) em aberto`);
+  }
+
+  if (params.signals.includes("Falta de contato")) {
+    pieces.push("Alerta: houve tentativa sem contato");
+  }
+
+  return `${pieces.join(". ")}.`;
+}
+
+export async function buildSameDayRechamadosReport(
+  supabase: SupabaseClient,
+  options: { dateIso?: string; scope?: RechamadoScope } = {}
+): Promise<RechamadosMonitorResponse> {
+  const todayIso = getSaoPauloTodayIso();
+  const dateIso =
+    options.dateIso && /^\d{4}-\d{2}-\d{2}$/.test(options.dateIso)
+      ? options.dateIso
+      : todayIso;
+  const nextIso = shiftIsoDate(dateIso, 1);
+  const scope: RechamadoScope =
+    options.scope === "all" ? "all" : "pitstop_involved";
+
+  const cfg = await loadSofthubsConfig(supabase);
+  let warning: string | null = null;
+  let rawOcs: RawOcRow[] = [];
+  let liveRequesters: WorkdeskRequester[] = [];
+
+  const softhubsPromise = (async () => {
+    if (!cfg.enabled || !cfg.username || !cfg.password) {
+      warning = "Integração Softhubs desativada — exibindo apenas dados da TV ao vivo.";
+      return;
+    }
+    try {
+      rawOcs = await querySofthubs<RawOcRow>(cfg, {
+        entity: "vw_innovation_incidentes_2",
+        where: `abertura_data >= '${dateIso}T00:00:00' AND abertura_data < '${nextIso}T00:00:00' AND fechou_setor IN ('PITSTOP','CHAT','ESPECIALISTA')`,
+        orderBy: "oc_id ASC",
+        perPage: 500,
+        maxPages: 3,
+      });
+    } catch (err) {
+      warning =
+        err instanceof Error
+          ? `Softhubs: ${err.message}`
+          : "Erro ao consultar ocorrências no Softhubs.";
+    }
+  })();
+
+  const tvPromise = (async () => {
+    if (dateIso !== todayIso) return;
+    try {
+      const live = await fetchWorkdeskLiveSnapshot();
+      liveRequesters = Array.isArray(live.requestersList)
+        ? live.requestersList
+        : [];
+    } catch {
+      // TV ao vivo é complementar — falha silenciosa não derruba a tela
+    }
+  })();
+
+  await Promise.all([softhubsPromise, tvPromise]);
+
+  // Agrupamento principal por clientId (ou nome normalizado se faltar id)
+  interface ClientBucket {
+    clientKey: string;
+    clientId: string | null;
+    clientName: string;
+    nameKey: string;
+    cityUf: string;
+    entries: RechamadoEntryItem[];
+    tvCallsToday: number;
+    liveOperators: RechamadoLiveOperator[];
+  }
+
+  const buckets = new Map<string, ClientBucket>();
+  const keyByNameKey = new Map<string, string>();
+  const seenOcIds = new Set<number>();
+
+  for (const raw of rawOcs) {
+    if (isExcludedOc(raw)) continue;
+    const ocId = Number(raw.oc_id ?? 0);
+    if (ocId && seenOcIds.has(ocId)) continue;
+    if (ocId) seenOcIds.add(ocId);
+
+    const cid = String(raw.id ?? "").trim();
+    const cname = String(raw.cliente || "Cliente não informado").trim();
+    const nKey = normalizeClientNameKey(cname);
+    const cKey = cid ? `id:${cid}` : nKey ? `nm:${nKey}` : `oc:${ocId}`;
+
+    let bucket = buckets.get(cKey);
+    if (!bucket) {
+      const cityUf = [String(raw.cidade || "").trim(), String(raw.uf || "").trim()]
+        .filter(Boolean)
+        .join("/");
+      bucket = {
+        clientKey: cKey,
+        clientId: cid || null,
+        clientName: cname,
+        nameKey: nKey,
+        cityUf,
+        entries: [],
+        tvCallsToday: 0,
+        liveOperators: [],
+      };
+      buckets.set(cKey, bucket);
+      if (nKey) keyByNameKey.set(nKey, cKey);
+    }
+
+    const owner = String(raw.fechou || "Sem responsável").trim();
+    const motivoFull = String(raw.motivo || "").trim();
+    const solucaoFull = String(raw.solucao || "").trim();
+    const termino = String(raw.termino || "").trim();
+    const isUrgent =
+      String(raw.comoUrgente || "").trim().toUpperCase() === "SIM";
+    const timeRaw = String(raw.abertura_hora || "").trim();
+    const timeHHMM = /^\d{2}:\d{2}/.test(timeRaw) ? timeRaw.slice(0, 5) : "--:--";
+
+    bucket.entries.push({
+      ocId: ocId || null,
+      channel: toChannel(String(raw.fechou_setor || "PITSTOP")),
+      timeHHMM,
+      isOpen: !termino,
+      owner,
+      openedBy: String(raw.abriu || "").trim(),
+      reasonTitle: extractCleanReason(motivoFull),
+      reasonFull: motivoFull,
+      solutionSummary: extractSolutionSnippet(solucaoFull),
+      solutionFull: solucaoFull,
+      isUrgent,
+      signals: detectSignals(owner, motivoFull, solucaoFull, isUrgent),
+    });
+  }
+
+  // Cruza com solicitantes ao vivo / reincidentes da TV Workdesk
+  for (const req of liveRequesters) {
+    const reqName = String(req.name || "").trim();
+    const reqNorm = normalizeClientNameKey(reqName);
+    if (!reqNorm) continue;
+
+    let targetKey = keyByNameKey.get(reqNorm) || null;
+    if (!targetKey && reqNorm.length >= 6) {
+      for (const [nk, ck] of Array.from(keyByNameKey.entries())) {
+        if (nk.length >= 6 && (nk.includes(reqNorm) || reqNorm.includes(nk))) {
+          targetKey = ck;
+          break;
+        }
+      }
+    }
+
+    let bucket = targetKey ? buckets.get(targetKey) : undefined;
+    const tvCalls = Math.max(Number(req.callsToday ?? 0), Number(req.count ?? 0));
+    const hasLiveOps = Array.isArray(req.activeOperators) && req.activeOperators.length > 0;
+
+    if (!bucket && (tvCalls >= 2 || hasLiveOps)) {
+      const ck = `tv:${reqNorm}`;
+      bucket = {
+        clientKey: ck,
+        clientId: null,
+        clientName: reqName,
+        nameKey: reqNorm,
+        cityUf: "",
+        entries: [],
+        tvCallsToday: tvCalls,
+        liveOperators: [],
+      };
+      buckets.set(ck, bucket);
+      keyByNameKey.set(reqNorm, ck);
+    }
+
+    if (bucket) {
+      bucket.tvCallsToday = Math.max(bucket.tvCallsToday, tvCalls);
+      if (hasLiveOps) {
+        for (const op of req.activeOperators) {
+          bucket.liveOperators.push({
+            name: op.name,
+            inCall: Boolean(op.inCall),
+            inChat: Boolean(op.inChat),
+            liveTalkSeconds: op.liveTalkSeconds ?? null,
+          });
+        }
+      }
+      if (bucket.entries.length === 0 && tvCalls >= 2) {
+        const liveHandler = bucket.liveOperators[0]?.name || "Em fila / TV";
+        bucket.entries.push({
+          ocId: null,
+          channel: "TV_LIVE",
+          timeHHMM: "agora",
+          isOpen: true,
+          owner: liveHandler,
+          openedBy: "Central TV",
+          reasonTitle: "Cliente reincidente detectado na TV (sem OC aberta ainda)",
+          reasonFull: `A TV Workdesk detectou ${tvCalls} entrada(s) deste cliente hoje.`,
+          solutionSummary: "",
+          solutionFull: "",
+          isUrgent: bucket.liveOperators.some((o) => o.inCall),
+          signals: ["Reincidente na TV"],
+        });
+      }
+    }
+  }
+
+  const clients: SameDayRechamadoClient[] = [];
+  for (const bucket of Array.from(buckets.values())) {
+    const entriesCount = Math.max(bucket.entries.length, bucket.tvCallsToday);
+    if (entriesCount < 2) continue;
+
+    const channels = Array.from(
+      new Set<RechamadoChannel>(bucket.entries.map((e) => e.channel))
+    );
+    if (bucket.liveOperators.length > 0 && !channels.includes("TV_LIVE")) {
+      channels.push("TV_LIVE");
+    }
+
+    const involvesPitstop =
+      channels.includes("PITSTOP") ||
+      channels.includes("TV_LIVE") ||
+      bucket.liveOperators.length > 0;
+    if (scope === "pitstop_involved" && !involvesPitstop) continue;
+
+    // Ordena cronologicamente
+    const sortedEntries = [...bucket.entries].sort((a, b) => {
+      if (a.timeHHMM === "agora") return 1;
+      if (b.timeHHMM === "agora") return -1;
+      return a.timeHHMM.localeCompare(b.timeHHMM);
+    });
+
+    const openEntries = sortedEntries.filter((e) => e.isOpen);
+    const openOcsCount = openEntries.length;
+    const inLiveCallNow = bucket.liveOperators.some((o) => o.inCall);
+    const inLiveChatNow = bucket.liveOperators.some((o) => o.inChat);
+
+    const currentHandler =
+      bucket.liveOperators[0]?.name ||
+      openEntries[openEntries.length - 1]?.owner ||
+      sortedEntries[sortedEntries.length - 1]?.owner ||
+      "—";
+
+    const allHandlers = Array.from(
+      new Set(
+        [
+          ...bucket.liveOperators.map((o) => o.name),
+          ...sortedEntries.map((e) => e.owner),
+        ].filter(Boolean)
+      )
+    );
+
+    const hasPhoneSide =
+      channels.includes("PITSTOP") || channels.includes("TV_LIVE");
+    const hasChatSide = channels.includes("CHAT");
+    const crossedChatAndPhone = hasPhoneSide && hasChatSide;
+    const hasUrgent = sortedEntries.some((e) => e.isUrgent);
+
+    const primaryReasonEntry =
+      [...sortedEntries]
+        .reverse()
+        .find(
+          (e) =>
+            e.reasonTitle &&
+            e.reasonTitle !== "Motivo não informado" &&
+            e.channel !== "TV_LIVE"
+        ) || sortedEntries[sortedEntries.length - 1];
+    const primaryReason = primaryReasonEntry?.reasonTitle || "Motivo não informado";
+
+    const latestSolutionEntry = [...sortedEntries]
+      .reverse()
+      .find((e) => Boolean(e.solutionSummary));
+    const signals = Array.from(
+      new Set(
+        sortedEntries.reduce<string[]>((acc, e) => acc.concat(e.signals), [])
+      )
+    );
+
+    const severity: SameDayRechamadoClient["severity"] =
+      inLiveCallNow || inLiveChatNow
+        ? "live_now"
+        : entriesCount >= 3 || crossedChatAndPhone || hasUrgent
+          ? "critical"
+          : "warning";
+
+    const problemSummary = buildProblemSummary({
+      primaryReason,
+      entriesCount,
+      channels,
+      latestSolution: latestSolutionEntry?.solutionSummary || "",
+      signals,
+      openOcsCount,
+    });
+
+    const firstTime = sortedEntries[0]?.timeHHMM || "--:--";
+    const lastTime = sortedEntries[sortedEntries.length - 1]?.timeHHMM || "--:--";
+
+    clients.push({
+      clientKey: bucket.clientKey,
+      clientId: bucket.clientId,
+      clientName: bucket.clientName,
+      cityUf: bucket.cityUf,
+      entriesCount,
+      tvCallsToday: bucket.tvCallsToday,
+      openOcsCount,
+      inLiveCallNow,
+      inLiveChatNow,
+      liveOperators: bucket.liveOperators,
+      currentHandler,
+      allHandlers,
+      channels,
+      crossedChatAndPhone,
+      hasUrgent,
+      severity,
+      primaryReason,
+      problemSummary,
+      signals,
+      firstTime,
+      lastTime,
+      entries: sortedEntries,
+    });
+  }
+
+  // Priorização: ao vivo agora > cruzou chat+tel / 3+ vezes > mais recente
+  clients.sort((a, b) => {
+    const aLive = a.inLiveCallNow || a.inLiveChatNow ? 1 : 0;
+    const bLive = b.inLiveCallNow || b.inLiveChatNow ? 1 : 0;
+    if (aLive !== bLive) return bLive - aLive;
+
+    const aOpen = a.openOcsCount > 0 ? 1 : 0;
+    const bOpen = b.openOcsCount > 0 ? 1 : 0;
+    if (aOpen !== bOpen) return bOpen - aOpen;
+
+    if (a.crossedChatAndPhone !== b.crossedChatAndPhone) {
+      return a.crossedChatAndPhone ? -1 : 1;
+    }
+    if (b.entriesCount !== a.entriesCount) {
+      return b.entriesCount - a.entriesCount;
+    }
+    return b.lastTime.localeCompare(a.lastTime);
+  });
+
+  const kpis = {
+    totalRepeatClients: clients.length,
+    liveNowCount: clients.filter(
+      (c) => c.inLiveCallNow || c.inLiveChatNow
+    ).length,
+    crossedChatPhoneCount: clients.filter((c) => c.crossedChatAndPhone).length,
+    critical3PlusCount: clients.filter((c) => c.entriesCount >= 3).length,
+    openOcsTotal: clients.reduce((acc, c) => acc + c.openOcsCount, 0),
+    totalRepeatEntries: clients.reduce((acc, c) => acc + c.entriesCount, 0),
+  };
+
+  return {
+    dateIso,
+    todayIso,
+    scope,
+    syncedAt: new Date().toISOString(),
+    kpis,
+    clients,
+    warning,
+  };
+}

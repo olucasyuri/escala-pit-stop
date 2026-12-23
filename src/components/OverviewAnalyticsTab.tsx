@@ -12,6 +12,7 @@ import {
   Megaphone,
   Palmtree,
   PhoneCall,
+  Repeat,
   RotateCcw,
   Sliders,
   Sparkles,
@@ -47,6 +48,7 @@ export type AppSectionId =
   | "holidays"
   | "telephony"
   | "agenda_ocs"
+  | "rechamados"
   | "rhid"
   | "pause_audit"
   | "discord_bot"
@@ -736,7 +738,19 @@ export function OverviewAnalyticsTab({
       </section>
 
       {/* Atalhos Rápidos de Gestão (1 linha compacta, equilibrada) */}
-      <section className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+      <section className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-7">
+        <button
+          type="button"
+          onClick={() => onNavigateTab("rechamados")}
+          className="flex items-center justify-between rounded-xl border border-rose-200 bg-rose-50/70 px-3.5 py-3 text-left text-xs shadow-sm transition hover:border-rose-300 hover:bg-rose-50"
+        >
+          <span className="flex items-center gap-2 font-bold text-rose-900">
+            <Repeat className="h-4 w-4 text-rose-600" />
+            Rechamados
+          </span>
+          <span className="font-mono font-bold text-rose-600">→</span>
+        </button>
+
         <button
           type="button"
           onClick={() => onNavigateTab("telephony")}

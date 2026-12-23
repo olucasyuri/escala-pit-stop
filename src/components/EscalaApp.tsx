@@ -25,6 +25,7 @@ import {
   Palmtree,
   PhoneCall,
   RefreshCw,
+  Repeat,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
@@ -61,6 +62,7 @@ import { ChatTab } from "@/components/ChatTab";
 import { NotificationBell } from "@/components/NotificationBell";
 import { RhidAttendanceTab } from "@/components/RhidAttendanceTab";
 import { SofthubsAgendaTab } from "@/components/SofthubsAgendaTab";
+import { RechamadosMonitorTab } from "@/components/RechamadosMonitorTab";
 import { PauseAuditTab } from "@/components/PauseAuditTab";
 import { DiscordBotTab } from "@/components/DiscordBotTab";
 import { UserManagementTab } from "@/components/UserManagementTab";
@@ -180,6 +182,10 @@ const SECTION_META: Record<
   agenda_ocs: {
     title: "Agenda & OCs — PITSTOP",
     subtitle: "Ocorrências abertas e fechadas, filas, Produtividade 360° e rechamados (15d)",
+  },
+  rechamados: {
+    title: "Rechamados do Dia — Radar ao Vivo",
+    subtitle: "Clientes que entraram 2+ vezes hoje (Telefone + Chat + PITSTOP + Especialista)",
   },
   rhid: {
     title: "Ponto, Pausas & Bot — RHiD",
@@ -1868,6 +1874,13 @@ export function EscalaApp({
           badge: { text: "PITSTOP", tone: "navy" },
         },
         {
+          id: "rechamados",
+          matchTabs: ["rechamados"],
+          label: "Rechamados Hoje",
+          icon: <Repeat className="h-4 w-4" />,
+          badge: { text: "Radar", tone: "rose" },
+        },
+        {
           id: "rhid",
           matchTabs: ["rhid", "pause_audit", "discord_bot"],
           label: "Ponto, Pausas & Bot",
@@ -2557,6 +2570,8 @@ export function EscalaApp({
               onToast={showToast}
             />
           )}
+
+          {activeTab === "rechamados" && <RechamadosMonitorTab />}
 
           {activeTab === "rhid" && (
             <RhidAttendanceTab
