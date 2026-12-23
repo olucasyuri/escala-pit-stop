@@ -262,28 +262,31 @@ export async function loadDiscordConfig(
   const watchlistDeliveryMode: DiscordDeliveryMode =
     rawWlMode === "channel" || rawWlMode === "both" ? rawWlMode : "dm";
 
-  const watchlistAgents = Array.isArray(row?.watchlist_agents)
+  const rawWlAgents = row?.watchlist_agents;
+  const watchlistAgents = Array.isArray(rawWlAgents)
     ? Array.from(
         new Set(
-          row!.watchlist_agents
+          rawWlAgents
             .map((id) => String(id || "").trim())
             .filter(Boolean)
         )
       )
     : [];
 
-  const watchlistRecipientIds = Array.isArray(row?.watchlist_recipient_ids)
+  const rawWlRecipients = row?.watchlist_recipient_ids;
+  const watchlistRecipientIds = Array.isArray(rawWlRecipients)
     ? Array.from(
         new Set(
-          row!.watchlist_recipient_ids
+          rawWlRecipients
             .map((id) => String(id || "").trim())
             .filter((id) => isValidSnowflake(id))
         )
       )
     : [];
 
-  const rawTimes = Array.isArray(row?.watchlist_report_times)
-    ? row!.watchlist_report_times
+  const rawWlTimes = row?.watchlist_report_times;
+  const rawTimes = Array.isArray(rawWlTimes)
+    ? rawWlTimes
         .map((t) => String(t || "").trim())
         .filter((t) => /^\d{2}:\d{2}$/.test(t))
     : [];
