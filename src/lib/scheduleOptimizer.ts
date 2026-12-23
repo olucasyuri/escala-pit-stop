@@ -394,10 +394,12 @@ export function buildOptimizedPausesForAgents(
     bi: number,
     depth: number,
     visited: Set<number>,
-    budget: { left: number }
+    budget: { left: number },
+    totalBudget: { left: number }
   ): boolean => {
-    if (budget.left <= 0) return false;
+    if (budget.left <= 0 || totalBudget.left <= 0) return false;
     budget.left -= 1;
+    totalBudget.left -= 1;
 
     const [mn, mx] = getBounds(bi);
     const dur = blocks[bi].dur;
@@ -441,7 +443,7 @@ export function buildOptimizedPausesForAgents(
       unplace(bj);
       place(bi, cand.s);
       visited.add(bj);
-      if (tryPlaceZeroCollision(bj, depth - 1, visited, budget)) {
+      if (tryPlaceZeroCollision(bj, depth - 1, visited, budget, totalBudget)) {
         return true;
       }
       visited.delete(bj);
@@ -452,26 +454,52 @@ export function buildOptimizedPausesForAgents(
     return false;
   };
 
-  for (let round = 0; round < 15; round++) {
-    const colliding: number[] = [];
-    for (let bi = 0; bi < blocks.length; bi++) {
-      if (hasCollision(bi)) colliding.push(bi);
-    }
-    if (colliding.length === 0) break;
+  let totalPauseMin = 0;
+  for (let bi = 0; bi < blocks.length; bi++) {
+    totalPauseMin += blocks[bi].dur;
+  }
+  let minAllowedStart = Number.POSITIVE_INFINITY;
+  let maxAllowedEnd = 0;
+  for (const e of sorted) {
+    const ag = info.get(e.agentId)!;
+    const aStart = ag.sMin + 60;
+    const aEnd = ag.eMin - 60;
+    if (aStart < minAllowedStart) minAllowedStart = aStart;
+    if (aEnd > maxAllowedEnd) maxAllowedEnd = aEnd;
+  }
+  const availablePauseWindow = Math.max(0, maxAllowedEnd - minAllowedStart);
+  const canZeroCollide = totalPauseMin <= availablePauseWindow;
 
-    let anyFixed = false;
-    for (const bi of colliding) {
-      if (!hasCollision(bi)) continue;
-      const oldS = blocks[bi].start;
-      unplace(bi);
-      const ok = tryPlaceZeroCollision(bi, 7, new Set([bi]), { left: 4000 });
-      if (ok) {
-        anyFixed = true;
-      } else {
-        place(bi, oldS);
+  if (canZeroCollide) {
+    const totalBudget = { left: 2200 };
+    for (let round = 0; round < 8 && totalBudget.left > 0; round++) {
+      const colliding: number[] = [];
+      for (let bi = 0; bi < blocks.length; bi++) {
+        if (hasCollision(bi)) colliding.push(bi);
       }
+      if (colliding.length === 0) break;
+
+      let anyFixed = false;
+      for (const bi of colliding) {
+        if (totalBudget.left <= 0) break;
+        if (!hasCollision(bi)) continue;
+        const oldS = blocks[bi].start;
+        unplace(bi);
+        const ok = tryPlaceZeroCollision(
+          bi,
+          5,
+          new Set([bi]),
+          { left: Math.min(500, totalBudget.left) },
+          totalBudget
+        );
+        if (ok) {
+          anyFixed = true;
+        } else {
+          place(bi, oldS);
+        }
+      }
+      if (!anyFixed) break;
     }
-    if (!anyFixed) break;
   }
 
   // Fase 4: Polimento de peso de pico SEM introduzir nenhum choque

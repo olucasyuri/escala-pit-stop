@@ -692,55 +692,57 @@ export function EscalaApp({
     [workspace.agents, telephonyData, workspace.settings.tmaMinutes]
   );
 
-  const weeklySmartPlan = useMemo(
-    () =>
-      buildWeeklySmartPlan({
-        agents: workspace.agents,
-        shifts: workspace.shifts,
-        absences: workspace.absences,
-        specialDates: workspace.specialDates,
-        weekMonday,
-        settings: workspace.settings,
-        telephony: telephonyData,
-        workdeskHistory,
-      }),
-    [
-      workspace.agents,
-      workspace.shifts,
-      workspace.absences,
-      workspace.specialDates,
-      weekMonday,
-      workspace.settings,
-      telephonyData,
-      workdeskHistory,
-    ]
-  );
+  const isSmartPlannerActive = activeTab === "smart_planner";
 
-  const monthlySmartPlan = useMemo(
-    () =>
-      buildMonthlySmartPlan({
-        year: plannerMonth.year,
-        month: plannerMonth.month,
-        agents: workspace.agents,
-        shifts: workspace.shifts,
-        absences: workspace.absences,
-        specialDates: workspace.specialDates,
-        settings: workspace.settings,
-        telephony: telephonyData,
-        workdeskHistory,
-      }),
-    [
-      plannerMonth.year,
-      plannerMonth.month,
-      workspace.agents,
-      workspace.shifts,
-      workspace.absences,
-      workspace.specialDates,
-      workspace.settings,
-      telephonyData,
+  const weeklySmartPlan = useMemo(() => {
+    if (!isSmartPlannerActive) return null;
+    return buildWeeklySmartPlan({
+      agents: workspace.agents,
+      shifts: workspace.shifts,
+      absences: workspace.absences,
+      specialDates: workspace.specialDates,
+      weekMonday,
+      settings: workspace.settings,
+      telephony: telephonyData,
       workdeskHistory,
-    ]
-  );
+    });
+  }, [
+    isSmartPlannerActive,
+    workspace.agents,
+    workspace.shifts,
+    workspace.absences,
+    workspace.specialDates,
+    weekMonday,
+    workspace.settings,
+    telephonyData,
+    workdeskHistory,
+  ]);
+
+  const monthlySmartPlan = useMemo(() => {
+    if (!isSmartPlannerActive) return null;
+    return buildMonthlySmartPlan({
+      year: plannerMonth.year,
+      month: plannerMonth.month,
+      agents: workspace.agents,
+      shifts: workspace.shifts,
+      absences: workspace.absences,
+      specialDates: workspace.specialDates,
+      settings: workspace.settings,
+      telephony: telephonyData,
+      workdeskHistory,
+    });
+  }, [
+    isSmartPlannerActive,
+    plannerMonth.year,
+    plannerMonth.month,
+    workspace.agents,
+    workspace.shifts,
+    workspace.absences,
+    workspace.specialDates,
+    workspace.settings,
+    telephonyData,
+    workdeskHistory,
+  ]);
 
   const totalStaffCount =
     workspace.agents.filter((a) => a.active).length +
@@ -2398,7 +2400,7 @@ export function EscalaApp({
             />
           )}
 
-          {activeTab === "smart_planner" && (
+          {activeTab === "smart_planner" && weeklySmartPlan && monthlySmartPlan && (
             <SmartDailyPlannerTab
               weekMonday={weekMonday}
               weekPlan={weeklySmartPlan}
