@@ -158,7 +158,7 @@ async function fetchSofthubsPage<T>(
   perPage: number,
   body: Record<string, string>,
   timeoutMs = 22000,
-  maxRetries = 2
+  maxRetries = 3
 ): Promise<SofthubsQueryResponse<T>> {
   const auth = Buffer.from(`${cfg.username}:${cfg.password}`, "utf-8").toString(
     "base64"
@@ -166,7 +166,8 @@ async function fetchSofthubsPage<T>(
   const sep = cfg.apiUrl.includes("?") ? "&" : "?";
   const url = `${cfg.apiUrl}${sep}page=${page}&per_page=${perPage}`;
   const payload = JSON.stringify(body);
-  const attempts = Math.max(1, Math.min(3, maxRetries));
+  const attempts = Math.max(1, Math.min(4, maxRetries));
+  const retryDelays = [1500, 3500, 6000];
 
   let lastErr: Error | null = null;
   for (let attempt = 0; attempt < attempts; attempt++) {
@@ -187,18 +188,29 @@ async function fetchSofthubsPage<T>(
       if (res.ok) {
         return (await res.json()) as SofthubsQueryResponse<T>;
       }
-      if ([429, 502, 503, 504].includes(res.status) && attempt < attempts - 1) {
-        await sleepMs(900 * (attempt + 1));
-        continue;
-      }
       const txt = await res.text().catch(() => "");
-      throw new Error(
+      const err = new Error(
         `Softhubs HTTP ${res.status}: ${txt.slice(0, 160) || "erro na consulta"}`
       );
+      // Erros definitivos de autenticação/permissão: não repetir
+      if (res.status === 400 || res.status === 401 || res.status === 403) {
+        throw err;
+      }
+      // Oscilação transitória do SQL Server / gateway (429/500/502/503/504)
+      lastErr = err;
+      if ([429, 500, 502, 503, 504].includes(res.status) && attempt < attempts - 1) {
+        await sleepMs(retryDelays[attempt] ?? 3500);
+        continue;
+      }
+      throw err;
     } catch (err) {
+      const isHardAuthErr =
+        err instanceof Error &&
+        /Softhubs HTTP (400|401|403):/.test(err.message);
+      if (isHardAuthErr) throw err;
       lastErr = err instanceof Error ? err : new Error("Erro de rede no Softhubs.");
       if (attempt < attempts - 1) {
-        await sleepMs(900 * (attempt + 1));
+        await sleepMs(retryDelays[attempt] ?? 3500);
         continue;
       }
     }
@@ -224,7 +236,7 @@ export async function querySofthubs<T>(
   const perPage = Math.max(10, Math.min(500, params.perPage ?? 500));
   const maxPages = Math.max(1, Math.min(12, params.maxPages ?? 4));
   const timeoutMs = params.timeoutMs ?? 22000;
-  const maxRetries = params.maxRetries ?? 2;
+  const maxRetries = params.maxRetries ?? 3;
   const rows: T[] = [];
 
   for (let page = 1; page <= maxPages; page++) {
@@ -589,9 +601,29 @@ function countBusinessDaysInclusive(startDate: string, endDate: string): number 
   return Math.max(1, count);
 }
 
+const DASHBOARD_CACHE_TTL_MS = 60_000;
+const DASHBOARD_STALE_MAX_MS = 30 * 60_000;
+const dashboardCache = new Map<
+  string,
+  { fetchedAt: number; data: SofthubsDashboardResponse }
+>();
+
+function formatBrtHhMm(ms: number): string {
+  return new Intl.DateTimeFormat("pt-BR", {
+    timeZone: "America/Sao_Paulo",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).format(new Date(ms));
+}
+
 export async function buildSofthubsDashboard(
   supabase: SupabaseClient,
-  options: { period?: SofthubsPeriod; referenceDate?: string } = {}
+  options: {
+    period?: SofthubsPeriod;
+    referenceDate?: string;
+    forceRefresh?: boolean;
+  } = {}
 ): Promise<SofthubsDashboardResponse> {
   const todayIso = getSaoPauloTodayIso();
   const refDate =
@@ -602,6 +634,16 @@ export async function buildSofthubsDashboard(
     options.period === "week" || options.period === "month"
       ? options.period
       : "today";
+
+  const cacheKey = `${period}:${refDate}`;
+  const cached = dashboardCache.get(cacheKey) || null;
+  if (
+    !options.forceRefresh &&
+    cached &&
+    Date.now() - cached.fetchedAt < DASHBOARD_CACHE_TTL_MS
+  ) {
+    return cached.data;
+  }
 
   const { startDate, endDate, nextDate } = getDateRangeForPeriod(period, refDate);
   const cfg = await loadSofthubsConfig(supabase);
@@ -649,44 +691,59 @@ export async function buildSofthubsDashboard(
   if (!cfg.enabled || !cfg.username || !cfg.password) {
     warning = "Integração Softhubs desativada ou sem credenciais configuradas.";
   } else {
-    try {
-      const sector = sqlEscapeString(cfg.sectorName);
-      const maxPages = period === "month" ? 8 : period === "week" ? 5 : 3;
-      const [rawPeriod, rawOpen] = await Promise.all([
-        querySofthubs<RawOcRow>(cfg, {
-          entity: "vw_innovation_incidentes_2",
-          where: `fechou_setor = '${sector}' AND ((encerramento >= '${startDate}T00:00:00' AND encerramento < '${nextDate}T00:00:00') OR (abertura_data >= '${startDate}T00:00:00' AND abertura_data < '${nextDate}T00:00:00'))`,
-          orderBy: "oc_id DESC",
-          perPage: 500,
-          maxPages,
-        }),
-        querySofthubs<RawOcRow>(cfg, {
-          entity: "vw_innovation_incidentes_2",
-          where: `fechou_setor = '${sector}' AND termino IS NULL`,
-          orderBy: "oc_id DESC",
-          perPage: 500,
-          maxPages: 3,
-        }),
-      ]);
+    const sector = sqlEscapeString(cfg.sectorName);
+    const maxPages = period === "month" ? 8 : period === "week" ? 5 : 3;
+    const [periodRes, openRes] = await Promise.allSettled([
+      querySofthubs<RawOcRow>(cfg, {
+        entity: "vw_innovation_incidentes_2",
+        where: `fechou_setor = '${sector}' AND ((encerramento >= '${startDate}T00:00:00' AND encerramento < '${nextDate}T00:00:00') OR (abertura_data >= '${startDate}T00:00:00' AND abertura_data < '${nextDate}T00:00:00'))`,
+        orderBy: "oc_id DESC",
+        perPage: 500,
+        maxPages,
+      }),
+      querySofthubs<RawOcRow>(cfg, {
+        entity: "vw_innovation_incidentes_2",
+        where: `fechou_setor = '${sector}' AND termino IS NULL`,
+        orderBy: "oc_id DESC",
+        perPage: 500,
+        maxPages: 3,
+      }),
+    ]);
 
+    if (periodRes.status === "fulfilled") {
       const periodSeen = new Set<number>();
-      for (const r of rawPeriod) {
+      for (const r of periodRes.value) {
         const oc = normalizeOcRow(r, agentKeySet);
         if (oc.ocId && periodSeen.has(oc.ocId)) continue;
         if (oc.ocId) periodSeen.add(oc.ocId);
         periodOcs.push(oc);
       }
-
+    }
+    if (openRes.status === "fulfilled") {
       const openSeen = new Set<number>();
-      for (const r of rawOpen) {
+      for (const r of openRes.value) {
         const oc = normalizeOcRow(r, agentKeySet);
         if (oc.ocId && openSeen.has(oc.ocId)) continue;
         if (oc.ocId) openSeen.add(oc.ocId);
         openNowOcs.push(oc);
       }
-    } catch (err) {
+    }
+
+    if (periodRes.status === "rejected" && openRes.status === "rejected") {
+      if (cached && Date.now() - cached.fetchedAt < DASHBOARD_STALE_MAX_MS) {
+        return {
+          ...cached.data,
+          warning: `Softhubs oscilou ao conectar ao banco agora — exibindo última leitura válida (${formatBrtHhMm(cached.fetchedAt)}). Clique em 'Atualizar' em alguns segundos.`,
+        };
+      }
+      const reason =
+        periodRes.reason instanceof Error
+          ? periodRes.reason.message
+          : "Erro ao conectar ao banco do Softhubs.";
+      warning = `${reason} (tente clicar em Atualizar em alguns segundos).`;
+    } else if (periodRes.status === "rejected" || openRes.status === "rejected") {
       warning =
-        err instanceof Error ? err.message : "Erro ao consultar API Softhubs.";
+        "Parte dos dados oscilou no Softhubs neste instante — clique em 'Atualizar' em alguns segundos para completar.";
     }
   }
 
@@ -1108,7 +1165,7 @@ export async function buildSofthubsDashboard(
     })
     .slice(0, 260);
 
-  return {
+  const response: SofthubsDashboardResponse = {
     period,
     startDate,
     endDate,
@@ -1139,4 +1196,10 @@ export async function buildSofthubsDashboard(
     recentOcs,
     warning,
   };
+
+  if (!warning) {
+    dashboardCache.set(cacheKey, { fetchedAt: Date.now(), data: response });
+  }
+
+  return response;
 }

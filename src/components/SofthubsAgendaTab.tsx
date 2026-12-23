@@ -104,7 +104,9 @@ export function SofthubsAgendaTab({
       setError(null);
       try {
         const res = await fetch(
-          `/api/softhubs?period=${encodeURIComponent(targetPeriod)}&t=${Date.now()}`,
+          `/api/softhubs?period=${encodeURIComponent(targetPeriod)}${
+            isManualRefresh ? "&refresh=1" : ""
+          }&t=${Date.now()}`,
           { cache: "no-store" }
         );
         const rawText = await res.text();

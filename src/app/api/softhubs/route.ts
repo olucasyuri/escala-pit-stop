@@ -33,10 +33,12 @@ export async function GET(request: NextRequest) {
     const period: SofthubsPeriod =
       rawPeriod === "week" || rawPeriod === "month" ? rawPeriod : "today";
     const dateParam = request.nextUrl.searchParams.get("date") || undefined;
+    const forceRefresh = request.nextUrl.searchParams.get("refresh") === "1";
 
     const dashboard = await buildSofthubsDashboard(supabase, {
       period,
       referenceDate: dateParam,
+      forceRefresh,
     });
     return NextResponse.json(dashboard, {
       status: 200,
