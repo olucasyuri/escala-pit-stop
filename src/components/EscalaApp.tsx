@@ -150,76 +150,72 @@ const SECTION_META: Record<
   { title: string; subtitle: string }
 > = {
   overview: {
-    title: "Mapa do Maroto — Capacidade Geral",
-    subtitle: "Quantas ligações comportamos por hora, dia, semana e mês",
+    title: "Painel Geral — Capacidade & Operação",
+    subtitle: "Resumo executivo do dia e quantas ligações comportamos por hora, dia, semana e mês",
   },
   callcenter: {
-    title: "Escala Call Center (5×2 · Vira-Tempo)",
-    subtitle: "Grade semanal interativa, folgas 5×2, alertas OFF e edição de operadores",
+    title: "Escalas & Pausas — Grade 5×2",
+    subtitle: "Grade semanal interativa, folgas 5×2, alertas OFF e edição rápida de operadores",
   },
   hourly: {
-    title: "Por Horário, Pausas 10-20-10 & TMA",
-    subtitle: "Linha do tempo em cascata, ajuste rápido de horários/pausas e sobra/falta",
+    title: "Escalas & Pausas — Linha do Tempo & TMA",
+    subtitle: "Turnos em cascata, pausas NR-17 (10-20-10) e sobra/falta por hora",
   },
   smart_planner: {
-    title: "Projeção Mensal — Chegadas, Pausas & Férias",
-    subtitle: "Sugestão mensal e diária de chegadas e pausas NR-17 cruzando desempenho da Central, folgas e férias",
+    title: "Escalas & Pausas — Projeção Mensal",
+    subtitle: "Sugestão mensal e diária de chegadas e pausas cruzando Central, folgas e férias",
   },
   controldesk: {
-    title: "Control Desk — Torre de Sábados & Folgas",
+    title: "Escalas & Pausas — Control Desk",
     subtitle: "Escala 08h às 18h, revezamento de sábados e folgas compensatórias",
   },
   holidays: {
-    title: "Feriados & Folgas Especiais",
-    subtitle: "Visão limpa de feriados, vésperas, trocas de folga e meta de escalados por data",
+    title: "Escalas & Pausas — Feriados & Folgas",
+    subtitle: "Feriados, vésperas, trocas de folga e meta de escalados por data",
   },
   telephony: {
-    title: "Central Telefônica — TV Workdesk (Ao Vivo)",
-    subtitle:
-      "Monitoramento em tempo real (30s), histórico automático Seg–Sex 07h–23:59, relatórios Excel e otimizador NR-17",
+    title: "Central Telefônica — TV Workdesk",
+    subtitle: "Tempo real (30s), histórico Seg–Sex 07h–23:59, otimizador NR-17 e previsão",
   },
   agenda_ocs: {
-    title: "Agenda & OCs — PITSTOP (Softhubs)",
-    subtitle:
-      "Ocorrências abertas e fechadas, filas do setor, Produtividade 360° (OCs × TV × RHiD) e detector de rechamados de 15 dias",
+    title: "Agenda & OCs — PITSTOP",
+    subtitle: "Ocorrências abertas e fechadas, filas, Produtividade 360° e rechamados (15d)",
   },
   rhid: {
-    title: "Ponto & Banco de Horas (RHiD)",
-    subtitle: "Registros reais de batida de ponto, atrasos e saldo acumulado do Banco de Horas via Control iD",
+    title: "Ponto, Pausas & Bot — RHiD",
+    subtitle: "Batidas reais de ponto, atrasos e saldo consolidado do Banco de Horas",
   },
   pause_audit: {
-    title: "Pausa × Ponto — Lord Voldemort (TV × RHiD)",
-    subtitle:
-      "Auditoria em tempo real (1 min) com tolerância de 5 min e alertas no Corujal para Yuri, Zenaide, Fernanda e Jannekeli",
+    title: "Ponto, Pausas & Bot — Auditoria Pausa × Ponto",
+    subtitle: "Cruzamento TV × RHiD em tempo real com tolerância de 5 min",
   },
   discord_bot: {
-    title: "Bot Discord — Lord Voldemort",
-    subtitle:
-      "Eu estou sempre observando... Vigilância automática de Fila, Rechamados em Linha, 7m/9m, Mapa do Dia e Pausa × Ponto",
+    title: "Ponto, Pausas & Bot — Lord Voldemort (Discord)",
+    subtitle: "Alertas no privado, vigilância individual, atrasos e fechamento da agenda",
   },
   vacations: {
-    title: "Férias da Equipe — Expresso de Hogwarts",
-    subtitle: "Períodos de férias, previsão de retorno, alerta de sobreposições e integração na escala",
+    title: "Pessoas, Férias & OFF — Férias",
+    subtitle: "Períodos programados, previsão de retorno e integração na escala",
   },
   absences: {
-    title: "Quem está OFF Hoje — Ala Hospitalar",
-    subtitle: "Exibe somente quem está OFF no dia selecionado; faltas futuras entram automaticamente na data",
+    title: "Pessoas, Férias & OFF — Quem está OFF Hoje",
+    subtitle: "Somente ausências ativas na data; faltas futuras entram automaticamente no dia",
   },
   people: {
-    title: "Armada & Treinamentos — Equipe",
-    subtitle: "Equipe completa com lançamento de feedbacks, avaliações e treinamentos específicos",
+    title: "Pessoas, Férias & OFF — Equipe & Treinamentos",
+    subtitle: "Cadastro completo com feedbacks, avaliações e treinamentos específicos",
   },
   announcements: {
-    title: "Profeta Diário — Mural de Avisos",
-    subtitle: "Avisos fixados e cópia formatada em 1 clique para o WhatsApp da equipe",
+    title: "Comunicação — Mural de Avisos",
+    subtitle: "Avisos fixados e cópia formatada em 1 clique para o WhatsApp",
   },
   chat: {
-    title: "Corujal — Chat da Operação",
-    subtitle: "Mensagens diretas (1 a 1), reports de conhecimento, direcionamentos e sala da gestão",
+    title: "Comunicação — Corujal (Chat)",
+    subtitle: "Mensagens diretas, grupos da operação e alertas internos",
   },
   users: {
-    title: "Livro de Admissões — Acessos & Usuários",
-    subtitle: "Área do gerente para criar novos logins, resetar senhas e gerenciar permissões",
+    title: "Acessos & Usuários",
+    subtitle: "Criação de novos logins, reset de senhas e permissões da gestão",
   },
 };
 
@@ -1840,146 +1836,194 @@ export function EscalaApp({
     groupLabel: string;
     items: {
       id: AppSectionId;
+      matchTabs: AppSectionId[];
       label: string;
       icon: React.ReactNode;
       badge?: { text: string; tone: "rose" | "navy" | "slate" };
     }[];
   }[] = [
     {
-      groupLabel: "Operação & Escala",
+      groupLabel: "Operação ao Vivo",
       items: [
         {
           id: "overview",
+          matchTabs: ["overview"],
           label: "Painel Geral",
           icon: <BarChart3 className="h-4 w-4" />,
         },
         {
-          id: "callcenter",
-          label: "Escala Call Center",
-          icon: <Headphones className="h-4 w-4" />,
-        },
-        {
-          id: "hourly",
-          label: "Por Horário & TMA",
-          icon: <Clock className="h-4 w-4" />,
-        },
-        {
-          id: "smart_planner",
-          label: "Chegadas & Pausas",
-          icon: <Wand2 className="h-4 w-4" />,
-          badge: { text: "Central", tone: "navy" },
-        },
-        {
-          id: "controldesk",
-          label: "Control Desk",
-          icon: <ShieldCheck className="h-4 w-4" />,
-        },
-        {
-          id: "holidays",
-          label: "Feriados & Folgas",
-          icon: <CalendarDays className="h-4 w-4" />,
-          badge:
-            workspace.specialDates.length > 0
-              ? { text: String(workspace.specialDates.length), tone: "slate" }
-              : undefined,
-        },
-        {
           id: "telephony",
-          label: "Telefonia & Fila",
+          matchTabs: ["telephony"],
+          label: "Central Telefônica",
           icon: <PhoneCall className="h-4 w-4" />,
+          badge: workdeskLive
+            ? { text: "Live", tone: "navy" }
+            : undefined,
         },
         {
           id: "agenda_ocs",
+          matchTabs: ["agenda_ocs"],
           label: "Agenda & OCs",
           icon: <ClipboardList className="h-4 w-4" />,
           badge: { text: "PITSTOP", tone: "navy" },
         },
         {
           id: "rhid",
-          label: "Ponto & Banco (RHiD)",
+          matchTabs: ["rhid", "pause_audit", "discord_bot"],
+          label: "Ponto, Pausas & Bot",
           icon: <Fingerprint className="h-4 w-4" />,
-        },
-        {
-          id: "pause_audit",
-          label: "Pausa × Ponto",
-          icon: <ShieldAlert className="h-4 w-4" />,
           badge: { text: "Voldemort", tone: "rose" },
-        },
-        {
-          id: "discord_bot",
-          label: "Bot Discord",
-          icon: <Bot className="h-4 w-4" />,
-          badge: { text: "Live", tone: "navy" },
         },
       ],
     },
     {
-      groupLabel: "Gestão de Pessoas",
+      groupLabel: "Escala & Equipe",
       items: [
         {
-          id: "vacations",
-          label: "Férias",
-          icon: <Palmtree className="h-4 w-4" />,
-          badge:
-            activeVacationsCount > 0
-              ? { text: String(activeVacationsCount), tone: "navy" }
-              : undefined,
+          id: "callcenter",
+          matchTabs: ["callcenter", "hourly", "smart_planner", "holidays", "controldesk"],
+          label: "Escalas & Pausas",
+          icon: <Headphones className="h-4 w-4" />,
         },
         {
           id: "absences",
-          label: "Quem está OFF",
-          icon: <UserMinus className="h-4 w-4" />,
-          badge:
-            activeOffTodayCount > 0
-              ? { text: String(activeOffTodayCount), tone: "rose" }
-              : undefined,
-        },
-        {
-          id: "people",
-          label: "Equipe & Treinamentos",
+          matchTabs: ["absences", "vacations", "people"],
+          label: "Pessoas, Férias & OFF",
           icon: <GraduationCap className="h-4 w-4" />,
           badge:
-            pendingTrainingsCount > 0
-              ? { text: String(pendingTrainingsCount), tone: "navy" }
-              : undefined,
+            activeOffTodayCount > 0
+              ? { text: `${activeOffTodayCount} OFF`, tone: "rose" }
+              : activeVacationsCount > 0
+                ? { text: `${activeVacationsCount} fér.`, tone: "navy" }
+                : undefined,
         },
         {
           id: "chat",
-          label: "Corujal (Chat)",
+          matchTabs: ["chat", "announcements"],
+          label: "Comunicação",
           icon: <MessageSquare className="h-4 w-4" />,
           badge:
             chatUnreadCount > 0
               ? { text: String(chatUnreadCount), tone: "rose" }
-              : undefined,
+              : workspace.announcements.length > 0
+                ? { text: String(workspace.announcements.length), tone: "slate" }
+                : undefined,
         },
-        {
-          id: "announcements",
-          label: "Mural de Avisos",
-          icon: <Megaphone className="h-4 w-4" />,
-          badge:
-            workspace.announcements.length > 0
-              ? { text: String(workspace.announcements.length), tone: "slate" }
-              : undefined,
-        },
-        ...(currentUser.isAdmin
-          ? [
+      ],
+    },
+    ...(currentUser.isAdmin
+      ? [
+          {
+            groupLabel: "Administração",
+            items: [
               {
                 id: "users" as AppSectionId,
+                matchTabs: ["users" as AppSectionId],
                 label: "Acessos & Usuários",
                 icon: <Crown className="h-4 w-4" />,
                 badge: { text: "Gerente", tone: "navy" as const },
               },
-            ]
-          : []),
-      ],
-    },
+            ],
+          },
+        ]
+      : []),
   ];
+
+  const hubSubTabs: Array<{
+    id: AppSectionId;
+    label: string;
+    icon: React.ReactNode;
+    badge?: number;
+    badgeTone?: "rose" | "navy" | "slate";
+  }> = useMemo(() => {
+    if (
+      activeTab === "callcenter" ||
+      activeTab === "hourly" ||
+      activeTab === "smart_planner" ||
+      activeTab === "holidays" ||
+      activeTab === "controldesk"
+    ) {
+      return [
+        { id: "callcenter", label: "Grade 5×2", icon: <Headphones className="h-3.5 w-3.5" /> },
+        { id: "hourly", label: "Linha do Tempo & Pausas", icon: <Clock className="h-3.5 w-3.5" /> },
+        { id: "smart_planner", label: "Projeção Mensal", icon: <Wand2 className="h-3.5 w-3.5" /> },
+        {
+          id: "holidays",
+          label: "Feriados & Folgas",
+          icon: <CalendarDays className="h-3.5 w-3.5" />,
+          badge: workspace.specialDates.length || undefined,
+          badgeTone: "slate",
+        },
+        { id: "controldesk", label: "Control Desk", icon: <ShieldCheck className="h-3.5 w-3.5" /> },
+      ];
+    }
+    if (activeTab === "rhid" || activeTab === "pause_audit" || activeTab === "discord_bot") {
+      return [
+        { id: "rhid", label: "Ponto & Banco (RHiD)", icon: <Fingerprint className="h-3.5 w-3.5" /> },
+        { id: "pause_audit", label: "Auditoria Pausa × Ponto", icon: <ShieldAlert className="h-3.5 w-3.5" /> },
+        { id: "discord_bot", label: "Bot Discord (Voldemort)", icon: <Bot className="h-3.5 w-3.5" /> },
+      ];
+    }
+    if (activeTab === "absences" || activeTab === "vacations" || activeTab === "people") {
+      return [
+        {
+          id: "absences",
+          label: "Quem está OFF Hoje",
+          icon: <UserMinus className="h-3.5 w-3.5" />,
+          badge: activeOffTodayCount || undefined,
+          badgeTone: "rose",
+        },
+        {
+          id: "vacations",
+          label: "Férias",
+          icon: <Palmtree className="h-3.5 w-3.5" />,
+          badge: activeVacationsCount || undefined,
+          badgeTone: "navy",
+        },
+        {
+          id: "people",
+          label: "Equipe & Treinamentos",
+          icon: <GraduationCap className="h-3.5 w-3.5" />,
+          badge: pendingTrainingsCount || undefined,
+          badgeTone: "navy",
+        },
+      ];
+    }
+    if (activeTab === "chat" || activeTab === "announcements") {
+      return [
+        {
+          id: "chat",
+          label: "Corujal (Chat)",
+          icon: <MessageSquare className="h-3.5 w-3.5" />,
+          badge: chatUnreadCount || undefined,
+          badgeTone: "rose",
+        },
+        {
+          id: "announcements",
+          label: "Mural de Avisos",
+          icon: <Megaphone className="h-3.5 w-3.5" />,
+          badge: workspace.announcements.length || undefined,
+          badgeTone: "slate",
+        },
+      ];
+    }
+    return [];
+  }, [
+    activeTab,
+    workspace.specialDates.length,
+    workspace.announcements.length,
+    activeOffTodayCount,
+    activeVacationsCount,
+    pendingTrainingsCount,
+    chatUnreadCount,
+  ]);
 
   const currentMeta = SECTION_META[activeTab];
   const isScheduleTab =
     activeTab === "callcenter" ||
     activeTab === "hourly" ||
     activeTab === "smart_planner" ||
+    activeTab === "holidays" ||
     activeTab === "controldesk";
   const userHouse = HOGWARTS_HOUSES[currentUser.house];
 
@@ -2073,7 +2117,7 @@ export function EscalaApp({
             </p>
             <div className="space-y-1">
               {group.items.map((item) => {
-                const active = activeTab === item.id;
+                const active = item.matchTabs.includes(activeTab);
                 return (
                   <button
                     key={item.id}
@@ -2152,29 +2196,16 @@ export function EscalaApp({
           )}
         </button>
 
-        <div className="grid grid-cols-2 gap-1.5">
-          <button
-            type="button"
-            onClick={() => {
-              setMobileMenuOpen(false);
-              setShowPasswordModal(true);
-            }}
-            className="flex items-center justify-center gap-1.5 rounded-xl border border-amber-400/25 bg-white/[0.04] px-2.5 py-2 text-[11px] font-semibold text-amber-200 transition hover:border-amber-300/50 hover:bg-amber-400/15"
-          >
-            <KeyRound className="h-3.5 w-3.5" />
-            Senha
-          </button>
-          <button
-            type="button"
-            disabled={loggingOut}
-            onClick={() => void handleLogoutClick()}
-            className="flex items-center justify-center gap-1.5 rounded-xl border border-rose-400/25 bg-rose-500/10 px-2.5 py-2 text-[11px] font-semibold text-rose-200 transition hover:bg-rose-500/20 disabled:opacity-60"
-            title="Malfeito Feito! Encerrar sessão"
-          >
-            <LogOut className="h-3.5 w-3.5" />
-            Sair
-          </button>
-        </div>
+        <button
+          type="button"
+          disabled={loggingOut}
+          onClick={() => void handleLogoutClick()}
+          className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-rose-400/25 bg-rose-500/10 px-2.5 py-2 text-[11px] font-semibold text-rose-200 transition hover:bg-rose-500/20 disabled:opacity-60"
+          title="Malfeito Feito! Encerrar sessão"
+        >
+          <LogOut className="h-3.5 w-3.5" />
+          Encerrar Sessão
+        </button>
       </div>
     </div>
   );
@@ -2234,7 +2265,7 @@ export function EscalaApp({
                 type="button"
                 onClick={() => navigateTo("chat")}
                 className={`relative inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-semibold transition ${
-                  activeTab === "chat"
+                  activeTab === "chat" || activeTab === "announcements"
                     ? "border-amber-500 bg-[#1a132b] text-amber-100"
                     : "border-amber-300/70 bg-white text-stone-700 hover:bg-amber-50"
                 }`}
@@ -2344,6 +2375,42 @@ export function EscalaApp({
           {bannerError && (
             <div className="mb-5 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
               {bannerError}
+            </div>
+          )}
+
+          {hubSubTabs.length > 0 && (
+            <div className="mb-5 flex flex-wrap items-center gap-1.5 rounded-2xl border border-amber-200/80 bg-[#fffdf8] p-1.5 shadow-sm">
+              {hubSubTabs.map((sub) => {
+                const isActive = activeTab === sub.id;
+                return (
+                  <button
+                    key={sub.id}
+                    type="button"
+                    onClick={() => navigateTo(sub.id)}
+                    className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-bold transition ${
+                      isActive
+                        ? "bg-gradient-to-r from-[#1a132b] to-[#271d3f] text-amber-100 shadow-sm"
+                        : "text-slate-600 hover:bg-amber-50 hover:text-slate-900"
+                    }`}
+                  >
+                    {sub.icon}
+                    <span>{sub.label}</span>
+                    {typeof sub.badge === "number" && sub.badge > 0 && (
+                      <span
+                        className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] font-bold ${
+                          sub.badgeTone === "rose"
+                            ? "bg-rose-600 text-white"
+                            : isActive
+                              ? "bg-amber-400/25 text-amber-200"
+                              : "bg-slate-200 text-slate-700"
+                        }`}
+                      >
+                        {sub.badge}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
             </div>
           )}
 

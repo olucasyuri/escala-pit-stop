@@ -5,6 +5,7 @@ import {
   BarChart3,
   Calendar,
   CalendarDays,
+  ClipboardList,
   Clock,
   GraduationCap,
   Headphones,
@@ -734,8 +735,8 @@ export function OverviewAnalyticsTab({
         </div>
       </section>
 
-      {/* Atalhos Rápidos de Gestão (1 linha compacta, sem poluição) */}
-      <section className="grid grid-cols-2 gap-3 sm:grid-cols-5">
+      {/* Atalhos Rápidos de Gestão (1 linha compacta, equilibrada) */}
+      <section className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
         <button
           type="button"
           onClick={() => onNavigateTab("telephony")}
@@ -743,9 +744,21 @@ export function OverviewAnalyticsTab({
         >
           <span className="flex items-center gap-2 font-bold text-emerald-900">
             <PhoneCall className="h-4 w-4 text-emerald-700" />
-            Telefonia Real
+            Telefonia
           </span>
           <span className="font-mono font-bold text-emerald-700">→</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => onNavigateTab("agenda_ocs")}
+          className="flex items-center justify-between rounded-xl border border-sky-200 bg-sky-50/60 px-4 py-3 text-left text-xs shadow-sm transition hover:border-sky-300 hover:bg-sky-50"
+        >
+          <span className="flex items-center gap-2 font-bold text-sky-900">
+            <ClipboardList className="h-4 w-4 text-sky-700" />
+            Agenda &amp; OCs
+          </span>
+          <span className="font-mono font-bold text-sky-700">→</span>
         </button>
         <button
           type="button"
