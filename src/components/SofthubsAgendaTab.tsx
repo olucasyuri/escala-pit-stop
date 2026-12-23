@@ -107,10 +107,22 @@ export function SofthubsAgendaTab({
           `/api/softhubs?period=${encodeURIComponent(targetPeriod)}&t=${Date.now()}`,
           { cache: "no-store" }
         );
-        const json = (await res.json()) as SofthubsDashboardResponse & {
-          error?: string;
-        };
-        if (!res.ok) throw new Error(json.error || `HTTP ${res.status}`);
+        const rawText = await res.text();
+        let json: (SofthubsDashboardResponse & { error?: string }) | null = null;
+        try {
+          json = JSON.parse(rawText) as SofthubsDashboardResponse & {
+            error?: string;
+          };
+        } catch {
+          throw new Error(
+            res.status === 504
+              ? "A consulta ao Softhubs demorou mais que o normal (timeout). Clique em 'Atualizar'."
+              : `Resposta inesperada do servidor (HTTP ${res.status}). Tente novamente.`
+          );
+        }
+        if (!res.ok || !json) {
+          throw new Error(json?.error || `HTTP ${res.status}`);
+        }
         setData(json);
         setCfgEnabled(Boolean(json.config.enabled));
         setCfgSector(json.config.sectorName || "PITSTOP");

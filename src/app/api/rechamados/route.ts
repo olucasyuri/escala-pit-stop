@@ -9,7 +9,7 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const fetchCache = "force-no-store";
 export const preferredRegion = "gru1";
-export const maxDuration = 30;
+export const maxDuration = 60;
 
 export async function GET(request: NextRequest) {
   noStore();
@@ -27,10 +27,12 @@ export async function GET(request: NextRequest) {
     const rawScope = request.nextUrl.searchParams.get("scope") || "pitstop_involved";
     const scope: RechamadoScope =
       rawScope === "all" ? "all" : "pitstop_involved";
+    const forceRefresh = request.nextUrl.searchParams.get("refresh") === "1";
 
     const report = await buildSameDayRechamadosReport(supabase, {
       dateIso: dateParam,
       scope,
+      forceRefresh,
     });
     return NextResponse.json(report, {
       status: 200,

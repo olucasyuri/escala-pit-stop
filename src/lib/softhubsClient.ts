@@ -156,7 +156,9 @@ async function fetchSofthubsPage<T>(
   cfg: SofthubsConfigInternal,
   page: number,
   perPage: number,
-  body: Record<string, string>
+  body: Record<string, string>,
+  timeoutMs = 22000,
+  maxRetries = 2
 ): Promise<SofthubsQueryResponse<T>> {
   const auth = Buffer.from(`${cfg.username}:${cfg.password}`, "utf-8").toString(
     "base64"
@@ -164,9 +166,10 @@ async function fetchSofthubsPage<T>(
   const sep = cfg.apiUrl.includes("?") ? "&" : "?";
   const url = `${cfg.apiUrl}${sep}page=${page}&per_page=${perPage}`;
   const payload = JSON.stringify(body);
+  const attempts = Math.max(1, Math.min(3, maxRetries));
 
   let lastErr: Error | null = null;
-  for (let attempt = 0; attempt < 3; attempt++) {
+  for (let attempt = 0; attempt < attempts; attempt++) {
     try {
       const res = await fetch(url, {
         method: "POST",
@@ -178,14 +181,14 @@ async function fetchSofthubsPage<T>(
         },
         body: payload,
         cache: "no-store",
-        signal: AbortSignal.timeout(15000),
+        signal: AbortSignal.timeout(timeoutMs),
       });
 
       if (res.ok) {
         return (await res.json()) as SofthubsQueryResponse<T>;
       }
-      if ([429, 502, 503, 504].includes(res.status) && attempt < 2) {
-        await sleepMs(1000 * (attempt + 1));
+      if ([429, 502, 503, 504].includes(res.status) && attempt < attempts - 1) {
+        await sleepMs(900 * (attempt + 1));
         continue;
       }
       const txt = await res.text().catch(() => "");
@@ -194,8 +197,8 @@ async function fetchSofthubsPage<T>(
       );
     } catch (err) {
       lastErr = err instanceof Error ? err : new Error("Erro de rede no Softhubs.");
-      if (attempt < 2) {
-        await sleepMs(1000 * (attempt + 1));
+      if (attempt < attempts - 1) {
+        await sleepMs(900 * (attempt + 1));
         continue;
       }
     }
@@ -211,6 +214,8 @@ export async function querySofthubs<T>(
     orderBy?: string;
     perPage?: number;
     maxPages?: number;
+    timeoutMs?: number;
+    maxRetries?: number;
   }
 ): Promise<T[]> {
   if (!cfg.username || !cfg.password) {
@@ -218,6 +223,8 @@ export async function querySofthubs<T>(
   }
   const perPage = Math.max(10, Math.min(500, params.perPage ?? 500));
   const maxPages = Math.max(1, Math.min(12, params.maxPages ?? 4));
+  const timeoutMs = params.timeoutMs ?? 22000;
+  const maxRetries = params.maxRetries ?? 2;
   const rows: T[] = [];
 
   for (let page = 1; page <= maxPages; page++) {
@@ -228,7 +235,14 @@ export async function querySofthubs<T>(
     if (params.where) body.where = params.where;
     if (params.orderBy) body.order_by = params.orderBy;
 
-    const json = await fetchSofthubsPage<T>(cfg, page, perPage, body);
+    const json = await fetchSofthubsPage<T>(
+      cfg,
+      page,
+      perPage,
+      body,
+      timeoutMs,
+      maxRetries
+    );
     const data = Array.isArray(json.data) ? json.data : [];
     for (const item of data) rows.push(item);
 

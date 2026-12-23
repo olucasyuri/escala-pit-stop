@@ -91,13 +91,27 @@ export function RechamadosMonitorTab() {
         const res = await fetch(
           `/api/rechamados?date=${encodeURIComponent(
             dateIso
-          )}&scope=${encodeURIComponent(targetScope)}&t=${Date.now()}`,
+          )}&scope=${encodeURIComponent(targetScope)}${
+            isRefresh ? "&refresh=1" : ""
+          }&t=${Date.now()}`,
           { cache: "no-store" }
         );
-        const json = (await res.json()) as RechamadosMonitorResponse & {
-          error?: string;
-        };
-        if (!res.ok) throw new Error(json.error || `HTTP ${res.status}`);
+        const rawText = await res.text();
+        let json: (RechamadosMonitorResponse & { error?: string }) | null = null;
+        try {
+          json = JSON.parse(rawText) as RechamadosMonitorResponse & {
+            error?: string;
+          };
+        } catch {
+          throw new Error(
+            res.status === 504
+              ? "A consulta ao Softhubs demorou mais que o normal (timeout). Clique em 'Atualizar Agora'."
+              : `Resposta inesperada do servidor (HTTP ${res.status}). Tente novamente.`
+          );
+        }
+        if (!res.ok || !json) {
+          throw new Error(json?.error || `HTTP ${res.status}`);
+        }
         setData(json);
       } catch (err) {
         setError(

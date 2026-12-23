@@ -209,9 +209,15 @@ function buildProblemSummary(params: {
   return `${pieces.join(". ")}.`;
 }
 
+const REPORT_CACHE_TTL_MS = 45_000;
+const reportCache = new Map<
+  string,
+  { expiresAt: number; data: RechamadosMonitorResponse }
+>();
+
 export async function buildSameDayRechamadosReport(
   supabase: SupabaseClient,
-  options: { dateIso?: string; scope?: RechamadoScope } = {}
+  options: { dateIso?: string; scope?: RechamadoScope; forceRefresh?: boolean } = {}
 ): Promise<RechamadosMonitorResponse> {
   const todayIso = getSaoPauloTodayIso();
   const dateIso =
@@ -221,6 +227,14 @@ export async function buildSameDayRechamadosReport(
   const nextIso = shiftIsoDate(dateIso, 1);
   const scope: RechamadoScope =
     options.scope === "all" ? "all" : "pitstop_involved";
+
+  const cacheKey = `${dateIso}:${scope}`;
+  if (!options.forceRefresh) {
+    const cached = reportCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.data;
+    }
+  }
 
   const cfg = await loadSofthubsConfig(supabase);
   let warning: string | null = null;
@@ -233,13 +247,84 @@ export async function buildSameDayRechamadosReport(
       return;
     }
     try {
-      rawOcs = await querySofthubs<RawOcRow>(cfg, {
-        entity: "vw_innovation_incidentes_2",
-        where: `abertura_data >= '${dateIso}T00:00:00' AND abertura_data < '${nextIso}T00:00:00' AND fechou_setor IN ('PITSTOP','CHAT','ESPECIALISTA')`,
-        orderBy: "oc_id ASC",
-        perPage: 500,
-        maxPages: 3,
-      });
+      const dateRange = `abertura_data >= '${dateIso}T00:00:00' AND abertura_data < '${nextIso}T00:00:00'`;
+      if (scope === "pitstop_involved") {
+        // Passo 1 rápido: busca só PITSTOP do dia (~7s sem ORDER BY no SQL Server)
+        const pitstopRows = await querySofthubs<RawOcRow>(cfg, {
+          entity: "vw_innovation_incidentes_2",
+          where: `${dateRange} AND fechou_setor = 'PITSTOP'`,
+          perPage: 500,
+          maxPages: 1,
+          timeoutMs: 22000,
+          maxRetries: 2,
+        });
+        rawOcs.push(...pitstopRows);
+
+        // Passo 2 ultrarrápido (~1s): cruza apenas os clientes do PITSTOP em CHAT e ESPECIALISTA
+        const uniqueClientIds = Array.from(
+          new Set(
+            pitstopRows
+              .map((r) => String(r.id ?? "").trim())
+              .filter((id) => /^\d+$/.test(id))
+          )
+        );
+        if (uniqueClientIds.length > 0) {
+          const chunks: string[][] = [];
+          for (let i = 0; i < uniqueClientIds.length; i += 180) {
+            chunks.push(uniqueClientIds.slice(i, i + 180));
+          }
+          const crossResults = await Promise.allSettled(
+            chunks.map((chunk) => {
+              const inList = chunk.map((id) => `'${id}'`).join(",");
+              return querySofthubs<RawOcRow>(cfg, {
+                entity: "vw_innovation_incidentes_2",
+                where: `id IN (${inList}) AND ${dateRange} AND fechou_setor IN ('CHAT','ESPECIALISTA')`,
+                perPage: 500,
+                maxPages: 1,
+                timeoutMs: 12000,
+                maxRetries: 1,
+              });
+            })
+          );
+          for (const cr of crossResults) {
+            if (cr.status === "fulfilled") {
+              rawOcs.push(...cr.value);
+            } else {
+              warning = "Cruzamento com Chat/Especialista parcialmente indisponível no momento.";
+            }
+          }
+        }
+      } else {
+        // Escopo "all": consulta os 3 setores em paralelo (evita timeout sequencial)
+        const sectors: Array<"PITSTOP" | "ESPECIALISTA" | "CHAT"> = [
+          "PITSTOP",
+          "ESPECIALISTA",
+          "CHAT",
+        ];
+        const settled = await Promise.allSettled(
+          sectors.map((sec) =>
+            querySofthubs<RawOcRow>(cfg, {
+              entity: "vw_innovation_incidentes_2",
+              where: `${dateRange} AND fechou_setor = '${sec}'`,
+              perPage: 500,
+              maxPages: 1,
+              timeoutMs: 26000,
+              maxRetries: 1,
+            })
+          )
+        );
+        const failedSectors: string[] = [];
+        settled.forEach((res, idx) => {
+          if (res.status === "fulfilled") {
+            rawOcs.push(...res.value);
+          } else {
+            failedSectors.push(sectors[idx]);
+          }
+        });
+        if (failedSectors.length > 0) {
+          warning = `Setor(es) lentos no Softhubs neste momento: ${failedSectors.join(", ")}. Os demais setores foram carregados normalmente.`;
+        }
+      }
     } catch (err) {
       warning =
         err instanceof Error
@@ -547,7 +632,7 @@ export async function buildSameDayRechamadosReport(
     totalRepeatEntries: clients.reduce((acc, c) => acc + c.entriesCount, 0),
   };
 
-  return {
+  const response: RechamadosMonitorResponse = {
     dateIso,
     todayIso,
     scope,
@@ -556,4 +641,13 @@ export async function buildSameDayRechamadosReport(
     clients,
     warning,
   };
+
+  if (!warning) {
+    reportCache.set(cacheKey, {
+      expiresAt: Date.now() + REPORT_CACHE_TTL_MS,
+      data: response,
+    });
+  }
+
+  return response;
 }
