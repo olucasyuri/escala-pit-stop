@@ -313,6 +313,8 @@ export async function buildWatchedOperatorDossiers(
     if (!exitPunch) {
       if (isOffToday && !entryPunch) {
         exitStatusLabel = offReason || "Folga";
+      } else if (!person) {
+        exitStatusLabel = "Sem vínculo RHiD";
       } else if (!entryPunch) {
         exitStatusLabel = "Sem batida";
       } else if (

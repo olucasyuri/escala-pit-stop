@@ -2487,6 +2487,8 @@ export async function sendWatchlistReportToDiscord(
               : ""
           : "";
       shiftPointValue += `\nEntrada: \`${d.entryPunch}\`${delayTag}\nSaída: \`${d.exitPunch || d.exitStatusLabel}\`${exitTag}`;
+    } else if (!d.rhidPersonName) {
+      shiftPointValue += `\nPonto: *sem vínculo ativo no RHiD*`;
     } else {
       shiftPointValue += `\nPonto: *sem batida hoje*`;
     }

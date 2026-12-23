@@ -194,7 +194,8 @@ function tokenizeRhidName(raw: string): string[] {
 }
 
 const RHID_OPERATOR_ALIASES: Record<string, string[]> = {
-  nanda: ["fernanda"],
+  tony: ["carlos antonio rodrigues", "carlos antonio", "antonio"],
+  nanda: ["fernanda lima da silva", "fernanda lima"],
 };
 
 /**
@@ -298,7 +299,12 @@ export function matchOperatorsToRhidPersons(
     if (!matched && opTokens.length === 1) {
       const aliases = RHID_OPERATOR_ALIASES[opTokens[0]] || [];
       for (const al of aliases) {
-        const hit = unclaimed.filter((p) => tokenizeRhidName(p.name).includes(al));
+        const alTokens = tokenizeRhidName(al);
+        if (alTokens.length === 0) continue;
+        const hit = unclaimed.filter((p) => {
+          const pTokens = tokenizeRhidName(p.name);
+          return alTokens.every((t) => pTokens.includes(t));
+        });
         if (hit.length === 1) {
           matched = hit[0];
           break;
