@@ -467,8 +467,8 @@ export async function auditPauseEventsWithRhid(
           // No Discord: só dispara quando demorou > 5 min para voltar APÓS bater o ponto de retorno
           if (returnGapSec > 0) {
             const discordBody = liveReturnViolation
-              ? `🔙 **${ev.operatorName}** · bateu ponto às \`${pIn.time}\`, segue em pausa há **+${formatDurationPtBr(returnGapSec)}** *(${ev.pause_name})*`
-              : `🔙 **${ev.operatorName}** · ponto \`${pIn.time}\` → tirou pausa \`${endBrtStr}\` (**+${formatDurationPtBr(returnGapSec)}**) *(${ev.pause_name})*`;
+              ? `🔙 **${ev.operator_name}** · bateu ponto às \`${pIn.time}\`, segue em pausa há **+${formatDurationPtBr(returnGapSec)}** *(${ev.pause_name})*`
+              : `🔙 **${ev.operator_name}** · ponto \`${pIn.time}\` → tirou pausa \`${endBrtStr}\` (**+${formatDurationPtBr(returnGapSec)}**) *(${ev.pause_name})*`;
             try {
               await dispatchPauseAuditDiscordAlert({
                 supabase,
