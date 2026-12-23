@@ -17,6 +17,8 @@ export type DiscordAlertType =
   | "pause_audit"
   | "shift_late"
   | "weekly_late_report"
+  | "watchlist_report"
+  | "watchlist_pause"
   | "daily_map"
   | "test";
 
@@ -98,7 +100,62 @@ export interface DiscordBotConfigPublic {
   pauseOverrunGraceMin: number;
   rechamadoMinCount: number;
   rechamadoCooldownMin: number;
+  watchlistEnabled: boolean;
+  watchlistAgents: string[];
+  watchlistDeliveryMode: DiscordDeliveryMode;
+  watchlistChannelId: string;
+  watchlistRecipientIds: string[];
+  watchlistReportTimes: string[];
+  watchlistRealtimePauses: boolean;
   updatedAt: string | null;
+}
+
+export interface WatchlistPauseReasonBreakdown {
+  reason: string;
+  count: number;
+  totalSec: number;
+  isNr17: boolean;
+}
+
+export interface WatchlistPauseDetail {
+  pauseName: string;
+  isNr17: boolean;
+  startHHMM: string;
+  endHHMM: string | null;
+  durationSec: number;
+  isOpen: boolean;
+  rhidPunchOut: string | null;
+  rhidPunchIn: string | null;
+}
+
+export interface WatchlistOperatorDossier {
+  agentId: string;
+  agentName: string;
+  operatorKey: string;
+  dateIso: string;
+  isOffToday: boolean;
+  offReason: string | null;
+  scheduledStart: string | null;
+  scheduledEnd: string | null;
+  rhidPersonName: string | null;
+  allPunches: string[];
+  entryPunch: string | null;
+  entryDelayMinutes: number | null;
+  exitPunch: string | null;
+  exitDiffMinutes: number | null;
+  exitStatusLabel: string;
+  workedMinutes: number;
+  tvPausesCount: number;
+  capturedPausesCount: number;
+  totalPauseSec: number;
+  nr17PauseSec: number;
+  nonNr17PauseSec: number;
+  byReason: WatchlistPauseReasonBreakdown[];
+  pauses: WatchlistPauseDetail[];
+  answeredToday: number;
+  overdueToday: number;
+  avgTalkSec: number;
+  lastStatus: string;
 }
 
 export interface WeeklyLatenessOccurrence {

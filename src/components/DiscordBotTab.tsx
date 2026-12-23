@@ -25,7 +25,18 @@ import {
   type DiscordManagerLink,
   type DiscordOperatorLink,
   type DiscordRoutableAlertType,
+  type WatchlistOperatorDossier,
 } from "@/types/discord";
+
+function fmtDurShort(sec: number): string {
+  const safe = Math.max(0, Math.round(sec));
+  const h = Math.floor(safe / 3600);
+  const m = Math.floor((safe % 3600) / 60);
+  const s = safe % 60;
+  if (h > 0) return `${h}h${String(m).padStart(2, "0")}m`;
+  if (m === 0) return `${s}s`;
+  return s > 0 ? `${m}m${String(s).padStart(2, "0")}s` : `${m}m`;
+}
 
 const PRIMARY_MANAGER_ALERT_CHIPS: Array<[DiscordRoutableAlertType, string]> = [
   ["talk_7m", "🔴 Tel. Vermelho"],
@@ -109,6 +120,14 @@ const ALERT_TYPE_META: Record<
     label: "Relat. Semanal",
     cls: "bg-indigo-100 text-indigo-800 border-indigo-200",
   },
+  watchlist_report: {
+    label: "Vigilância",
+    cls: "bg-teal-100 text-teal-900 border-teal-300",
+  },
+  watchlist_pause: {
+    label: "Pausa Vigiado",
+    cls: "bg-rose-100 text-rose-900 border-rose-300",
+  },
   daily_map: {
     label: "Mapa do Dia",
     cls: "bg-teal-100 text-teal-800 border-teal-200",
@@ -158,6 +177,17 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
   const [pauseOverrunGraceMin, setPauseOverrunGraceMin] = useState(1);
   const [rechamadoMinCount, setRechamadoMinCount] = useState(3);
   const [rechamadoCooldownMin, setRechamadoCooldownMin] = useState(60);
+  const [watchlistEnabled, setWatchlistEnabled] = useState(false);
+  const [watchlistAgents, setWatchlistAgents] = useState<string[]>([]);
+  const [watchlistDeliveryMode, setWatchlistDeliveryMode] =
+    useState<DiscordDeliveryMode>("dm");
+  const [watchlistChannelId, setWatchlistChannelId] = useState("");
+  const [watchlistRecipientIds, setWatchlistRecipientIds] = useState<string[]>([]);
+  const [watchlistReportTimesText, setWatchlistReportTimesText] =
+    useState("15:30, 19:05");
+  const [watchlistRealtimePauses, setWatchlistRealtimePauses] = useState(false);
+  const [watchlistDossiers, setWatchlistDossiers] = useState<WatchlistOperatorDossier[]>([]);
+  const [watchlistBusy, setWatchlistBusy] = useState<string | null>(null);
   const [opLinksDraft, setOpLinksDraft] = useState<Record<string, DiscordOperatorLink>>({});
 
   const activeAgents = useMemo(
@@ -202,6 +232,15 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
       setPauseOverrunGraceMin(d.config.pauseOverrunGraceMin);
       setRechamadoMinCount(d.config.rechamadoMinCount ?? 3);
       setRechamadoCooldownMin(d.config.rechamadoCooldownMin ?? 60);
+      setWatchlistEnabled(Boolean(d.config.watchlistEnabled));
+      setWatchlistAgents(d.config.watchlistAgents || []);
+      setWatchlistDeliveryMode(d.config.watchlistDeliveryMode || "dm");
+      setWatchlistChannelId(d.config.watchlistChannelId || "");
+      setWatchlistRecipientIds(d.config.watchlistRecipientIds || []);
+      setWatchlistReportTimesText(
+        (d.config.watchlistReportTimes || ["15:30", "19:05"]).join(", ")
+      );
+      setWatchlistRealtimePauses(Boolean(d.config.watchlistRealtimePauses));
 
       const map: Record<string, DiscordOperatorLink> = {};
       for (const link of d.operatorLinks) {
@@ -283,6 +322,16 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
           pauseOverrunGraceMin,
           rechamadoMinCount,
           rechamadoCooldownMin,
+          watchlistEnabled,
+          watchlistAgents,
+          watchlistDeliveryMode,
+          watchlistChannelId,
+          watchlistRecipientIds,
+          watchlistReportTimes: watchlistReportTimesText
+            .split(/[,\s;]+/)
+            .map((t) => t.trim())
+            .filter((t) => /^\d{2}:\d{2}$/.test(t)),
+          watchlistRealtimePauses,
           operatorLinks: Object.values(opLinksDraft),
         }),
       });
@@ -298,6 +347,48 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
       onToast(msg);
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleWatchlistAction = async (mode: "preview" | "send") => {
+    if (watchlistAgents.length === 0) {
+      onToast("Selecione pelo menos 1 colaborador para vigiar.");
+      return;
+    }
+    setWatchlistBusy(mode);
+    setError(null);
+    try {
+      const res = await fetch("/api/discord", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: mode === "preview" ? "preview_watchlist" : "send_watchlist_report",
+          agentIds: watchlistAgents,
+        }),
+      });
+      const json = (await res.json()) as {
+        ok?: boolean;
+        error?: string;
+        dossiers?: WatchlistOperatorDossier[];
+      };
+      if (!res.ok || !json.ok) {
+        throw new Error(json.error || `HTTP ${res.status}`);
+      }
+      if (Array.isArray(json.dossiers)) {
+        setWatchlistDossiers(json.dossiers);
+      }
+      onToast(
+        mode === "preview"
+          ? `Dossiê atualizado (${json.dossiers?.length ?? 0} pessoa(s))!`
+          : "🐍 Dossiê de Vigilância enviado no Discord!"
+      );
+      if (mode === "send") await loadDashboard();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Erro na vigilância individual.";
+      setError(msg);
+      onToast(msg);
+    } finally {
+      setWatchlistBusy(null);
     }
   };
 
@@ -1164,6 +1255,306 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
                 </div>
               </div>
             </div>
+          </section>
+
+          {/* Vigilância Individual — Pessoas Específicas */}
+          <section className="overflow-hidden rounded-2xl border border-teal-300 bg-gradient-to-br from-white via-teal-50/30 to-white p-5 shadow-sm">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-sm font-extrabold text-slate-900">
+                    🐍 Vigilância Individual — Pessoas Específicas
+                  </h3>
+                  <span className="rounded-full bg-teal-100 px-2.5 py-0.5 text-[10px] font-extrabold text-teal-900">
+                    {watchlistAgents.length} selecionado(s)
+                  </span>
+                </div>
+                <p className="mt-0.5 text-xs text-slate-600">
+                  Acompanha <strong>entrada</strong>, <strong>saída</strong>, <strong>quantidade de pausas</strong> e <strong>motivo + duração de cada pausa</strong> das pessoas escolhidas e envia em um canal específico ou no privado.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="flex cursor-pointer items-center gap-2 rounded-xl border border-teal-300 bg-white px-3 py-1.5 text-xs font-bold text-teal-950">
+                  <span>Ativar</span>
+                  <input
+                    type="checkbox"
+                    checked={watchlistEnabled}
+                    disabled={!isAdmin}
+                    onChange={(e) => setWatchlistEnabled(e.target.checked)}
+                    className="h-4 w-4 accent-teal-600"
+                  />
+                </label>
+                {isAdmin && (
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() => void handleSave()}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-teal-800 px-3 py-1.5 text-xs font-bold text-white hover:bg-teal-700 disabled:opacity-60"
+                  >
+                    <Save className="h-3.5 w-3.5" />
+                    Salvar
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-2">
+              {/* Seleção de pessoas */}
+              <div className="rounded-xl border border-teal-200/80 bg-white p-3.5">
+                <p className="mb-2 text-[10px] font-bold uppercase tracking-wider text-slate-600">
+                  1. Quem o Lord Voldemort deve vigiar?
+                </p>
+                <div className="flex flex-wrap gap-1.5">
+                  {activeAgents.map((ag) => {
+                    const selected = watchlistAgents.includes(ag.id);
+                    return (
+                      <button
+                        key={ag.id}
+                        type="button"
+                        disabled={!isAdmin}
+                        onClick={() =>
+                          setWatchlistAgents((prev) =>
+                            prev.includes(ag.id)
+                              ? prev.filter((id) => id !== ag.id)
+                              : [...prev, ag.id]
+                          )
+                        }
+                        className={`rounded-full border px-2.5 py-1 text-[11px] font-bold transition ${
+                          selected
+                            ? "border-teal-600 bg-teal-700 text-white shadow-sm"
+                            : "border-slate-200 bg-slate-50 text-slate-600 hover:border-teal-300 hover:text-teal-900"
+                        } disabled:cursor-default`}
+                      >
+                        {selected ? "🐍 " : ""}
+                        {ag.name}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Destino & horários */}
+              <div className="space-y-2.5 rounded-xl border border-teal-200/80 bg-white p-3.5">
+                <p className="text-[10px] font-bold uppercase tracking-wider text-slate-600">
+                  2. Onde e quando reportar?
+                </p>
+                <div className="grid grid-cols-3 gap-1.5 rounded-lg border border-slate-200 bg-slate-50 p-1">
+                  {(
+                    [
+                      ["dm", "Privado (DM)"],
+                      ["channel", "Canal Específico"],
+                      ["both", "DM + Canal"],
+                    ] as Array<[DiscordDeliveryMode, string]>
+                  ).map(([mKey, mLbl]) => (
+                    <button
+                      key={mKey}
+                      type="button"
+                      disabled={!isAdmin}
+                      onClick={() => setWatchlistDeliveryMode(mKey)}
+                      className={`rounded-md px-2 py-1 text-[11px] font-extrabold transition ${
+                        watchlistDeliveryMode === mKey
+                          ? "bg-teal-800 text-white"
+                          : "text-slate-600 hover:bg-slate-200/70"
+                      }`}
+                    >
+                      {mLbl}
+                    </button>
+                  ))}
+                </div>
+
+                {(watchlistDeliveryMode === "channel" ||
+                  watchlistDeliveryMode === "both") && (
+                  <input
+                    type="text"
+                    value={watchlistChannelId}
+                    disabled={!isAdmin}
+                    onChange={(e) => setWatchlistChannelId(e.target.value)}
+                    placeholder="Channel ID específico (vazio = canal principal)"
+                    className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-[11px]"
+                  />
+                )}
+
+                {(watchlistDeliveryMode === "dm" ||
+                  watchlistDeliveryMode === "both") && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[10px] font-semibold text-slate-500">
+                      DMs:
+                    </span>
+                    {managers
+                      .filter((m) => /^\d{15,22}$/.test(m.discordUserId.trim()))
+                      .map((m) => {
+                        const uid = m.discordUserId.trim();
+                        const picked = watchlistRecipientIds.includes(uid);
+                        return (
+                          <button
+                            key={uid}
+                            type="button"
+                            disabled={!isAdmin}
+                            onClick={() =>
+                              setWatchlistRecipientIds((prev) =>
+                                prev.includes(uid)
+                                  ? prev.filter((id) => id !== uid)
+                                  : [...prev, uid]
+                              )
+                            }
+                            className={`rounded-full border px-2 py-0.5 text-[10px] font-bold ${
+                              picked
+                                ? "border-teal-500 bg-teal-100 text-teal-900"
+                                : "border-slate-200 bg-slate-50 text-slate-500"
+                            }`}
+                          >
+                            {picked ? "✓ " : ""}
+                            {m.name || uid.slice(-4)}
+                          </button>
+                        );
+                      })}
+                    {watchlistRecipientIds.length === 0 && (
+                      <span className="text-[10px] text-slate-400">
+                        (nenhum marcado = envia para todos com ID)
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-600">
+                      Horários automáticos (BRT)
+                    </label>
+                    <input
+                      type="text"
+                      value={watchlistReportTimesText}
+                      disabled={!isAdmin}
+                      onChange={(e) => setWatchlistReportTimesText(e.target.value)}
+                      placeholder="15:30, 19:05"
+                      className="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1 font-mono text-[11px]"
+                    />
+                  </div>
+                  <label className="mt-3 flex cursor-pointer items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[10px] font-bold text-slate-700">
+                    <input
+                      type="checkbox"
+                      checked={watchlistRealtimePauses}
+                      disabled={!isAdmin}
+                      onChange={(e) => setWatchlistRealtimePauses(e.target.checked)}
+                      className="h-3.5 w-3.5 accent-teal-600"
+                    />
+                    <span>Avisar na hora quando entrar em pausa extra (ex.: Pessoal)</span>
+                  </label>
+                </div>
+              </div>
+            </div>
+
+            {isAdmin && (
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={watchlistBusy !== null}
+                  onClick={() => void handleWatchlistAction("preview")}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-teal-300 bg-white px-3 py-1.5 text-xs font-bold text-teal-900 hover:bg-teal-50 disabled:opacity-60"
+                >
+                  {watchlistBusy === "preview" ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Radio className="h-3.5 w-3.5" />
+                  )}
+                  Ver Dossiê de Hoje Aqui
+                </button>
+                <button
+                  type="button"
+                  disabled={watchlistBusy !== null}
+                  onClick={() => void handleWatchlistAction("send")}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#0d2b20] px-3.5 py-1.5 text-xs font-extrabold text-emerald-100 hover:bg-[#144030] disabled:opacity-60"
+                >
+                  {watchlistBusy === "send" ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <BellRing className="h-3.5 w-3.5" />
+                  )}
+                  Enviar Dossiê no Discord Agora
+                </button>
+              </div>
+            )}
+
+            {watchlistDossiers.length > 0 && (
+              <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-2">
+                {watchlistDossiers.map((d) => (
+                  <div
+                    key={d.agentId}
+                    className="space-y-2 rounded-xl border border-slate-200 bg-white p-3.5 text-xs shadow-sm"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-extrabold text-slate-900">
+                        🐍 {d.agentName}
+                      </span>
+                      <span className="rounded-full bg-slate-100 px-2 py-0.5 font-mono text-[10px] font-bold text-slate-700">
+                        {d.isOffToday
+                          ? d.offReason || "Folga"
+                          : `${d.scheduledStart || "—"}–${d.scheduledEnd || "—"}`}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-3 gap-2 rounded-lg bg-slate-50 p-2 text-[11px]">
+                      <div>
+                        <span className="block text-[9px] font-bold uppercase text-slate-400">
+                          Entrada
+                        </span>
+                        <span className="font-mono font-bold text-slate-900">
+                          {d.entryPunch || "—"}
+                        </span>
+                        {d.entryDelayMinutes !== null && d.entryDelayMinutes > 5 && (
+                          <span className="ml-1 text-[10px] font-bold text-rose-600">
+                            +{d.entryDelayMinutes}m
+                          </span>
+                        )}
+                      </div>
+                      <div>
+                        <span className="block text-[9px] font-bold uppercase text-slate-400">
+                          Saída
+                        </span>
+                        <span className="font-mono font-bold text-slate-900">
+                          {d.exitPunch || d.exitStatusLabel}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="block text-[9px] font-bold uppercase text-slate-400">
+                          Pausas
+                        </span>
+                        <span className="font-mono font-bold text-teal-800">
+                          {d.tvPausesCount} TV ({fmtDurShort(d.totalPauseSec)})
+                        </span>
+                      </div>
+                    </div>
+                    {d.byReason.length > 0 && (
+                      <div className="flex flex-wrap gap-1">
+                        {d.byReason.map((r) => (
+                          <span
+                            key={r.reason}
+                            className={`rounded-full border px-2 py-0.5 text-[10px] font-bold ${
+                              r.isNr17
+                                ? "border-sky-200 bg-sky-50 text-sky-900"
+                                : "border-rose-200 bg-rose-50 text-rose-900"
+                            }`}
+                          >
+                            {r.reason}: {r.count}x ({fmtDurShort(r.totalSec)})
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    {d.pauses.length > 0 && (
+                      <div className="flex flex-wrap gap-1 text-[10px] font-mono text-slate-600">
+                        {d.pauses.map((p, idx) => (
+                          <span
+                            key={`${p.startHHMM}-${idx}`}
+                            className="rounded bg-slate-100 px-1.5 py-0.5"
+                          >
+                            {p.startHHMM}–{p.endHHMM || "agora"} {p.pauseName} ({fmtDurShort(p.durationSec)})
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
           </section>
 
           {/* Vínculo Operadores → Botão "Abrir Discord" */}

@@ -10,10 +10,12 @@ import {
   normalizeDiscordManagerList,
   sendDailyMapToDiscord,
   sendVoldemortDiscordTest,
+  sendWatchlistReportToDiscord,
   sendWeeklyLatenessReportToDiscord,
   upsertLivePanelsToDiscord,
 } from "@/lib/discordVoldemort";
 import { auditShiftLatenessForDate } from "@/lib/shiftLatenessAudit";
+import { buildWatchedOperatorDossiers } from "@/lib/watchlistMonitor";
 import { getSaoPauloTodayIso } from "@/lib/rhidClient";
 import {
   fetchWorkdeskLiveSnapshot,
@@ -101,6 +103,13 @@ export async function PUT(request: NextRequest) {
       pauseOverrunGraceMin?: number;
       rechamadoMinCount?: number;
       rechamadoCooldownMin?: number;
+      watchlistEnabled?: boolean;
+      watchlistAgents?: string[];
+      watchlistDeliveryMode?: "dm" | "channel" | "both";
+      watchlistChannelId?: string;
+      watchlistRecipientIds?: string[];
+      watchlistReportTimes?: string[];
+      watchlistRealtimePauses?: boolean;
       operatorLinks?: DiscordOperatorLink[];
     };
 
@@ -178,6 +187,44 @@ export async function PUT(request: NextRequest) {
         5,
         Math.min(180, Number(body.rechamadoCooldownMin ?? 60))
       ),
+      watchlist_enabled: Boolean(body.watchlistEnabled),
+      watchlist_agents: Array.isArray(body.watchlistAgents)
+        ? Array.from(
+            new Set(
+              body.watchlistAgents
+                .map((id) => String(id || "").trim())
+                .filter(Boolean)
+            )
+          )
+        : [],
+      watchlist_delivery_mode:
+        body.watchlistDeliveryMode === "channel" ||
+        body.watchlistDeliveryMode === "both"
+          ? body.watchlistDeliveryMode
+          : "dm",
+      watchlist_channel_id: (body.watchlistChannelId || "").trim() || null,
+      watchlist_recipient_ids: Array.isArray(body.watchlistRecipientIds)
+        ? Array.from(
+            new Set(
+              body.watchlistRecipientIds
+                .map((id) => String(id || "").trim())
+                .filter((id) => /^\d{15,22}$/.test(id))
+            )
+          )
+        : [],
+      watchlist_report_times: Array.isArray(body.watchlistReportTimes)
+        ? (() => {
+            const valid = Array.from(
+              new Set(
+                body.watchlistReportTimes
+                  .map((t) => String(t || "").trim())
+                  .filter((t) => /^\d{2}:\d{2}$/.test(t))
+              )
+            );
+            return valid.length > 0 ? valid : ["15:30", "19:05"];
+          })()
+        : ["15:30", "19:05"],
+      watchlist_realtime_pauses: Boolean(body.watchlistRealtimePauses),
       updated_at: new Date().toISOString(),
     };
 
@@ -248,7 +295,11 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    const body = (await request.json()) as { action?: string };
+    const body = (await request.json()) as {
+      action?: string;
+      date?: string;
+      agentIds?: string[];
+    };
 
     if (body?.action === "test") {
       const res = await sendVoldemortDiscordTest(supabase, user.displayName);
@@ -325,6 +376,44 @@ export async function POST(request: NextRequest) {
         );
       }
       return NextResponse.json({ ok: true });
+    }
+
+    if (body?.action === "preview_watchlist") {
+      const dateIso =
+        body.date && /^\d{4}-\d{2}-\d{2}$/.test(body.date)
+          ? body.date
+          : getSaoPauloTodayIso();
+      const dCfg = await loadDiscordConfig(supabase);
+      const ids =
+        Array.isArray(body.agentIds) && body.agentIds.length > 0
+          ? body.agentIds
+          : dCfg.watchlistAgents;
+      const dossiers = await buildWatchedOperatorDossiers(supabase, dateIso, ids);
+      return NextResponse.json({ ok: true, dossiers });
+    }
+
+    if (body?.action === "send_watchlist_report") {
+      const dateIso =
+        body.date && /^\d{4}-\d{2}-\d{2}$/.test(body.date)
+          ? body.date
+          : getSaoPauloTodayIso();
+      const res = await sendWatchlistReportToDiscord(supabase, dateIso, {
+        manual: true,
+        agentIds:
+          Array.isArray(body.agentIds) && body.agentIds.length > 0
+            ? body.agentIds
+            : undefined,
+      });
+      if (!res.sent) {
+        return NextResponse.json(
+          {
+            error:
+              res.error || "Falha ao enviar Dossiê de Vigilância no Discord.",
+          },
+          { status: 400 }
+        );
+      }
+      return NextResponse.json({ ok: true, dossiers: res.dossiers });
     }
 
     return NextResponse.json({ error: "Ação inválida." }, { status: 400 });

@@ -4,6 +4,7 @@ import {
   backfillWeekLatenessWithRhid,
   getWeeklyLatenessSummary,
 } from "@/lib/shiftLatenessAudit";
+import { buildWatchedOperatorDossiers } from "@/lib/watchlistMonitor";
 import { formatBrDate } from "@/lib/scheduleEngine";
 import {
   ALL_ROUTABLE_ALERT_TYPES,
@@ -17,6 +18,7 @@ import {
   type DiscordManagerLink,
   type DiscordOperatorLink,
   type DiscordRoutableAlertType,
+  type WatchlistOperatorDossier,
 } from "@/types/discord";
 import {
   WORKDESK_TV_PUBLIC_URL,
@@ -35,6 +37,8 @@ const COLORS: Record<DiscordAlertType | "emerald", number> = {
   pause_audit: 0x059669, // verde Sonserina
   shift_late: 0xeab308, // âmbar-ouro (atraso na entrada)
   weekly_late_report: 0x4f46e5, // índigo executivo (relatório semanal)
+  watchlist_report: 0x0f766e, // teal escuro (vigilância individual)
+  watchlist_pause: 0xbe123c, // carmesim (pausa extra de vigiado)
   daily_map: 0x0d9488, // teal executivo
   test: 0x10b981, // esmeralda vivo
   emerald: 0x059669,
@@ -72,6 +76,13 @@ export interface DiscordBotConfigInternal {
   pauseOverrunGraceMin: number;
   rechamadoMinCount: number;
   rechamadoCooldownMin: number;
+  watchlistEnabled: boolean;
+  watchlistAgents: string[];
+  watchlistDeliveryMode: DiscordDeliveryMode;
+  watchlistChannelId: string;
+  watchlistRecipientIds: string[];
+  watchlistReportTimes: string[];
+  watchlistRealtimePauses: boolean;
   updatedAt: string | null;
 }
 
@@ -106,6 +117,13 @@ interface RawConfigRow {
   pause_overrun_grace_min?: number | null;
   rechamado_min_count?: number | null;
   rechamado_cooldown_min?: number | null;
+  watchlist_enabled?: boolean | null;
+  watchlist_agents?: unknown;
+  watchlist_delivery_mode?: string | null;
+  watchlist_channel_id?: string | null;
+  watchlist_recipient_ids?: unknown;
+  watchlist_report_times?: unknown;
+  watchlist_realtime_pauses?: boolean | null;
   updated_at: string | null;
 }
 
@@ -240,6 +258,38 @@ export async function loadDiscordConfig(
   const deliveryMode: DiscordDeliveryMode =
     rawMode === "channel" || rawMode === "both" ? rawMode : "dm";
 
+  const rawWlMode = String(row?.watchlist_delivery_mode || "dm").toLowerCase();
+  const watchlistDeliveryMode: DiscordDeliveryMode =
+    rawWlMode === "channel" || rawWlMode === "both" ? rawWlMode : "dm";
+
+  const watchlistAgents = Array.isArray(row?.watchlist_agents)
+    ? Array.from(
+        new Set(
+          row!.watchlist_agents
+            .map((id) => String(id || "").trim())
+            .filter(Boolean)
+        )
+      )
+    : [];
+
+  const watchlistRecipientIds = Array.isArray(row?.watchlist_recipient_ids)
+    ? Array.from(
+        new Set(
+          row!.watchlist_recipient_ids
+            .map((id) => String(id || "").trim())
+            .filter((id) => isValidSnowflake(id))
+        )
+      )
+    : [];
+
+  const rawTimes = Array.isArray(row?.watchlist_report_times)
+    ? row!.watchlist_report_times
+        .map((t) => String(t || "").trim())
+        .filter((t) => /^\d{2}:\d{2}$/.test(t))
+    : [];
+  const watchlistReportTimes =
+    rawTimes.length > 0 ? Array.from(new Set(rawTimes)) : ["15:30", "19:05"];
+
   return {
     enabled: Boolean(row?.enabled ?? false),
     deliveryMode,
@@ -272,6 +322,13 @@ export async function loadDiscordConfig(
     pauseOverrunGraceMin: Math.max(0, Number(row?.pause_overrun_grace_min ?? 1)),
     rechamadoMinCount: Math.max(2, Number(row?.rechamado_min_count ?? 3)),
     rechamadoCooldownMin: Math.max(5, Number(row?.rechamado_cooldown_min ?? 60)),
+    watchlistEnabled: Boolean(row?.watchlist_enabled ?? false),
+    watchlistAgents,
+    watchlistDeliveryMode,
+    watchlistChannelId: (row?.watchlist_channel_id || "").trim(),
+    watchlistRecipientIds,
+    watchlistReportTimes,
+    watchlistRealtimePauses: Boolean(row?.watchlist_realtime_pauses ?? false),
     updatedAt: row?.updated_at ?? null,
   };
 }
@@ -311,6 +368,13 @@ export function toPublicDiscordConfig(
     pauseOverrunGraceMin: cfg.pauseOverrunGraceMin,
     rechamadoMinCount: cfg.rechamadoMinCount,
     rechamadoCooldownMin: cfg.rechamadoCooldownMin,
+    watchlistEnabled: cfg.watchlistEnabled,
+    watchlistAgents: cfg.watchlistAgents,
+    watchlistDeliveryMode: cfg.watchlistDeliveryMode,
+    watchlistChannelId: cfg.watchlistChannelId,
+    watchlistRecipientIds: cfg.watchlistRecipientIds,
+    watchlistReportTimes: cfg.watchlistReportTimes,
+    watchlistRealtimePauses: cfg.watchlistRealtimePauses,
     updatedAt: cfg.updatedAt,
   };
 }
@@ -1999,6 +2063,106 @@ export async function evaluateAndDispatchDiscordAlerts(
     }
   }
 
+  // 6) Vigilância Individual — checkpoints diários e alerta em tempo real de pausa extra
+  if (cfg.watchlistEnabled && cfg.watchlistAgents.length > 0) {
+    const nowMin = clock.hour * 60 + clock.minute;
+    for (const hhmm of cfg.watchlistReportTimes) {
+      const [wh, wm] = hhmm.split(":").map(Number);
+      const targetMin = (wh || 0) * 60 + (wm || 0);
+      if (nowMin >= targetMin && nowMin <= targetMin + 10) {
+        try {
+          const wlRes = await sendWatchlistReportToDiscord(supabase, clock.dateIso, {
+            manual: false,
+            checkpointKey: hhmm,
+          });
+          if (wlRes.sent) sentCount += 1;
+          else if (wlRes.skipped) skippedCount += 1;
+        } catch {
+          // vigilância nunca bloqueia sync
+        }
+      }
+    }
+
+    if (cfg.watchlistRealtimePauses) {
+      try {
+        const wlAgentsRes = await supabase
+          .from("cc_agents")
+          .select("id,name")
+          .in("id", cfg.watchlistAgents);
+        const wlAgentRows = (wlAgentsRes.data || []) as Array<{ id: string; name: string }>;
+        const wlKeySet = new Set(wlAgentRows.map((a) => normalizeWorkdeskOperatorKey(a.name)));
+        const linksMapWl = await loadOperatorLinksMap(supabase);
+
+        for (const op of live.telephony.operators) {
+          if (op.status !== "paused" || !op.pauseStartedAt) continue;
+          const matchesWl = Array.from(wlKeySet).some(
+            (wk) =>
+              wk === op.normalizedKey ||
+              (wk.length >= 4 &&
+                (op.normalizedKey.startsWith(wk) || wk.startsWith(op.normalizedKey)))
+          );
+          if (!matchesWl) continue;
+          const pName = (op.pauseName || "Extra").replace(/\s+/g, " ").trim();
+          const isStdNr17 = /(10|15|20|lanche|intervalo)/i.test(pName);
+          if (isStdNr17) continue;
+
+          const dedupKey = `watchlist_pause:${clock.dateIso}:${op.normalizedKey}:${op.pauseStartedAt}`;
+          const logId = `dsc-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+          const startBrt = new Intl.DateTimeFormat("pt-BR", {
+            timeZone: "America/Sao_Paulo",
+            hour: "2-digit",
+            minute: "2-digit",
+            hour12: false,
+          }).format(new Date(op.pauseStartedAt));
+
+          const ins = await supabase.from("discord_alert_log").insert({
+            id: logId,
+            snapshot_date: clock.dateIso,
+            dedup_key: dedupKey,
+            alert_type: "watchlist_pause",
+            severity: "warning",
+            title: `🐍 Pausa Extra (Vigiado) — ${op.name}`,
+            summary: `${op.name} entrou em "${pName}" às ${startBrt}.`,
+            operator_name: op.name,
+            channel_id: cfg.watchlistChannelId || cfg.defaultChannelId || null,
+            status: "sending",
+          });
+          if (ins.error) {
+            if (
+              ins.error.code === "23505" ||
+              String(ins.error.message || "").toLowerCase().includes("duplicate")
+            ) {
+              skippedCount += 1;
+            }
+            continue;
+          }
+
+          const opLink = matchDiscordOperatorLink(op.name, linksMapWl);
+          const sendRes = await sendToWatchlistTarget({
+            cfg,
+            embed: {
+              color: COLORS.watchlist_pause,
+              description: `🐍 **${op.name}** *(vigiado)* entrou em pausa **${pName}** às \`${startBrt}\``,
+            },
+            buttons: buildCompactOperatorButtons([{ name: op.name, link: opLink }]),
+            compact: true,
+          });
+          await supabase
+            .from("discord_alert_log")
+            .update({
+              status: sendRes.ok ? "sent" : "failed",
+              discord_message_id: sendRes.messageId,
+              error_message: sendRes.error,
+            })
+            .eq("id", logId);
+          if (sendRes.ok) sentCount += 1;
+        }
+      } catch {
+        // silencioso
+      }
+    }
+  }
+
   return {
     checked: true,
     sentCount,
@@ -2006,6 +2170,281 @@ export async function evaluateAndDispatchDiscordAlerts(
     livePanelUpdated,
     livePanelCreated,
   };
+}
+
+function formatDurationCompact(sec: number): string {
+  const safe = Math.max(0, Math.round(sec));
+  const h = Math.floor(safe / 3600);
+  const m = Math.floor((safe % 3600) / 60);
+  const s = safe % 60;
+  if (h > 0) return `${h}h${String(m).padStart(2, "0")}m`;
+  if (m === 0) return `${s}s`;
+  return s > 0 ? `${m}m${String(s).padStart(2, "0")}s` : `${m}m`;
+}
+
+async function sendToWatchlistTarget(params: {
+  cfg: DiscordBotConfigInternal;
+  embed: DiscordEmbed;
+  buttons?: Array<{ type: 1; components: DiscordButton[] }>;
+  compact?: boolean;
+}): Promise<{ ok: boolean; messageId: string | null; error: string | null }> {
+  const { cfg, embed, buttons, compact = true } = params;
+  const finalEmbed: DiscordEmbed = compact
+    ? embed
+    : {
+        ...embed,
+        footer: embed.footer || { text: "Lord Voldemort · Vigilância Especial 🐍" },
+        timestamp: embed.timestamp || new Date().toISOString(),
+      };
+
+  let anyOk = false;
+  let lastMessageId: string | null = null;
+  const errors: string[] = [];
+
+  if (
+    (cfg.watchlistDeliveryMode === "dm" || cfg.watchlistDeliveryMode === "both") &&
+    cfg.botToken
+  ) {
+    const recipients =
+      cfg.watchlistRecipientIds.length > 0
+        ? cfg.watchlistRecipientIds
+        : getValidManagerRecipientIds(cfg);
+    for (const userId of recipients) {
+      const dm = await openDiscordDmChannel(cfg.botToken, userId);
+      if (!dm.ok || !dm.channelId) {
+        errors.push(dm.error || `Erro ao abrir DM para ${userId}`);
+        continue;
+      }
+      const res = await postToDiscordBotChannel({
+        botToken: cfg.botToken,
+        targetChannelId: dm.channelId,
+        embed: finalEmbed,
+        buttons,
+      });
+      if (res.ok) {
+        anyOk = true;
+        lastMessageId = res.messageId;
+      } else if (res.error) {
+        errors.push(res.error);
+      }
+    }
+  }
+
+  if (cfg.watchlistDeliveryMode === "channel" || cfg.watchlistDeliveryMode === "both") {
+    const chId = isValidSnowflake(cfg.watchlistChannelId)
+      ? cfg.watchlistChannelId.trim()
+      : cfg.defaultChannelId.trim();
+    if (cfg.botToken && isValidSnowflake(chId)) {
+      const res = await postToDiscordBotChannel({
+        botToken: cfg.botToken,
+        targetChannelId: chId,
+        embed: finalEmbed,
+        buttons,
+      });
+      if (res.ok) {
+        anyOk = true;
+        lastMessageId = res.messageId;
+      } else if (res.error) {
+        errors.push(res.error);
+      }
+    } else if (cfg.webhookUrl && cfg.webhookUrl.startsWith("https://")) {
+      try {
+        const url = cfg.webhookUrl.includes("?")
+          ? `${cfg.webhookUrl}&wait=true`
+          : `${cfg.webhookUrl}?wait=true`;
+        const res = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ username: "Lord Voldemort", embeds: [finalEmbed] }),
+          signal: AbortSignal.timeout(10000),
+        });
+        const txt = await res.text();
+        if (!res.ok) errors.push(`Webhook HTTP ${res.status}`);
+        else {
+          anyOk = true;
+          try {
+            const j = JSON.parse(txt) as { id?: string };
+            if (j.id) lastMessageId = String(j.id);
+          } catch {
+            // ignore
+          }
+        }
+      } catch (err) {
+        errors.push(err instanceof Error ? err.message : "Erro de webhook.");
+      }
+    }
+  }
+
+  if (anyOk) {
+    return { ok: true, messageId: lastMessageId, error: null };
+  }
+  return {
+    ok: false,
+    messageId: null,
+    error:
+      errors.join(" | ").slice(0, 260) ||
+      "Configure o canal ou destinatário DM da Vigilância Individual.",
+  };
+}
+
+export async function sendWatchlistReportToDiscord(
+  supabase: SupabaseClient,
+  dateIso: string,
+  options: { manual?: boolean; checkpointKey?: string; agentIds?: string[] } = {}
+): Promise<{
+  sent: boolean;
+  skipped: boolean;
+  error: string | null;
+  dossiers: WatchlistOperatorDossier[];
+}> {
+  const cfg = await loadDiscordConfig(supabase);
+  const targetAgentIds =
+    options.agentIds && options.agentIds.length > 0
+      ? options.agentIds
+      : cfg.watchlistAgents;
+
+  if (!options.manual && (!cfg.enabled || !cfg.watchlistEnabled)) {
+    return { sent: false, skipped: true, error: null, dossiers: [] };
+  }
+  if (targetAgentIds.length === 0) {
+    return {
+      sent: false,
+      skipped: true,
+      error: "Selecione pelo menos 1 colaborador para a Vigilância Individual.",
+      dossiers: [],
+    };
+  }
+
+  const dedupBase = `watchlist_report:${dateIso}:${options.checkpointKey || "manual"}`;
+  const effectiveDedup = options.manual ? `${dedupBase}:${Date.now()}` : dedupBase;
+  const logId = `dsc-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+  const ins = await supabase.from("discord_alert_log").insert({
+    id: logId,
+    snapshot_date: dateIso,
+    dedup_key: effectiveDedup,
+    alert_type: "watchlist_report",
+    severity: "info",
+    title: `🐍 Vigilância Individual — ${formatBrDate(dateIso)}`,
+    summary: `Dossiê de ${targetAgentIds.length} colaborador(es).`,
+    channel_id: cfg.watchlistChannelId || cfg.defaultChannelId || null,
+    status: "sending",
+  });
+  if (ins.error) {
+    if (
+      ins.error.code === "23505" ||
+      String(ins.error.message || "").toLowerCase().includes("duplicate")
+    ) {
+      return { sent: false, skipped: true, error: null, dossiers: [] };
+    }
+    return { sent: false, skipped: false, error: ins.error.message, dossiers: [] };
+  }
+
+  const [dossiers, linksMap] = await Promise.all([
+    buildWatchedOperatorDossiers(supabase, dateIso, targetAgentIds),
+    loadOperatorLinksMap(supabase),
+  ]);
+
+  const clock = getBrtClockInfo();
+  const brDate = formatBrDate(dateIso).slice(0, 5);
+  let anySent = false;
+  let lastMessageId: string | null = null;
+  let lastError: string | null = null;
+
+  // Envia até 3 pessoas por mensagem para ficar limpo e dentro do limite de 4096 chars
+  for (let i = 0; i < dossiers.length; i += 3) {
+    const chunk = dossiers.slice(i, i + 3);
+    const blocks = chunk.map((d) => {
+      const schedStr = d.isOffToday
+        ? `*${d.offReason || "Folga"}*`
+        : d.scheduledStart && d.scheduledEnd
+          ? `\`${d.scheduledStart}–${d.scheduledEnd}\``
+          : "`—`";
+      const delayTag =
+        d.entryDelayMinutes !== null
+          ? d.entryDelayMinutes > 5
+            ? ` *(+${d.entryDelayMinutes}m)*`
+            : d.entryDelayMinutes <= 0
+              ? ` *(pontual)*`
+              : ` *(+${d.entryDelayMinutes}m tol.)*`
+          : "";
+      const exitTag =
+        d.exitPunch && d.exitDiffMinutes !== null
+          ? d.exitDiffMinutes < -5
+            ? ` *(${d.exitDiffMinutes}m)*`
+            : d.exitDiffMinutes > 10
+              ? ` *(+${d.exitDiffMinutes}m)*`
+              : ""
+          : "";
+      const reasonStr =
+        d.byReason.length > 0
+          ? d.byReason
+              .map(
+                (r) =>
+                  `**${r.reason}** ${r.count}x (${formatDurationCompact(r.totalSec)})`
+              )
+              .join(" · ")
+          : "nenhuma capturada";
+      const timesList = d.pauses
+        .slice(-10)
+        .map(
+          (p) =>
+            `\`${p.startHHMM}–${p.endHHMM || "agora"}\` ${p.pauseName} (${formatDurationCompact(p.durationSec)})`
+        )
+        .join(" · ");
+
+      return [
+        `▸ **${d.agentName}** · Escala ${schedStr}`,
+        `• **Ponto:** Entrada \`${d.entryPunch || "—"}\`${delayTag} · Saída \`${d.exitPunch || d.exitStatusLabel}\`${exitTag}`,
+        `• **Pausas:** **${d.tvPausesCount} na TV** (${d.capturedPausesCount} capt. · total **${formatDurationCompact(d.totalPauseSec)}**)`,
+        `• **Motivos:** ${reasonStr}`,
+        ...(timesList ? [`• **Horários:** ${timesList}`] : []),
+        `• **Voz:** ${d.answeredToday} atend. · ${d.overdueToday} (>9m)`,
+      ].join("\n");
+    });
+
+    const header =
+      i === 0
+        ? `🐍 **VIGILÂNCIA ESPECIAL — ${brDate} (${clock.timeHHMM} BRT)**\n\n`
+        : "";
+    const buttons = buildCompactOperatorButtons(
+      chunk.map((d) => ({
+        name: d.agentName,
+        link: matchDiscordOperatorLink(d.agentName, linksMap),
+      }))
+    );
+
+    const res = await sendToWatchlistTarget({
+      cfg,
+      embed: {
+        color: COLORS.watchlist_report,
+        description: `${header}${blocks.join("\n\n")}`.slice(0, 3950),
+      },
+      buttons,
+      compact: true,
+    });
+    if (res.ok) {
+      anySent = true;
+      lastMessageId = res.messageId;
+    } else if (res.error) {
+      lastError = res.error;
+    }
+  }
+
+  await supabase
+    .from("discord_alert_log")
+    .update({
+      status: anySent ? "sent" : "failed",
+      discord_message_id: lastMessageId,
+      error_message: anySent ? null : lastError,
+      summary: dossiers
+        .map((d) => `${d.agentName}: ${d.tvPausesCount}p (${formatDurationCompact(d.totalPauseSec)})`)
+        .join(" · ")
+        .slice(0, 480),
+    })
+    .eq("id", logId);
+
+  return { sent: anySent, skipped: false, error: lastError, dossiers };
 }
 
 export async function dispatchPauseAuditDiscordAlert(params: {
