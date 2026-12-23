@@ -140,6 +140,16 @@ export async function PUT(request: NextRequest) {
         ? body.deliveryMode
         : "dm";
 
+    const parsedWatchlistTimes = Array.isArray(body.watchlistReportTimes)
+      ? Array.from(
+          new Set(
+            body.watchlistReportTimes
+              .map((t) => String(t || "").trim())
+              .filter((t) => /^\d{2}:\d{2}$/.test(t))
+          )
+        )
+      : [];
+
     const payload = {
       id: "default",
       enabled: Boolean(body.enabled),
@@ -212,18 +222,8 @@ export async function PUT(request: NextRequest) {
             )
           )
         : [],
-      watchlist_report_times: Array.isArray(body.watchlistReportTimes)
-        ? (() => {
-            const valid = Array.from(
-              new Set(
-                body.watchlistReportTimes
-                  .map((t) => String(t || "").trim())
-                  .filter((t) => /^\d{2}:\d{2}$/.test(t))
-              )
-            );
-            return valid.length > 0 ? valid : ["15:30", "19:05"];
-          })()
-        : ["15:30", "19:05"],
+      watchlist_report_times:
+        parsedWatchlistTimes.length > 0 ? parsedWatchlistTimes : ["15:30", "19:05"],
       watchlist_realtime_pauses: Boolean(body.watchlistRealtimePauses),
       updated_at: new Date().toISOString(),
     };
