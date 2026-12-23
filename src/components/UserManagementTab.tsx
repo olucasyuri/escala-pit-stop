@@ -3,10 +3,15 @@
 import React, { useCallback, useEffect, useState } from "react";
 import {
   CheckCircle2,
+  Copy,
   Crown,
+  Eye,
+  EyeOff,
   KeyRound,
   Loader2,
   Lock,
+  MessageSquare,
+  Power,
   RefreshCw,
   RotateCcw,
   ShieldCheck,
@@ -68,6 +73,104 @@ export function UserManagementTab({
   const [creating, setCreating] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [busyUsername, setBusyUsername] = useState<string | null>(null);
+
+  // Conector Meta Muse (WhatsApp)
+  const [museLoading, setMuseLoading] = useState(true);
+  const [museBusy, setMuseBusy] = useState(false);
+  const [museShowKey, setMuseShowKey] = useState(false);
+  const [museData, setMuseData] = useState<{
+    enabled: boolean;
+    apiKey: string;
+    endpointUrl: string;
+    lastUsedAt: string | null;
+    requestCount: number;
+    tools: Array<{ name: string; description: string }>;
+  } | null>(null);
+
+  const loadMuseConfig = useCallback(async () => {
+    setMuseLoading(true);
+    try {
+      const res = await fetch("/api/muse-config", { cache: "no-store" });
+      if (!res.ok) return;
+      const json = (await res.json()) as {
+        enabled: boolean;
+        apiKey: string;
+        endpointUrl: string;
+        lastUsedAt: string | null;
+        requestCount: number;
+        tools: Array<{ name: string; description: string }>;
+      };
+      setMuseData(json);
+    } catch {
+      // silencioso
+    } finally {
+      setMuseLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadMuseConfig();
+  }, [loadMuseConfig]);
+
+  const handleMuseToggle = async () => {
+    if (!museData) return;
+    setMuseBusy(true);
+    try {
+      const res = await fetch("/api/muse-config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "toggle", enabled: !museData.enabled }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json?.error || `HTTP ${res.status}`);
+      setMuseData(json);
+      onNotify(
+        json.enabled
+          ? "Conector Meta Muse ativado!"
+          : "Conector Meta Muse pausado."
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Erro ao alternar Muse.");
+    } finally {
+      setMuseBusy(false);
+    }
+  };
+
+  const handleMuseRotate = async () => {
+    if (
+      !window.confirm(
+        "Gerar uma nova API Key? A chave antiga deixará de funcionar imediatamente no Muse."
+      )
+    ) {
+      return;
+    }
+    setMuseBusy(true);
+    try {
+      const res = await fetch("/api/muse-config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "rotate_key" }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json?.error || `HTTP ${res.status}`);
+      setMuseData(json);
+      setMuseShowKey(true);
+      onNotify("Nova API Key gerada! Atualize no cofre do Muse.");
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Erro ao rotacionar chave.");
+    } finally {
+      setMuseBusy(false);
+    }
+  };
+
+  const copyText = async (txt: string, okMsg: string) => {
+    try {
+      await navigator.clipboard.writeText(txt);
+      onNotify(okMsg);
+    } catch {
+      onNotify("Não foi possível copiar automaticamente.");
+    }
+  };
 
   const loadUsers = useCallback(async () => {
     setLoading(true);
@@ -572,6 +675,187 @@ export function UserManagementTab({
           </div>
         </div>
       </div>
+
+      {/* Conector Meta Muse (WhatsApp) — MCP / REST somente leitura */}
+      <section className="overflow-hidden rounded-2xl border border-emerald-200 bg-white shadow-sm">
+        <div className="flex flex-col gap-3 border-b border-emerald-100 bg-gradient-to-r from-[#0b231d] via-[#12263a] to-[#1a132b] px-5 py-4 text-white sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex items-start gap-3">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-emerald-400/40 bg-emerald-500/20 text-emerald-200">
+              <MessageSquare className="h-5 w-5" />
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-sm font-extrabold">
+                  Conector Meta Muse (WhatsApp) — MCP &amp; REST
+                </h3>
+                <span
+                  className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                    museData?.enabled
+                      ? "bg-emerald-500/25 text-emerald-200 ring-1 ring-emerald-400/40"
+                      : "bg-rose-500/25 text-rose-200 ring-1 ring-rose-400/40"
+                  }`}
+                >
+                  {museData?.enabled ? "Ativo · Somente leitura" : "Pausado"}
+                </span>
+              </div>
+              <p className="mt-0.5 text-[11px] text-emerald-100/80">
+                Permite perguntar no WhatsApp ao <strong>Muse da Meta</strong> sobre a fila da TV, rechamados de hoje, Agenda PITSTOP, escala e atrasos.
+              </p>
+            </div>
+          </div>
+
+          {museData && (
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="rounded-lg bg-white/10 px-2.5 py-1 font-mono text-[10px] text-emerald-100">
+                {museData.requestCount} consulta(s) · último:{" "}
+                {museData.lastUsedAt ? formatDateTimeBr(museData.lastUsedAt) : "nunca"}
+              </span>
+              <button
+                type="button"
+                disabled={museBusy}
+                onClick={() => void handleMuseToggle()}
+                className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-bold transition disabled:opacity-60 ${
+                  museData.enabled
+                    ? "bg-rose-500/90 text-white hover:bg-rose-500"
+                    : "bg-emerald-500 text-slate-950 hover:bg-emerald-400"
+                }`}
+              >
+                <Power className="h-3.5 w-3.5" />
+                {museData.enabled ? "Pausar" : "Ativar"}
+              </button>
+            </div>
+          )}
+        </div>
+
+        <div className="space-y-4 p-5 text-xs">
+          {museLoading && !museData ? (
+            <div className="flex items-center gap-2 text-slate-500">
+              <Loader2 className="h-4 w-4 animate-spin" />
+              Carregando configuração do conector...
+            </div>
+          ) : museData ? (
+            <>
+              <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+                <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                    URL do Endpoint MCP / REST
+                  </span>
+                  <div className="mt-1.5 flex items-center gap-2">
+                    <input
+                      type="text"
+                      readOnly
+                      value={museData.endpointUrl}
+                      className="flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-[11px] text-slate-900"
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void copyText(museData.endpointUrl, "URL do endpoint copiada!")
+                      }
+                      className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-slate-900 px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-slate-800"
+                    >
+                      <Copy className="h-3 w-3" />
+                      Copiar
+                    </button>
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                    API Key Secreta (Bearer Token)
+                  </span>
+                  <div className="mt-1.5 flex items-center gap-1.5">
+                    <input
+                      type={museShowKey ? "text" : "password"}
+                      readOnly
+                      value={museData.apiKey}
+                      className="flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-[11px] text-slate-900"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setMuseShowKey((v) => !v)}
+                      title={museShowKey ? "Ocultar chave" : "Mostrar chave"}
+                      className="rounded-lg border border-slate-300 bg-white p-1.5 text-slate-600 hover:bg-slate-100"
+                    >
+                      {museShowKey ? (
+                        <EyeOff className="h-3.5 w-3.5" />
+                      ) : (
+                        <Eye className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void copyText(
+                          museData.apiKey,
+                          "API Key copiada! Cole no cofre seguro do Muse quando ele pedir."
+                        )
+                      }
+                      className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-emerald-700"
+                    >
+                      <Copy className="h-3 w-3" />
+                      Copiar
+                    </button>
+                    <button
+                      type="button"
+                      disabled={museBusy}
+                      onClick={() => void handleMuseRotate()}
+                      title="Gerar nova API Key"
+                      className="rounded-lg border border-amber-300 bg-amber-50 p-1.5 text-amber-800 hover:bg-amber-100 disabled:opacity-50"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] font-extrabold text-emerald-950">
+                    📲 Mensagem pronta para enviar ao Muse (WhatsApp / app)
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void copyText(
+                        `Crie um conector customizado para minha operação em ${museData.endpointUrl} usando transporte HTTP MCP com autenticação Bearer API Key. Me peça a chave para salvar no cofre seguro.`,
+                        "Mensagem copiada! Cole no chat do Muse."
+                      )
+                    }
+                    className="inline-flex items-center gap-1 rounded-lg bg-emerald-700 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-emerald-800"
+                  >
+                    <Copy className="h-3 w-3" />
+                    Copiar Comando
+                  </button>
+                </div>
+                <p className="mt-1.5 rounded-lg border border-emerald-200 bg-white px-3 py-2 font-mono text-[11px] text-slate-800">
+                  Crie um conector customizado para minha operação em {museData.endpointUrl} usando transporte HTTP MCP com autenticação Bearer API Key. Me peça a chave para salvar no cofre seguro.
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                {museData.tools.map((t) => (
+                  <div
+                    key={t.name}
+                    className="rounded-xl border border-slate-200 bg-white p-2.5"
+                  >
+                    <code className="text-[11px] font-bold text-emerald-800">
+                      {t.name}
+                    </code>
+                    <p className="mt-1 text-[11px] leading-snug text-slate-600">
+                      {t.description}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            </>
+          ) : (
+            <p className="text-slate-500">
+              Não foi possível carregar o conector Muse.
+            </p>
+          )}
+        </div>
+      </section>
     </div>
   );
 }
