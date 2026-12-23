@@ -70,6 +70,15 @@ function normalizeOpKey(raw: string): string {
     .trim();
 }
 
+function extractDmChannelId(raw: string): string {
+  const s = (raw || "").trim();
+  if (!s) return "";
+  const urlMatch = s.match(/discord\.com\/channels\/@me\/(\d{15,22})/i);
+  if (urlMatch) return urlMatch[1];
+  if (/^\d{15,22}$/.test(s)) return s;
+  return s;
+}
+
 function formatBrtDateTime(iso: string): string {
   const dt = new Date(iso);
   if (Number.isNaN(dt.getTime())) return "—";
@@ -244,7 +253,10 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
 
       const map: Record<string, DiscordOperatorLink> = {};
       for (const link of d.operatorLinks) {
-        map[link.operatorKey] = link;
+        map[link.operatorKey] = {
+          ...link,
+          dmChannelId: link.dmChannelId || "",
+        };
       }
       for (const ag of activeAgents) {
         const key = normalizeOpKey(ag.name);
@@ -253,6 +265,7 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
             operatorKey: key,
             operatorName: ag.name,
             discordUserId: "",
+            dmChannelId: "",
             discordHandle: "",
           };
         }
@@ -448,8 +461,11 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
 
   const configuredCount = useMemo(
     () =>
-      Object.values(opLinksDraft).filter((l) => /^\d{15,22}$/.test(l.discordUserId.trim()))
-        .length,
+      Object.values(opLinksDraft).filter(
+        (l) =>
+          /^\d{15,22}$/.test(l.discordUserId.trim()) ||
+          /^\d{15,22}$/.test(extractDmChannelId(l.dmChannelId || ""))
+      ).length,
     [opLinksDraft]
   );
 
@@ -1563,10 +1579,10 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
               <div>
                 <h3 className="flex items-center gap-2 text-sm font-bold text-slate-900">
                   <Users className="h-4 w-4 text-indigo-600" />
-                  Vínculo dos Operadores → Botão &ldquo;Abrir Discord&rdquo; ({configuredCount}/{activeAgents.length})
+                  Vínculo dos Operadores → Botão &ldquo;Abrir Chat DM&rdquo; ({configuredCount}/{activeAgents.length})
                 </h3>
                 <p className="text-xs text-slate-500">
-                  Cole o <strong>User ID numérico</strong> do Discord de cada operador. Assim todo alerta traz um botão clicável que abre a conversa direta com a pessoa.
+                  O <strong>User ID</strong> ativa a menção clicável <code className="rounded bg-slate-100 px-1">@Nome</code> dentro do card (sem ping). Para o botão abrir <strong>direto no chat privado</strong>, clique com o botão direito no nome da pessoa na sua lista de DMs do Discord → <strong>Copiar ID do canal</strong> (ou cole o link <code className="rounded bg-slate-100 px-1">discord.com/channels/@me/...</code>).
                 </p>
               </div>
               {isAdmin && (
@@ -1582,13 +1598,13 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
               )}
             </div>
             <div className="overflow-x-auto">
-              <table className="w-full min-w-[680px] border-collapse text-xs">
+              <table className="w-full min-w-[740px] border-collapse text-xs">
                 <thead>
                   <tr className="border-b border-slate-200 bg-slate-50 text-left text-[11px] font-bold uppercase tracking-wider text-slate-500">
                     <th className="px-4 py-2.5">Operador</th>
-                    <th className="px-3 py-2.5">Discord User ID (numérico)</th>
-                    <th className="px-3 py-2.5">@usuario (opcional)</th>
-                    <th className="px-4 py-2.5 text-right">Teste do Botão</th>
+                    <th className="px-3 py-2.5">Discord User ID (menção @)</th>
+                    <th className="px-3 py-2.5">Chat DM (ID do Canal ou Link direto)</th>
+                    <th className="px-4 py-2.5 text-right">Status / Teste</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
@@ -1598,9 +1614,12 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
                       operatorKey: key,
                       operatorName: ag.name,
                       discordUserId: "",
+                      dmChannelId: "",
                       discordHandle: "",
                     };
-                    const validId = /^\d{15,22}$/.test(row.discordUserId.trim());
+                    const validUserId = /^\d{15,22}$/.test(row.discordUserId.trim());
+                    const extractedDmId = extractDmChannelId(row.dmChannelId || "");
+                    const validDmId = /^\d{15,22}$/.test(extractedDmId);
                     return (
                       <tr key={ag.id} className="hover:bg-slate-50/70">
                         <td className="px-4 py-2 font-bold text-slate-900">{ag.name}</td>
@@ -1609,7 +1628,7 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
                             type="text"
                             disabled={!isAdmin}
                             value={row.discordUserId}
-                            placeholder="Ex: 384920192837465123"
+                            placeholder="Ex: 900053590666780792"
                             onChange={(e) =>
                               setOpLinksDraft((prev) => ({
                                 ...prev,
@@ -1619,40 +1638,49 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
                                 },
                               }))
                             }
-                            className="w-56 rounded-lg border border-slate-300 bg-white px-2.5 py-1 font-mono text-[11px]"
+                            className="w-52 rounded-lg border border-slate-300 bg-white px-2.5 py-1 font-mono text-[11px]"
                           />
                         </td>
                         <td className="px-3 py-2">
                           <input
                             type="text"
                             disabled={!isAdmin}
-                            value={row.discordHandle}
-                            placeholder="@nome"
+                            value={row.dmChannelId || ""}
+                            placeholder="ID do canal DM ou link @me/..."
                             onChange={(e) =>
                               setOpLinksDraft((prev) => ({
                                 ...prev,
                                 [key]: {
                                   ...row,
-                                  discordHandle: e.target.value,
+                                  dmChannelId: extractDmChannelId(e.target.value),
                                 },
                               }))
                             }
-                            className="w-40 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px]"
+                            className="w-60 rounded-lg border border-slate-300 bg-white px-2.5 py-1 font-mono text-[11px]"
                           />
                         </td>
                         <td className="px-4 py-2 text-right">
-                          {validId ? (
+                          {validDmId ? (
                             <a
-                              href={`https://discord.com/users/${row.discordUserId.trim()}`}
+                              href={`https://discord.com/channels/@me/${extractedDmId}`}
                               target="_blank"
                               rel="noreferrer"
-                              className="inline-flex items-center gap-1 rounded-lg bg-indigo-50 px-2.5 py-1 text-[11px] font-bold text-indigo-700 ring-1 ring-indigo-200 hover:bg-indigo-100"
+                              className="inline-flex items-center gap-1 rounded-lg bg-emerald-50 px-2.5 py-1 text-[11px] font-bold text-emerald-700 ring-1 ring-emerald-200 hover:bg-emerald-100"
                             >
-                              Abrir Discord
+                              Abrir Chat DM
                               <ExternalLink className="h-3 w-3" />
                             </a>
+                          ) : validUserId ? (
+                            <div className="inline-flex flex-col items-end">
+                              <span className="rounded-md bg-indigo-50 px-2 py-0.5 text-[10px] font-bold text-indigo-700 ring-1 ring-indigo-200">
+                                Menção @ ativa
+                              </span>
+                              <span className="mt-0.5 text-[9px] text-slate-400">
+                                Cole o ID da DM p/ botão
+                              </span>
+                            </div>
                           ) : (
-                            <span className="text-[10px] text-slate-400">Sem ID</span>
+                            <span className="text-[10px] text-slate-400">Sem vínculo</span>
                           )}
                         </td>
                       </tr>

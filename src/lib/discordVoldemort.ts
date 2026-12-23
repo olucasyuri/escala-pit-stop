@@ -147,6 +147,7 @@ interface RawOperatorLinkRow {
   operator_key: string;
   operator_name: string;
   discord_user_id: string;
+  dm_channel_id?: string | null;
   discord_handle: string | null;
   updated_at: string | null;
 }
@@ -393,7 +394,8 @@ export async function loadOperatorLinksList(
   return rows.map((r) => ({
     operatorKey: r.operator_key,
     operatorName: r.operator_name,
-    discordUserId: r.discord_user_id,
+    discordUserId: r.discord_user_id || "",
+    dmChannelId: r.dm_channel_id || "",
     discordHandle: r.discord_handle || "",
     updatedAt: r.updated_at || undefined,
   }));
@@ -417,10 +419,17 @@ export function matchDiscordOperatorLink(
   const key = normalizeWorkdeskOperatorKey(operatorName);
   if (!key) return null;
   const exact = linksMap.get(key);
-  if (exact && isValidSnowflake(exact.discordUserId)) return exact;
+  if (
+    exact &&
+    (isValidSnowflake(exact.discordUserId) || isValidSnowflake(exact.dmChannelId))
+  ) {
+    return exact;
+  }
 
   for (const [k, val] of Array.from(linksMap.entries())) {
-    if (!isValidSnowflake(val.discordUserId)) continue;
+    if (!isValidSnowflake(val.discordUserId) && !isValidSnowflake(val.dmChannelId)) {
+      continue;
+    }
     if (k.includes(key) || key.includes(k)) return val;
   }
   return null;
@@ -586,22 +595,62 @@ function getPauseLimitInfo(
   };
 }
 
+export function extractDiscordDmChannelId(raw: string | null | undefined): string {
+  const s = (raw || "").trim();
+  if (!s) return "";
+  const urlMatch = s.match(/discord\.com\/channels\/@me\/(\d{15,22})/i);
+  if (urlMatch) return urlMatch[1];
+  if (isValidSnowflake(s)) return s;
+  return "";
+}
+
+function resolveOperatorDmUrl(link: DiscordOperatorLink | null | undefined): string | null {
+  const dmId = extractDiscordDmChannelId(link?.dmChannelId);
+  if (isValidSnowflake(dmId)) {
+    return `https://discord.com/channels/@me/${dmId}`;
+  }
+  return null;
+}
+
+function formatOperatorMention(
+  name: string,
+  link: DiscordOperatorLink | null | undefined
+): string {
+  if (link && isValidSnowflake(link.discordUserId)) {
+    return `<@${link.discordUserId.trim()}>`;
+  }
+  return `**${name}**`;
+}
+
+function cleanPauseReasonLabel(raw: string): string {
+  let s = (raw || "Em pausa").replace(/\s+/g, " ").trim();
+  const emPausaNum = s.match(/^em\s+pausa\s*\|\s*(\d+)$/i);
+  if (emPausaNum) return `Pausa ${emPausaNum[1]}`;
+  const emPausaText = s.match(/^em\s+pausa\s*\|\s*(.+)$/i);
+  if (emPausaText) return emPausaText[1].replace(/\|/g, " ").replace(/\s+/g, " ").trim();
+  const pipeNum = s.match(/^([^|]+?)\s*\|\s*(\d+)$/);
+  if (pipeNum) return `${pipeNum[1].trim()} ${pipeNum[2]}`;
+  s = s.replace(/\|/g, " ").replace(/\s+/g, " ").trim();
+  return s || "Pausa";
+}
+
 function buildCompactOperatorButtons(
   items: Array<{ name: string; link: DiscordOperatorLink | null }>
 ): Array<{ type: 1; components: DiscordButton[] }> {
   const buttons: DiscordButton[] = [];
-  const seenIds = new Set<string>();
+  const seenUrls = new Set<string>();
   for (const item of items) {
-    if (!item.link || !isValidSnowflake(item.link.discordUserId)) continue;
-    const uid = item.link.discordUserId.trim();
-    if (seenIds.has(uid)) continue;
-    seenIds.add(uid);
-    const shortName = (item.name || item.link.operatorName).split(" ")[0].slice(0, 20);
+    const dmUrl = resolveOperatorDmUrl(item.link);
+    if (!dmUrl || seenUrls.has(dmUrl)) continue;
+    seenUrls.add(dmUrl);
+    const shortName = (item.name || item.link?.operatorName || "Chat")
+      .split(" ")[0]
+      .slice(0, 18);
     buttons.push({
       type: 2,
       style: 5,
-      label: `💬 ${shortName}`,
-      url: `https://discord.com/users/${uid}`,
+      label: `💬 Chat ${shortName}`,
+      url: dmUrl,
     });
     if (buttons.length >= 10) break;
   }
@@ -618,15 +667,16 @@ function buildActionButtons(options: {
   operatorLink?: DiscordOperatorLink | null;
 }): Array<{ type: 1; components: DiscordButton[] }> {
   const buttons: DiscordButton[] = [];
-  if (options.operatorLink && isValidSnowflake(options.operatorLink.discordUserId)) {
-    const shortName = (options.operatorName || options.operatorLink.operatorName)
+  const dmUrl = resolveOperatorDmUrl(options.operatorLink);
+  if (dmUrl) {
+    const shortName = (options.operatorName || options.operatorLink?.operatorName || "Chat")
       .split(" ")[0]
       .slice(0, 20);
     buttons.push({
       type: 2,
       style: 5,
-      label: `💬 Abrir Discord de ${shortName}`,
-      url: `https://discord.com/users/${options.operatorLink.discordUserId.trim()}`,
+      label: `💬 Abrir Chat de ${shortName}`,
+      url: dmUrl,
     });
   }
   buttons.push({
@@ -1365,15 +1415,18 @@ function buildLivePanelPayload(
   }
 
   const opButtons: DiscordButton[] = [];
+  const seenOpDmUrls = new Set<string>();
   for (const opName of orderedAlertOps) {
     const link = matchDiscordOperatorLink(opName, linksMap);
-    if (!link || !isValidSnowflake(link.discordUserId)) continue;
+    const dmUrl = resolveOperatorDmUrl(link);
+    if (!dmUrl || seenOpDmUrls.has(dmUrl)) continue;
+    seenOpDmUrls.add(dmUrl);
     const shortName = opName.split(" ")[0].slice(0, 18);
     opButtons.push({
       type: 2,
       style: 5,
-      label: `💬 ${shortName}`,
-      url: `https://discord.com/users/${link.discordUserId.trim()}`,
+      label: `💬 Chat ${shortName}`,
+      url: dmUrl,
     });
     if (opButtons.length >= 8) break;
   }
@@ -2141,11 +2194,13 @@ export async function evaluateAndDispatchDiscordAlerts(
           }
 
           const opLink = matchDiscordOperatorLink(op.name, linksMapWl);
+          const cleanReason = cleanPauseReasonLabel(pName);
+          const opMention = formatOperatorMention(op.name, opLink);
           const sendRes = await sendToWatchlistTarget({
             cfg,
             embed: {
               color: COLORS.watchlist_pause,
-              description: `🐍 **${op.name}** *(vigiado)* entrou em pausa **${pName}** às \`${startBrt}\``,
+              description: `🐍 ${opMention} *(vigiado)* entrou em pausa **${cleanReason}** às \`${startBrt}\``,
             },
             buttons: buildCompactOperatorButtons([{ name: op.name, link: opLink }]),
             compact: true,
@@ -2354,21 +2409,73 @@ export async function sendWatchlistReportToDiscord(
   let lastMessageId: string | null = null;
   let lastError: string | null = null;
 
-  // Envia até 3 pessoas por mensagem para ficar limpo e dentro do limite de 4096 chars
-  for (let i = 0; i < dossiers.length; i += 3) {
-    const chunk = dossiers.slice(i, i + 3);
-    const blocks = chunk.map((d) => {
-      const schedStr = d.isOffToday
-        ? `*${d.offReason || "Folga"}*`
-        : d.scheduledStart && d.scheduledEnd
-          ? `\`${d.scheduledStart}–${d.scheduledEnd}\``
-          : "`—`";
+  // Envia 1 card estruturado e limpo por colaborador (com botão direto do chat DM embaixo)
+  for (const d of dossiers) {
+    const opLink = matchDiscordOperatorLink(d.agentName, linksMap);
+
+    // Agrupa motivos já limpos (ex: "Em pausa |  10" -> "Pausa 10")
+    const cleanedReasonMap = new Map<
+      string,
+      { reason: string; count: number; totalSec: number; isNr17: boolean }
+    >();
+    let extraCount = 0;
+    for (const r of d.byReason) {
+      const cleanName = cleanPauseReasonLabel(r.reason);
+      if (!r.isNr17) extraCount += r.count;
+      const existing = cleanedReasonMap.get(cleanName);
+      if (existing) {
+        existing.count += r.count;
+        existing.totalSec += r.totalSec;
+        existing.isNr17 = existing.isNr17 && r.isNr17;
+      } else {
+        cleanedReasonMap.set(cleanName, {
+          reason: cleanName,
+          count: r.count,
+          totalSec: r.totalSec,
+          isNr17: r.isNr17,
+        });
+      }
+    }
+    const cleanedReasons = Array.from(cleanedReasonMap.values()).sort(
+      (a, b) => b.totalSec - a.totalSec
+    );
+
+    const isCritical =
+      extraCount >= 3 ||
+      d.tvPausesCount >= 6 ||
+      (d.entryDelayMinutes !== null && d.entryDelayMinutes > 5);
+    const isWarning = !isCritical && (extraCount >= 1 || d.tvPausesCount >= 4);
+
+    const cardColor = isCritical
+      ? 0xe11d48
+      : isWarning
+        ? 0xd97706
+        : COLORS.emerald;
+    const statusBadge = isCritical
+      ? "🔴 **Atenção Crítica**"
+      : isWarning
+        ? "🟡 **Em Observação**"
+        : "🟢 **Dentro do Padrão**";
+
+    const mentionLine =
+      opLink && isValidSnowflake(opLink.discordUserId)
+        ? `${statusBadge}  ·  💬 Chamar: <@${opLink.discordUserId.trim()}>`
+        : statusBadge;
+
+    // Bloco 1: Escala & Ponto
+    const schedStr = d.isOffToday
+      ? `*${d.offReason || "Folga"}*`
+      : d.scheduledStart && d.scheduledEnd
+        ? `\`${d.scheduledStart}–${d.scheduledEnd}\``
+        : "`—`";
+    let shiftPointValue = `Escala: ${schedStr}`;
+    if (d.entryPunch) {
       const delayTag =
         d.entryDelayMinutes !== null
           ? d.entryDelayMinutes > 5
             ? ` *(+${d.entryDelayMinutes}m)*`
             : d.entryDelayMinutes <= 0
-              ? ` *(pontual)*`
+              ? " *(pontual)*"
               : ` *(+${d.entryDelayMinutes}m tol.)*`
           : "";
       const exitTag =
@@ -2379,49 +2486,78 @@ export async function sendWatchlistReportToDiscord(
               ? ` *(+${d.exitDiffMinutes}m)*`
               : ""
           : "";
-      const reasonStr =
-        d.byReason.length > 0
-          ? d.byReason
-              .map(
-                (r) =>
-                  `**${r.reason}** ${r.count}x (${formatDurationCompact(r.totalSec)})`
-              )
-              .join(" · ")
-          : "nenhuma capturada";
-      const timesList = d.pauses
-        .slice(-10)
-        .map(
-          (p) =>
-            `\`${p.startHHMM}–${p.endHHMM || "agora"}\` ${p.pauseName} (${formatDurationCompact(p.durationSec)})`
-        )
-        .join(" · ");
+      shiftPointValue += `\nEntrada: \`${d.entryPunch}\`${delayTag}\nSaída: \`${d.exitPunch || d.exitStatusLabel}\`${exitTag}`;
+    } else {
+      shiftPointValue += `\nPonto: *sem batida hoje*`;
+    }
 
-      return [
-        `▸ **${d.agentName}** · Escala ${schedStr}`,
-        `• **Ponto:** Entrada \`${d.entryPunch || "—"}\`${delayTag} · Saída \`${d.exitPunch || d.exitStatusLabel}\`${exitTag}`,
-        `• **Pausas:** **${d.tvPausesCount} na TV** (${d.capturedPausesCount} capt. · total **${formatDurationCompact(d.totalPauseSec)}**)`,
-        `• **Motivos:** ${reasonStr}`,
-        ...(timesList ? [`• **Horários:** ${timesList}`] : []),
-        `• **Voz:** ${d.answeredToday} atend. · ${d.overdueToday} (>9m)`,
-      ].join("\n");
-    });
+    // Bloco 2: Pausas na TV
+    const pausesValue = [
+      `Total: **${d.tvPausesCount} pausas** (${formatDurationCompact(d.totalPauseSec)})`,
+      `NR-17: \`${formatDurationCompact(d.nr17PauseSec)}\``,
+      `Extras: \`${formatDurationCompact(d.nonNr17PauseSec)}\` (${extraCount}x)`,
+    ].join("\n");
 
-    const header =
-      i === 0
-        ? `🐍 **VIGILÂNCIA ESPECIAL — ${brDate} (${clock.timeHHMM} BRT)**\n\n`
-        : "";
-    const buttons = buildCompactOperatorButtons(
-      chunk.map((d) => ({
-        name: d.agentName,
-        link: matchDiscordOperatorLink(d.agentName, linksMap),
-      }))
-    );
+    // Bloco 3: Voz Hoje
+    const voiceLines = [
+      `Atendidas: **${d.answeredToday}**`,
+      `Acima 9m: **${d.overdueToday}**`,
+    ];
+    if (d.avgTalkSec > 0) {
+      voiceLines.push(`TMA: \`${formatDurationCompact(d.avgTalkSec)}\``);
+    }
+
+    // Bloco 4: Resumo por Motivo (1 linha por motivo)
+    const reasonsValue =
+      cleanedReasons.length > 0
+        ? cleanedReasons
+            .map(
+              (r) =>
+                `${r.isNr17 ? "🔹" : "🔸"} **${r.reason}** — ${r.count}x · \`${formatDurationCompact(r.totalSec)}\``
+            )
+            .join("\n")
+            .slice(0, 1000)
+        : "*Nenhuma pausa capturada hoje*";
+
+    const fields: DiscordEmbedField[] = [
+      { name: "⏰ Escala & Ponto", value: shiftPointValue.slice(0, 1000), inline: true },
+      { name: "⏸️ Pausas na TV", value: pausesValue.slice(0, 1000), inline: true },
+      { name: "📞 Voz Hoje", value: voiceLines.join("\n").slice(0, 1000), inline: true },
+      { name: "📋 Resumo por Motivo", value: reasonsValue, inline: false },
+    ];
+
+    // Bloco 5: Linha do Tempo alinhada (1 pausa por linha)
+    if (d.pauses.length > 0) {
+      const visible = d.pauses.slice(-12);
+      const hiddenCount = d.pauses.length - visible.length;
+      const timelineLines: string[] = [];
+      if (hiddenCount > 0) {
+        timelineLines.push(`... +${hiddenCount} pausa(s) anterior(es)`);
+      }
+      for (const p of visible) {
+        const rangeStr = `${p.startHHMM}–${p.endHHMM || "agora"}`.padEnd(11, " ");
+        const durStr = formatDurationCompact(p.durationSec).padStart(7, " ");
+        const reasonStr = cleanPauseReasonLabel(p.pauseName).slice(0, 24);
+        timelineLines.push(`${rangeStr}  ${durStr}  ${reasonStr}`);
+      }
+      const timelineBlock = `\`\`\`text\n${timelineLines.join("\n").slice(0, 960)}\n\`\`\``;
+      fields.push({
+        name: `🕒 Linha do Tempo (${d.pauses.length} capturadas)`,
+        value: timelineBlock,
+        inline: false,
+      });
+    }
+
+    const buttons = buildCompactOperatorButtons([{ name: d.agentName, link: opLink }]);
 
     const res = await sendToWatchlistTarget({
       cfg,
       embed: {
-        color: COLORS.watchlist_report,
-        description: `${header}${blocks.join("\n\n")}`.slice(0, 3950),
+        title: `🐍 ${d.agentName} · Dossiê ${brDate} (${clock.timeHHMM})`,
+        description: mentionLine,
+        color: cardColor,
+        fields,
+        footer: { text: "Lord Voldemort · Vigilância Especial" },
       },
       buttons,
       compact: true,

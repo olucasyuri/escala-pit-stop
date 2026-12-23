@@ -5,6 +5,7 @@ import { createNoStoreSupabaseClient } from "@/lib/supabase";
 import {
   dispatchShiftLateBatchDiscordAlert,
   evaluateAndDispatchDiscordAlerts,
+  extractDiscordDmChannelId,
   getDiscordDashboard,
   loadDiscordConfig,
   normalizeDiscordManagerList,
@@ -237,21 +238,30 @@ export async function PUT(request: NextRequest) {
 
     if (Array.isArray(body.operatorLinks)) {
       const nowIso = new Date().toISOString();
-      const rows = body.operatorLinks
-        .filter((l) => l.operatorName && l.discordUserId && l.discordUserId.trim())
-        .map((l) => ({
-          operator_key:
-            l.operatorKey || normalizeWorkdeskOperatorKey(l.operatorName),
-          operator_name: l.operatorName.trim(),
-          discord_user_id: l.discordUserId.trim(),
-          discord_handle: (l.discordHandle || "").trim() || null,
-          updated_at: nowIso,
-        }));
+      const normalized = body.operatorLinks
+        .filter((l) => Boolean(l.operatorName && l.operatorName.trim()))
+        .map((l) => {
+          const cleanUserId = (l.discordUserId || "").trim();
+          const cleanDmId = extractDiscordDmChannelId(l.dmChannelId);
+          return {
+            operator_key:
+              l.operatorKey || normalizeWorkdeskOperatorKey(l.operatorName),
+            operator_name: l.operatorName.trim(),
+            discord_user_id: cleanUserId,
+            dm_channel_id: cleanDmId || null,
+            discord_handle: (l.discordHandle || "").trim() || null,
+            updated_at: nowIso,
+          };
+        });
 
-      // Remove vínculos que o usuário deixou em branco
-      const submittedEmptyKeys = body.operatorLinks
-        .filter((l) => l.operatorName && (!l.discordUserId || !l.discordUserId.trim()))
-        .map((l) => l.operatorKey || normalizeWorkdeskOperatorKey(l.operatorName));
+      const rows = normalized.filter(
+        (r) => Boolean(r.discord_user_id) || Boolean(r.dm_channel_id)
+      );
+
+      // Remove vínculos que o usuário deixou totalmente em branco
+      const submittedEmptyKeys = normalized
+        .filter((r) => !r.discord_user_id && !r.dm_channel_id)
+        .map((r) => r.operator_key);
 
       if (submittedEmptyKeys.length > 0) {
         await supabase

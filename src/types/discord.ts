@@ -64,6 +64,7 @@ export interface DiscordOperatorLink {
   operatorKey: string;
   operatorName: string;
   discordUserId: string;
+  dmChannelId: string;
   discordHandle: string;
   updatedAt?: string;
 }
