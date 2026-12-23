@@ -1,9 +1,10 @@
 import { randomBytes, timingSafeEqual } from "crypto";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { getSaoPauloTodayIso } from "@/lib/rhidClient";
-import { fetchWorkdeskLiveSnapshot } from "@/lib/workdeskTv";
+import { fetchWorkdeskLiveSnapshot, normalizeWorkdeskOperatorKey } from "@/lib/workdeskTv";
 import { buildSameDayRechamadosReport } from "@/lib/rechamadosMonitor";
 import { buildSofthubsDashboard } from "@/lib/softhubsClient";
+import { buildWatchedOperatorDossiers } from "@/lib/watchlistMonitor";
 import { computeEndTime, getWeekday } from "@/lib/scheduleEngine";
 import type { RechamadoScope } from "@/types/rechamados";
 import type { SofthubsPeriod } from "@/types/softhubs";
@@ -250,7 +251,53 @@ export const MUSE_TOOLS: MuseToolDefinition[] = [
       },
     },
   },
+  {
+    name: "dossie_pausas_colaborador",
+    description:
+      "Retorna o dossiê completo e detalhado de pausas (horários de início/fim, duração, motivo, pausas pessoais/extras vs NR-17 10-20-10), batidas de ponto RHiD (entrada/saída), ligações e OCs de um colaborador específico (ex.: Tony, Maicon) ou de toda a equipe do setor.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        colaborador: {
+          type: "string",
+          description:
+            "Nome do colaborador (ex.: 'Tony', 'Maicon Felipe' ou vários separados por vírgula 'Tony, Maicon'). Se omitido ou 'todos', retorna toda a equipe ativa do setor ordenada por tempo total de pausa.",
+        },
+        date: {
+          type: "string",
+          description: "Data no formato AAAA-MM-DD (padrão: hoje em Brasília).",
+        },
+        somente_pausas_extras: {
+          type: "boolean",
+          description:
+            "Se true, filtra a lista detalhada para exibir apenas pausas extras/pessoais (fora das 3 pausas regulamentares NR-17).",
+        },
+      },
+    },
+  },
 ];
+
+function formatDurHuman(sec: number): string {
+  const safe = Math.max(0, Math.round(sec));
+  const h = Math.floor(safe / 3600);
+  const m = Math.floor((safe % 3600) / 60);
+  const s = safe % 60;
+  if (h > 0) return `${h}h${String(m).padStart(2, "0")}m`;
+  if (m === 0) return `${s}s`;
+  return s > 0 ? `${m}m${String(s).padStart(2, "0")}s` : `${m}m`;
+}
+
+function cleanPauseName(raw: string): string {
+  let s = String(raw || "Em pausa").replace(/\s+/g, " ").trim();
+  const emPausaNum = s.match(/^em\s+pausa\s*\|\s*(\d+)$/i);
+  if (emPausaNum) return `Pausa ${emPausaNum[1]}`;
+  const emPausaText = s.match(/^em\s+pausa\s*\|\s*(.+)$/i);
+  if (emPausaText) return emPausaText[1].replace(/\|/g, " ").replace(/\s+/g, " ").trim();
+  const pipeNum = s.match(/^([^|]+?)\s*\|\s*(\d+)$/);
+  if (pipeNum) return `${pipeNum[1].trim()} ${pipeNum[2]}`;
+  s = s.replace(/\|/g, " ").replace(/\s+/g, " ").trim();
+  return s || "Pausa";
+}
 
 function safeDateArg(raw: unknown): string {
   const s = String(raw || "").trim();
@@ -530,6 +577,153 @@ export async function executeMuseTool(
         difSaidaSeg: p.exit_gap_sec,
         difVoltaSeg: p.return_gap_sec,
       })),
+    };
+  }
+
+  if (toolName === "dossie_pausas_colaborador") {
+    const dateIso = safeDateArg(rawArgs.date);
+    const onlyExtra = Boolean(rawArgs.somente_pausas_extras);
+    const rawFilter = String(rawArgs.colaborador || "").trim();
+    const filterNorm = rawFilter.toLowerCase();
+    const wantAll =
+      !rawFilter ||
+      filterNorm === "todos" ||
+      filterNorm === "todas" ||
+      filterNorm === "equipe" ||
+      filterNorm === "setor" ||
+      filterNorm === "all";
+
+    const agentsRes = await supabase
+      .from("cc_agents")
+      .select("id,name")
+      .eq("active", true)
+      .order("name", { ascending: true });
+    const allAgents = (agentsRes.data || []) as Array<{ id: string; name: string }>;
+
+    let targetAgents = allAgents;
+    if (!wantAll) {
+      const queries = rawFilter
+        .split(/[,;/]+/)
+        .map((q) => normalizeWorkdeskOperatorKey(q))
+        .filter(Boolean);
+      const matched = new Map<string, { id: string; name: string }>();
+      for (const qk of queries) {
+        const exact = allAgents.find(
+          (a) => normalizeWorkdeskOperatorKey(a.name) === qk
+        );
+        if (exact) {
+          matched.set(exact.id, exact);
+          continue;
+        }
+        const partial = allAgents.filter((a) => {
+          const ak = normalizeWorkdeskOperatorKey(a.name);
+          return ak.startsWith(qk) || ak.includes(qk) || (qk.length >= 4 && qk.includes(ak));
+        });
+        for (const p of partial) matched.set(p.id, p);
+      }
+      targetAgents = Array.from(matched.values());
+      if (targetAgents.length === 0) {
+        return {
+          erro: `Colaborador "${rawFilter}" não encontrado na equipe ativa.`,
+          colaboradoresDisponiveis: allAgents.map((a) => a.name),
+        };
+      }
+    }
+
+    const dossiers = await buildWatchedOperatorDossiers(
+      supabase,
+      dateIso,
+      targetAgents.map((a) => a.id)
+    );
+
+    const formatted = dossiers
+      .map((d) => {
+        // Agrupa motivos já limpos
+        const reasonAgg = new Map<
+          string,
+          { motivo: string; quantidade: number; totalSec: number; isNr17: boolean }
+        >();
+        let extraCount = 0;
+        for (const r of d.byReason) {
+          const clean = cleanPauseName(r.reason);
+          if (!r.isNr17) extraCount += r.count;
+          const prev = reasonAgg.get(clean);
+          if (prev) {
+            prev.quantidade += r.count;
+            prev.totalSec += r.totalSec;
+            prev.isNr17 = prev.isNr17 && r.isNr17;
+          } else {
+            reasonAgg.set(clean, {
+              motivo: clean,
+              quantidade: r.count,
+              totalSec: r.totalSec,
+              isNr17: r.isNr17,
+            });
+          }
+        }
+        const motivosResumo = Array.from(reasonAgg.values())
+          .sort((a, b) => b.totalSec - a.totalSec)
+          .map((m) => ({
+            motivo: m.motivo,
+            tipo: m.isNr17 ? "NR-17" : "Extra/Pessoal",
+            quantidade: m.quantidade,
+            tempoTotal: formatDurHuman(m.totalSec),
+          }));
+
+        const detailedPauses = d.pauses
+          .filter((p) => (onlyExtra ? !p.isNr17 : true))
+          .map((p) => ({
+            inicio: p.startHHMM,
+            fim: p.endHHMM || "em andamento",
+            duracao: formatDurHuman(p.durationSec),
+            motivo: cleanPauseName(p.pauseName),
+            tipo: p.isNr17 ? "NR-17" : "Extra/Pessoal",
+            emAndamento: p.isOpen,
+            pontoSaida: p.rhidPunchOut || null,
+            pontoVolta: p.rhidPunchIn || null,
+          }));
+
+        return {
+          colaborador: d.agentName,
+          escala: d.isOffToday
+            ? d.offReason || "Folga"
+            : `${d.scheduledStart || "—"}–${d.scheduledEnd || "—"}`,
+          pontoRhid: {
+            vinculado: Boolean(d.rhidPersonName),
+            entrada: d.entryPunch || (d.rhidPersonName ? "sem batida" : "sem vínculo ativo no RHiD"),
+            atrasoMin: d.entryDelayMinutes,
+            saida: d.exitPunch || d.exitStatusLabel,
+            todasBatidas: d.allPunches,
+          },
+          resumoPausas: {
+            totalNaTv: d.tvPausesCount,
+            capturadasComDetalhe: d.capturedPausesCount,
+            tempoTotal: formatDurHuman(d.totalPauseSec),
+            tempoTotalSeg: d.totalPauseSec,
+            tempoNr17: formatDurHuman(d.nr17PauseSec),
+            tempoExtrasPessoais: formatDurHuman(d.nonNr17PauseSec),
+            quantidadeExtrasPessoais: extraCount,
+          },
+          motivosAgrupados: motivosResumo,
+          pausasDetalhadas: detailedPauses,
+          produtividadeHoje: {
+            ligacoesAtendidas: d.answeredToday,
+            ligacoesAcima9m: d.overdueToday,
+            tmaVoz: d.avgTalkSec > 0 ? formatDurHuman(d.avgTalkSec) : "—",
+            ocsFechadas: d.ocsAvailable ? d.ocsClosedToday : null,
+            ocsAbertas: d.ocsAvailable ? d.ocsOpenNow : null,
+            tempoMedioOcMin: d.ocsAvailable && d.ocsAvgMin > 0 ? d.ocsAvgMin : null,
+          },
+        };
+      })
+      .sort((a, b) => b.resumoPausas.tempoTotalSeg - a.resumoPausas.tempoTotalSeg);
+
+    return {
+      data: dateIso,
+      filtroColaborador: wantAll ? "toda a equipe" : rawFilter,
+      somentePausasExtras: onlyExtra,
+      totalColaboradores: formatted.length,
+      dossies: formatted,
     };
   }
 
