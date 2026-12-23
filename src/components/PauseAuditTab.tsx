@@ -23,6 +23,7 @@ import type {
   PauseAuditResponse,
   PauseAuditStatus,
 } from "@/types/pauseAudit";
+import { ExecutiveSummaryBanner, KpiCard } from "@/components/KpiCard";
 
 interface PauseAuditTabProps {
   isAdmin: boolean;
@@ -340,73 +341,90 @@ export function PauseAuditTab({
         </div>
       )}
 
-      {/* 4 KPIs */}
+      {/* Resumo Executivo da Auditoria */}
+      {data && (
+        <ExecutiveSummaryBanner
+          status={
+            data.kpis.violationsCount >= 3
+              ? "critical"
+              : data.kpis.violationsCount > 0
+                ? "warning"
+                : "good"
+          }
+          eyebrow={`Leitura Rápida · Pausa × Ponto (${formatBrDate(selectedDate)})`}
+          headline={
+            data.kpis.violationsCount === 0
+              ? `Nenhuma divergência acima de 5 min detectada em ${formatBrDate(selectedDate)}.`
+              : `${data.kpis.violationsCount} pausa(s) com diferença maior que 5 min entre a TV e o ponto físico.`
+          }
+          description={`O Lord Voldemort compara quando o operador clica em pausa/volta na TV versus a hora real registrada no relógio de ponto (RHiD), com tolerância de 5 min. Total de tempo extra fora da fila hoje: ${formatDuration(data.kpis.totalHiddenExtraSec)}.`}
+          highlights={[
+            { label: "OK", value: `${data.kpis.okCount}`, tone: "good" },
+            { label: "Divergências >5m", value: `${data.kpis.violationsCount}`, tone: data.kpis.violationsCount > 0 ? "critical" : "good" },
+            { label: "Em pausa agora", value: `${data.kpis.livePausedCount}`, tone: "neutral" },
+            { label: "Alertas enviados", value: `${data.kpis.alertsSentCount}`, tone: "neutral" },
+          ]}
+        />
+      )}
+
+      {/* 4 KPIs Explicáveis */}
       <section className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 xl:grid-cols-4">
-        <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
-          <div className="flex items-center justify-between">
-            <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-              Pausas NR-17 ({formatBrDate(selectedDate)})
-            </span>
-            <Coffee className="h-4 w-4 text-sky-600" />
-          </div>
-          <p className="mt-1.5 font-mono text-2xl font-extrabold text-slate-900">
-            {data?.kpis.nr17Count ?? 0}
-            <span className="ml-1 text-xs font-medium text-slate-400">
-              ({data?.kpis.nonNr17Count ?? 0} extras)
-            </span>
-          </p>
-          <p className="mt-1 text-[11px] text-slate-500">
-            OK: <strong className="text-emerald-700">{data?.kpis.okCount ?? 0}</strong> · Aguardando:{" "}
-            <strong>{data?.kpis.pendingCount ?? 0}</strong>
-          </p>
-        </div>
+        <KpiCard
+          title="Pausas Regulamentares (10-20-10)"
+          value={data?.kpis.nr17Count ?? 0}
+          unit={`+ ${data?.kpis.nonNr17Count ?? 0} extras`}
+          status="info"
+          statusLabel={formatBrDate(selectedDate)}
+          icon={<Coffee className="h-4 w-4" />}
+          summary={`Conferidas OK: ${data?.kpis.okCount ?? 0} · Aguardando batida: ${data?.kpis.pendingCount ?? 0}.`}
+          helpWhat="Separa as 3 pausas obrigatórias da NR-17 (10m, 20m e 10m — que exigem batida no ponto) das pausas extras (banheiro/água)."
+          helpFormula="Contagem das pausas capturadas na TV Workdesk nesta data."
+          helpTarget="Extras devem ser pontuais e curtas."
+        />
 
-        <div className="rounded-2xl border border-rose-200 bg-rose-50/50 p-4 shadow-sm">
-          <div className="flex items-center justify-between">
-            <span className="text-[11px] font-bold uppercase tracking-wider text-rose-800">
-              Divergências &gt; 5 min
-            </span>
-            <ShieldAlert className="h-4 w-4 text-rose-600" />
-          </div>
-          <p className="mt-1.5 font-mono text-2xl font-extrabold text-rose-700">
-            {data?.kpis.violationsCount ?? 0}
-          </p>
-          <p className="mt-1 text-[11px] text-rose-700/80">
-            Saída: <strong>{data?.kpis.exitViolationsCount ?? 0}</strong> · Volta:{" "}
-            <strong>{data?.kpis.returnViolationsCount ?? 0}</strong> · Sem ponto:{" "}
-            <strong>{data?.kpis.noPunchCount ?? 0}</strong>
-          </p>
-        </div>
+        <KpiCard
+          title="Divergências Acima de 5 min"
+          value={data?.kpis.violationsCount ?? 0}
+          unit="ocorrências"
+          status={
+            (data?.kpis.violationsCount ?? 0) >= 3
+              ? "critical"
+              : (data?.kpis.violationsCount ?? 0) > 0
+                ? "warning"
+                : "good"
+          }
+          statusLabel={(data?.kpis.violationsCount ?? 0) === 0 ? "Tudo certo" : "Investigar"}
+          icon={<ShieldAlert className="h-4 w-4" />}
+          summary={`Saída: ${data?.kpis.exitViolationsCount ?? 0} · Volta: ${data?.kpis.returnViolationsCount ?? 0} · Sem ponto: ${data?.kpis.noPunchCount ?? 0}.`}
+          helpWhat="Casos onde a diferença entre a pausa na TV e a batida no relógio de ponto passou da tolerância de 5 minutos."
+          helpFormula="|Horário TV − Horário RHiD| > 5 min (ou pausa NR-17 sem registro correspondente no ponto)."
+          helpTarget="Ideal: 0 divergências por dia."
+        />
 
-        <div className="rounded-2xl border border-amber-200 bg-amber-50/50 p-4 shadow-sm">
-          <div className="flex items-center justify-between">
-            <span className="text-[11px] font-bold uppercase tracking-wider text-amber-900">
-              Tempo Oculto Fora da Fila
-            </span>
-            <Timer className="h-4 w-4 text-amber-600" />
-          </div>
-          <p className="mt-1.5 font-mono text-2xl font-extrabold text-amber-900">
-            {formatDuration(data?.kpis.totalHiddenExtraSec ?? 0)}
-          </p>
-          <p className="mt-1 text-[11px] text-amber-800/80">
-            Diferença entre duração na TV e registrada no ponto
-          </p>
-        </div>
+        <KpiCard
+          title="Tempo Extra Fora da Fila"
+          value={formatDuration(data?.kpis.totalHiddenExtraSec ?? 0)}
+          status={(data?.kpis.totalHiddenExtraSec ?? 0) > 600 ? "warning" : "neutral"}
+          statusLabel="Diferença TV × RHiD"
+          icon={<Timer className="h-4 w-4" />}
+          summary="Tempo que ficou pausado na TV além do tempo marcado no relógio de ponto."
+          helpWhat="Soma os minutos em que a equipe ficou ausente do telefone além da duração oficial registrada no ponto físico."
+          helpFormula="Soma de (duração na TV − duração no ponto RHiD) quando positivo."
+          helpTarget="Quanto mais próximo de 00:00, mais fiel está o registro de pausas."
+        />
 
-        <div className="rounded-2xl border border-emerald-200 bg-emerald-50/50 p-4 shadow-sm">
-          <div className="flex items-center justify-between">
-            <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-900">
-              Alertas Lord Voldemort
-            </span>
-            <ShieldCheck className="h-4 w-4 text-emerald-700" />
-          </div>
-          <p className="mt-1.5 font-mono text-2xl font-extrabold text-emerald-800">
-            {data?.kpis.alertsSentCount ?? 0}
-          </p>
-          <p className="mt-1 text-[11px] text-emerald-800/80">
-            Em pausa agora: <strong>{data?.kpis.livePausedCount ?? 0}</strong> op.
-          </p>
-        </div>
+        <KpiCard
+          title="Alertas Lord Voldemort"
+          value={data?.kpis.alertsSentCount ?? 0}
+          unit="disparos"
+          status="good"
+          statusLabel={`${data?.kpis.livePausedCount ?? 0} em pausa agora`}
+          icon={<ShieldCheck className="h-4 w-4" />}
+          summary="Total de notificações disparadas hoje sobre desvios acima de 5 min."
+          helpWhat="Quantidade de alertas automáticos já enviados no Corujal/Discord pelo bot nesta data."
+          helpFormula="Registros com alerta de saída, volta ou ausência de ponto enviados."
+          helpTarget="Use a lista abaixo para acompanhar cada caso com horário exato."
+        />
       </section>
 
       {/* Em Pausa Agora (ao vivo) */}

@@ -38,6 +38,7 @@ import {
   type PerformanceTier,
   type WeeklySmartPlan,
 } from "@/lib/dailySmartPlanner";
+import { KpiCard } from "@/components/KpiCard";
 import { formatSecAsMmSs } from "@/lib/telephonyAnalytics";
 
 interface SmartDailyPlannerTabProps {
@@ -195,87 +196,79 @@ function DayDetailPanel({
         </div>
       </section>
 
-      {/* 4 KPIs Executivos do Dia */}
+      {/* 4 KPIs Executivos Explicáveis do Dia */}
       <section className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 xl:grid-cols-4">
-        <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
-          <div className="flex items-center justify-between">
-            <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-              Operadores em Voz
-            </span>
-            <Users className="h-4 w-4 text-navy-900" />
-          </div>
-          <p className="mt-1.5 font-mono text-2xl font-extrabold text-navy-900">
-            {dayPlan.workingCount}{" "}
-            <span className="text-xs font-medium text-slate-400">
-              ativos / {dayPlan.offCount} off
-            </span>
-          </p>
-          <p className="mt-1 text-[11px] text-slate-500">
-            Abertura 07h: <strong>{dayPlan.metrics.openers07Count}</strong>
-            {!dayPlan.isSaturday && (
-              <>
-                {" "}
-                · Fech. 19h: <strong>{dayPlan.metrics.closers19Count}</strong>
-              </>
-            )}
-          </p>
-        </div>
+        <KpiCard
+          title="Operadores em Voz"
+          value={dayPlan.workingCount}
+          unit={`ativos / ${dayPlan.offCount} off`}
+          status="info"
+          statusLabel={dayPlan.isSaturday ? "Sábado" : "Dia útil"}
+          icon={<Users className="h-4 w-4" />}
+          summary={`Abertura 07h: ${dayPlan.metrics.openers07Count}${!dayPlan.isSaturday ? ` · Fechamento 19h: ${dayPlan.metrics.closers19Count}` : ""}.`}
+          helpWhat="Quantidade de operadores disponíveis para atender ligações neste dia (descontando folgas, férias e ausências)."
+          helpFormula="Equipe ativa − (folgas 5×2 + férias + atestados + gestão fora da voz)."
+          helpTarget="Garantir abertura às 07h e cobertura até o fechamento."
+        />
 
-        <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
-          <div className="flex items-center justify-between">
-            <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-              Ajustes de Chegada
-            </span>
-            <Clock className="h-4 w-4 text-amber-600" />
-          </div>
-          <p className="mt-1.5 font-mono text-2xl font-extrabold text-slate-900">
-            {dayPlan.metrics.changedArrivalsCount}
-            <span className="ml-1 text-xs font-medium text-slate-400">sugestão(ões)</span>
-          </p>
-          <p className="mt-1 text-[11px] text-slate-500">
-            Horas em déficit:{" "}
-            <strong className="text-rose-600">{dayPlan.metrics.currentDeficitHours}h</strong>{" "}
-            →{" "}
-            <strong className="text-emerald-700">{dayPlan.metrics.suggestedDeficitHours}h</strong>
-          </p>
-        </div>
+        <KpiCard
+          title="Ajustes de Chegada"
+          value={dayPlan.metrics.changedArrivalsCount}
+          unit="sugestão(ões)"
+          status={dayPlan.metrics.suggestedDeficitHours < dayPlan.metrics.currentDeficitHours ? "good" : "neutral"}
+          statusLabel="Melhoria de cobertura"
+          icon={<Clock className="h-4 w-4" />}
+          summary={`Horas com falta de equipe: ${dayPlan.metrics.currentDeficitHours}h hoje → ${dayPlan.metrics.suggestedDeficitHours}h após aplicar.`}
+          helpWhat="Quantas pessoas teriam o horário de entrada movido para cobrir melhor os picos reais (08h, 09h, 15h e 16h)."
+          helpFormula="Comparação entre a escala atual e a escala otimizada do algoritmo."
+          helpTarget="Quanto menos horas em déficit, menor o risco de fila."
+        />
 
-        <div className="rounded-2xl border border-emerald-200 bg-emerald-50/50 p-4 shadow-sm">
-          <div className="flex items-center justify-between">
-            <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-800">
-              Pausas NR-17 do Dia
-            </span>
-            <ShieldCheck className="h-4 w-4 text-emerald-700" />
-          </div>
-          <p className="mt-1.5 font-mono text-2xl font-extrabold text-emerald-800">
-            {dayPlan.metrics.overlapMinutesAllDay === 0
+        <KpiCard
+          title="Choques de Pausa NR-17"
+          value={
+            dayPlan.metrics.overlapMinutesAllDay === 0
               ? "0 min"
-              : `${dayPlan.metrics.overlapMinutesAllDay} min`}
-          </p>
-          <p className="mt-1 flex items-center gap-1 text-[11px] font-semibold text-emerald-700">
-            <CheckCircle2 className="h-3.5 w-3.5" />
-            {dayPlan.metrics.nr17Compliant ? "NR-17 OK" : "Revisar NR-17"} · Máx.{" "}
-            {dayPlan.metrics.maxSimultaneousAllDay} op. por vez
-          </p>
-        </div>
+              : `${dayPlan.metrics.overlapMinutesAllDay} min`
+          }
+          status={
+            dayPlan.metrics.overlapMinutesAllDay === 0 && dayPlan.metrics.nr17Compliant
+              ? "good"
+              : "warning"
+          }
+          statusLabel={dayPlan.metrics.nr17Compliant ? "NR-17 OK" : "Revisar"}
+          icon={<ShieldCheck className="h-4 w-4" />}
+          summary={`Máximo de ${dayPlan.metrics.maxSimultaneousAllDay} operador(es) em pausa ao mesmo tempo.`}
+          helpWhat="Soma de minutos em que duas ou mais pessoas estariam em pausa simultaneamente."
+          helpFormula="Análise minuto a minuto das pausas 10-20-10 sugeridas no dia."
+          helpTarget="Ideal: 0 min de choque em dias úteis (Seg–Sex)."
+        />
 
-        <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
-          <div className="flex items-center justify-between">
-            <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-              Capacidade vs Demanda
-            </span>
-            <BarChart3 className="h-4 w-4 text-sky-700" />
-          </div>
-          <p className="mt-1.5 font-mono text-2xl font-extrabold text-navy-900">
-            {Math.round(dayPlan.metrics.totalSuggestedCapacity)}
-            <span className="ml-1 text-xs font-medium text-slate-400">
-              / {Math.round(dayPlan.metrics.totalDemand)} lig.
-            </span>
-          </p>
-          <p className="mt-1 text-[11px] text-slate-500">
-            Ponderada pela entrega real de quem trabalha hoje
-          </p>
-        </div>
+        <KpiCard
+          title="Capacidade vs Demanda"
+          value={Math.round(dayPlan.metrics.totalSuggestedCapacity)}
+          unit={`/ ${Math.round(dayPlan.metrics.totalDemand)} lig.`}
+          status={
+            dayPlan.metrics.totalSuggestedCapacity >= dayPlan.metrics.totalDemand
+              ? "good"
+              : "warning"
+          }
+          statusLabel={
+            dayPlan.metrics.totalSuggestedCapacity >= dayPlan.metrics.totalDemand
+              ? "Meta coberta"
+              : "No limite"
+          }
+          progressPct={
+            dayPlan.metrics.totalDemand > 0
+              ? (dayPlan.metrics.totalSuggestedCapacity / dayPlan.metrics.totalDemand) * 100
+              : 100
+          }
+          icon={<BarChart3 className="h-4 w-4" />}
+          summary="Estimativa de chamadas atendidas com base na entrega real de quem trabalha hoje."
+          helpWhat="Compara a força real dos operadores escalados hoje com o volume previsto de ligações."
+          helpFormula="Capacidade ponderada pelo desempenho histórico da Central."
+          helpTarget="Manter acima de 100% da demanda prevista."
+        />
       </section>
 
       {/* Tabela Principal: Chegadas & Pausas NR-17 por Operador */}

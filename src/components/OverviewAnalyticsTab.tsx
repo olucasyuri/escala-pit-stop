@@ -35,6 +35,7 @@ import { formatSecAsMmSs } from "@/lib/telephonyAnalytics";
 import type { ScheduleOptimizationPlan } from "@/lib/scheduleOptimizer";
 import type { TelephonyAnalyticsResponse } from "@/types/telephony";
 import type { WorkdeskTvLiveResponse } from "@/types/workdesk";
+import { ExecutiveSummaryBanner, KpiCard } from "@/components/KpiCard";
 
 export type AppSectionId =
   | "overview"
@@ -182,6 +183,59 @@ export function OverviewAnalyticsTab({
 
   return (
     <div className="space-y-5">
+      {/* Leitura Rápida Executiva de Hoje */}
+      <ExecutiveSummaryBanner
+        status={
+          telephonyData && telephonyData.kpis.abandonRate >= 15
+            ? "critical"
+            : selectedDay.totalBalanceCalls < 0 ||
+                (telephonyData && telephonyData.kpis.abandonRate >= 10)
+              ? "warning"
+              : "good"
+        }
+        eyebrow={`Leitura Rápida · ${selectedDay.fullLabel} (${selectedDay.dayMonth})`}
+        headline={
+          selectedDay.totalBalanceCalls >= 0
+            ? `Escala com folga de +${Math.round(selectedDay.totalBalanceCalls)} ligações hoje (${selectedDay.voiceScheduledCount} operadores em voz).`
+            : `Atenção: déficit estimado de ${Math.abs(Math.round(selectedDay.totalBalanceCalls))} ligações na escala de hoje.`
+        }
+        description={
+          telephonyData && telephonyData.kpis.totalCalls > 0
+            ? `Na média real da Central, chegam ~${Math.round(telephonyData.kpis.avgWeekdayTotal)} ligações por dia útil com ${telephonyData.kpis.abandonRate.toFixed(1)}% de desistência (meta: até 10%). O melhor horário para o almoço da gestão é ${optimizationPlan?.lunchSuggestion.best2hRange ?? "12:00 às 14:00"}. Clique no ícone ? de qualquer cartão abaixo para entender o cálculo.`
+            : `Você tem ${selectedDay.voiceScheduledCount} operadores escalados em voz e ${selectedDay.offCount} folgas/OFF neste dia. Clique no ícone ? de qualquer cartão abaixo para entender como os números são calculados.`
+        }
+        highlights={[
+          {
+            label: "Em voz hoje",
+            value: `${selectedDay.voiceScheduledCount} op.`,
+            tone: "neutral",
+          },
+          {
+            label: "Capacidade líquida",
+            value: `${Math.round(selectedDay.totalNetCalls)} lig.`,
+            tone: selectedDay.totalBalanceCalls >= 0 ? "good" : "warning",
+          },
+          {
+            label: "Meta do dia",
+            value: `${Math.round(selectedDay.totalDemandCalls)} lig.`,
+            tone: "neutral",
+          },
+          ...(telephonyData && telephonyData.kpis.totalCalls > 0
+            ? [
+                {
+                  label: "Desistência na fila",
+                  value: `${telephonyData.kpis.abandonRate.toFixed(1)}%`,
+                  tone: (telephonyData.kpis.abandonRate >= 15
+                    ? "critical"
+                    : telephonyData.kpis.abandonRate >= 10
+                      ? "warning"
+                      : "good") as "good" | "warning" | "critical",
+                },
+              ]
+            : []),
+        ]}
+      />
+
       {/* Barra Enxuta de Parâmetros TMA */}
       <section className="flex flex-col gap-3 rounded-2xl border border-slate-200 bg-white px-4 py-3.5 shadow-sm lg:flex-row lg:items-center lg:justify-between">
         <div className="flex items-center gap-2.5">
@@ -189,13 +243,15 @@ export function OverviewAnalyticsTab({
             <Sliders className="h-4 w-4" />
           </div>
           <div>
-            <p className="text-xs font-bold text-slate-900">Simulador de Capacidade</p>
+            <p className="text-xs font-bold text-slate-900">
+              Simulador de Capacidade da Equipe
+            </p>
             <p className="text-[11px] text-slate-500">
-              1 operador ={" "}
+              Com esses ajustes, cada operador atende{" "}
               <strong className="font-mono text-navy-900">
-                {callsPerAgentHour.toFixed(1)} lig./h reais
+                {callsPerAgentHour.toFixed(1)} lig./hora
               </strong>{" "}
-              · TMA {settings.tmaMinutes} min · {Math.round(settings.occupancyRate * 100)}% voz
+              (TMA = tempo médio por ligação · Ocupação = % do turno falando no telefone)
             </p>
           </div>
         </div>
@@ -333,8 +389,8 @@ export function OverviewAnalyticsTab({
 
           <div className="mt-3.5 grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-5">
             <div className="rounded-xl border border-white/10 bg-white/[0.06] px-3 py-2">
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-amber-200/70">
-                Demanda Real/Dia
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-amber-200/80">
+                Média de Ligações / Dia
               </span>
               <p className="mt-0.5 font-mono text-base font-extrabold text-white">
                 {Math.round(telephonyData.kpis.avgWeekdayTotal)}{" "}
@@ -342,10 +398,13 @@ export function OverviewAnalyticsTab({
                   ({Math.round(telephonyData.kpis.avgWeekdayAnswered)} atend.)
                 </span>
               </p>
+              <p className="text-[10px] text-amber-200/65">
+                Quantas chegam em média de seg–sex
+              </p>
             </div>
             <div className="rounded-xl border border-white/10 bg-white/[0.06] px-3 py-2">
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-amber-200/70">
-                Abandono Real ≥10s
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-amber-200/80">
+                Desistências na Fila (≥10s)
               </span>
               <p
                 className={`mt-0.5 font-mono text-base font-extrabold ${
@@ -358,10 +417,17 @@ export function OverviewAnalyticsTab({
               >
                 {telephonyData.kpis.abandonRate.toFixed(1)}%
               </p>
+              <p className="text-[10px] text-amber-200/65">
+                {telephonyData.kpis.abandonRate >= 15
+                  ? "Crítico · Meta ideal: até 10%"
+                  : telephonyData.kpis.abandonRate >= 10
+                    ? "Atenção · Meta ideal: até 10%"
+                    : "Saudável · Dentro da meta (≤10%)"}
+              </p>
             </div>
             <div className="rounded-xl border border-white/10 bg-white/[0.06] px-3 py-2">
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-amber-200/70">
-                TMA Real vs Meta
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-amber-200/80">
+                Duração Média (TMA)
               </span>
               <p className="mt-0.5 font-mono text-base font-extrabold text-amber-200">
                 {formatSecAsMmSs(telephonyData.kpis.avgTmaSec)}{" "}
@@ -369,26 +435,34 @@ export function OverviewAnalyticsTab({
                   / {settings.tmaMinutes}:00
                 </span>
               </p>
+              <p className="text-[10px] text-amber-200/65">
+                {telephonyData.kpis.avgTmaSec <= settings.tmaMinutes * 60
+                  ? "Dentro da meta do setor"
+                  : "Acima da meta — reduz capacidade"}
+              </p>
             </div>
             <div className="rounded-xl border border-white/10 bg-white/[0.06] px-3 py-2">
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-amber-200/70">
-                Ocupação Real Voz
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-amber-200/80">
+                % do Turno em Ligação
               </span>
               <p className="mt-0.5 font-mono text-base font-extrabold text-emerald-300">
                 {telephonyData.kpis.avgVoiceOccupancyPct.toFixed(1)}%
+              </p>
+              <p className="text-[10px] text-amber-200/65">
+                Restante é OCs, espera e pausas
               </p>
             </div>
             <div className="col-span-2 rounded-xl border border-emerald-400/30 bg-emerald-500/15 px-3 py-2 sm:col-span-1">
               <span className="flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-emerald-200">
                 <Utensils className="h-3 w-3" />
-                Almoço Ideal Gestão
+                Melhor Horário p/ Almoço
               </span>
               <p className="mt-0.5 font-mono text-sm font-extrabold text-emerald-100">
                 {optimizationPlan?.lunchSuggestion.best2hRange ?? "12:00 às 14:00"}
               </p>
               {optimizationPlan && (
                 <p className="text-[10px] text-emerald-200/80">
-                  Menor abandono ({optimizationPlan.lunchSuggestion.avgAbandonInWindow.toFixed(1)}%)
+                  Menor desistência ({optimizationPlan.lunchSuggestion.avgAbandonInWindow.toFixed(1)}%)
                 </p>
               )}
             </div>
@@ -398,107 +472,63 @@ export function OverviewAnalyticsTab({
 
       {/* 4 KPIs Essenciais: Hora · Dia · Semana · Mês */}
       <section className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        {/* 1. Por Hora */}
-        <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-bold uppercase tracking-wider text-slate-500">
-              Ligações / Hora
-            </span>
-            <div className="rounded-xl bg-emerald-50 p-2 text-emerald-700">
-              <TrendingUp className="h-4 w-4" />
-            </div>
-          </div>
-          <div className="mt-3 flex items-baseline gap-2">
-            <span className="font-mono text-3xl font-extrabold text-slate-900">
-              {Math.round(avgCallsPerHour)}
-            </span>
-            <span className="text-xs font-medium text-slate-500">média/hora</span>
-          </div>
-          <p className="mt-2 border-t border-slate-100 pt-2 text-xs text-slate-600">
-            Pico no dia:{" "}
-            <strong className="font-mono text-emerald-700">
-              {Math.round(selectedDay.peakSlot.netCallsCapacity)} lig./h
-            </strong>{" "}
-            ({selectedDay.peakSlot.label})
-          </p>
-        </div>
+        <KpiCard
+          title="Capacidade por Hora"
+          value={Math.round(avgCallsPerHour)}
+          unit="lig./hora"
+          status="info"
+          statusLabel={`Pico ${selectedDay.peakSlot.label}`}
+          icon={<TrendingUp className="h-4 w-4" />}
+          summary={`No horário mais forte (${selectedDay.peakSlot.label}) a equipe suporta até ${Math.round(selectedDay.peakSlot.netCallsCapacity)} ligações/h.`}
+          helpWhat="Média de ligações que toda a equipe escalada hoje consegue atender a cada hora, já descontando pausas e ocupação."
+          helpFormula="(Operadores em voz × 60 ÷ TMA em minutos) × % de ocupação em voz."
+          helpTarget="Deve ficar acima do volume dos horários de pico reais (08h, 09h, 15h e 16h)."
+        />
 
-        {/* 2. Capacidade no Dia */}
-        <div className="rounded-2xl border border-navy-200 bg-white p-5 shadow-sm ring-1 ring-navy-100">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-bold uppercase tracking-wider text-navy-800">
-              Capacidade no Dia
-            </span>
-            <div className="rounded-xl bg-navy-900 p-2 text-white">
-              <Headphones className="h-4 w-4" />
-            </div>
-          </div>
-          <div className="mt-3 flex items-baseline gap-2">
-            <span className="font-mono text-3xl font-extrabold text-navy-900">
-              {Math.round(selectedDay.totalNetCalls).toLocaleString("pt-BR")}
-            </span>
-            <span className="text-xs font-medium text-slate-500">lig./dia</span>
-          </div>
-          <p className="mt-2 border-t border-slate-100 pt-2 text-xs text-slate-600">
-            <strong>
-              {selectedDay.shortLabel} {selectedDay.dayMonth}
-            </strong>{" "}
-            · {selectedDay.voiceScheduledCount} em voz
-            {selectedDay.nonVoiceScheduledCount > 0
-              ? ` (+${selectedDay.nonVoiceScheduledCount} gestão)`
-              : ""}{" "}
-            · {selectedDay.offCount} folgas/OFF
-          </p>
-        </div>
+        <KpiCard
+          title="Capacidade no Dia"
+          value={Math.round(selectedDay.totalNetCalls).toLocaleString("pt-BR")}
+          unit="lig./dia"
+          status={selectedDay.totalBalanceCalls >= 0 ? "good" : "warning"}
+          statusLabel={selectedDay.totalBalanceCalls >= 0 ? "Folga no dia" : "Atenção · Déficit"}
+          icon={<Headphones className="h-4 w-4" />}
+          progressPct={
+            selectedDay.totalDemandCalls > 0
+              ? (selectedDay.totalNetCalls / selectedDay.totalDemandCalls) * 100
+              : 100
+          }
+          progressLabel={`Meta do dia: ${Math.round(selectedDay.totalDemandCalls)} lig. (${selectedDay.totalBalanceCalls >= 0 ? "+" : ""}${Math.round(selectedDay.totalBalanceCalls)} de saldo)`}
+          summary={`${selectedDay.voiceScheduledCount} em voz${selectedDay.nonVoiceScheduledCount > 0 ? ` (+${selectedDay.nonVoiceScheduledCount} gestão)` : ""} · ${selectedDay.offCount} de folga/OFF.`}
+          helpWhat="Total máximo de ligações que a escala deste dia consegue atender com o TMA e a ocupação atuais."
+          helpFormula="Soma da capacidade líquida de todas as horas do turno (descontando pausas 10-20-10 quando ativado)."
+          helpTarget="Ideal manter saldo positivo acima da média real de ligações do dia."
+        />
 
-        {/* 3. Capacidade na Semana */}
-        <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-bold uppercase tracking-wider text-slate-500">
-              Capacidade / Semana
-            </span>
-            <div className="rounded-xl bg-blue-50 p-2 text-blue-700">
-              <CalendarDays className="h-4 w-4" />
-            </div>
-          </div>
-          <div className="mt-3 flex items-baseline gap-2">
-            <span className="font-mono text-3xl font-extrabold text-slate-900">
-              {Math.round(weekSummary.totalWeeklyNetCalls).toLocaleString("pt-BR")}
-            </span>
-            <span className="text-xs font-medium text-slate-500">lig./semana</span>
-          </div>
-          <p className="mt-2 border-t border-slate-100 pt-2 text-xs text-slate-600">
-            Seg–Sex:{" "}
-            <strong className="font-mono text-slate-900">
-              {Math.round(weekSummary.avgWeekdayNetCalls)}/dia
-            </strong>{" "}
-            · Sáb:{" "}
-            <strong className="font-mono text-slate-900">
-              {Math.round(weekSummary.saturdayNetCalls)}
-            </strong>
-          </p>
-        </div>
+        <KpiCard
+          title="Capacidade na Semana"
+          value={Math.round(weekSummary.totalWeeklyNetCalls).toLocaleString("pt-BR")}
+          unit="lig./semana"
+          status="neutral"
+          statusLabel="Seg a Sáb"
+          icon={<CalendarDays className="h-4 w-4" />}
+          summary={`Média de ${Math.round(weekSummary.avgWeekdayNetCalls)} lig./dia útil e ${Math.round(weekSummary.saturdayNetCalls)} no sábado.`}
+          helpWhat="Soma da capacidade estimada de segunda a sábado considerando as folgas 5×2, férias e ausências da semana."
+          helpFormula="Soma da Capacidade no Dia de segunda-feira até sábado."
+          helpTarget="Compare sempre com o total real de ligações da semana na aba Telefonia & Fila."
+        />
 
-        {/* 4. Capacidade no Mês */}
-        <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-bold uppercase tracking-wider text-slate-500">
-              Capacidade / Mês
-            </span>
-            <div className="rounded-xl bg-indigo-50 p-2 text-indigo-700">
-              <Calendar className="h-4 w-4" />
-            </div>
-          </div>
-          <div className="mt-3 flex items-baseline gap-2">
-            <span className="font-mono text-3xl font-extrabold text-slate-900">
-              {Math.round(monthlyEstimatedCalls).toLocaleString("pt-BR")}
-            </span>
-            <span className="text-xs font-medium text-slate-500">lig./mês</span>
-          </div>
-          <p className="mt-2 border-t border-slate-100 pt-2 text-xs text-slate-600">
-            Projeção: <strong>22 dias úteis</strong> + <strong>4 sábados</strong>
-          </p>
-        </div>
+        <KpiCard
+          title="Capacidade no Mês"
+          value={Math.round(monthlyEstimatedCalls).toLocaleString("pt-BR")}
+          unit="lig./mês"
+          status="info"
+          statusLabel="Projeção 26 dias"
+          icon={<Calendar className="h-4 w-4" />}
+          summary="Estimativa baseada em 22 dias úteis (Seg–Sex) + 4 sábados neste ritmo."
+          helpWhat="Projeção mensal de ligações comportadas caso o tamanho da equipe, TMA e ocupação se mantenham estáveis."
+          helpFormula="(Média Seg–Sex × 22) + (Capacidade de Sábado × 4)."
+          helpTarget="Serve para planejar férias, contratações e metas mensais com antecedência."
+        />
       </section>
 
       {/* Gráfico Principal Limpo: Ligações Comportadas por Hora */}

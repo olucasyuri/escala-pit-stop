@@ -26,6 +26,7 @@ import type {
   SofthubsOcItem,
   SofthubsPeriod,
 } from "@/types/softhubs";
+import { ExecutiveSummaryBanner, KpiCard } from "@/components/KpiCard";
 
 interface SofthubsAgendaTabProps {
   isAdmin: boolean;
@@ -496,85 +497,162 @@ export function SofthubsAgendaTab({
         </div>
       ) : !data ? null : (
         <>
-          {/* KPIs Globais */}
-          <div className="grid grid-cols-2 gap-3 lg:grid-cols-6">
-            <div className="rounded-2xl border border-emerald-200 bg-emerald-50/70 p-4">
-              <div className="flex items-center gap-1.5 text-[10px] font-bold uppercase text-emerald-800">
-                <CheckCircle2 className="h-3.5 w-3.5" />
-                Fechadas ({periodLabel})
-              </div>
-              <div className="mt-1.5 text-2xl font-black text-emerald-950">
-                {data.kpis.closedInPeriod}
-              </div>
-              <div className="mt-0.5 text-[11px] font-semibold text-emerald-800/80">
-                Equipe: {data.kpis.teamOcsClosed} ({data.kpis.goalPct}% meta)
-              </div>
-            </div>
+          {/* Resumo Executivo da Agenda */}
+          <ExecutiveSummaryBanner
+            status={
+              data.kpis.urgentOpenNow >= 5 || data.kpis.goalPct < 50
+                ? "critical"
+                : data.kpis.urgentOpenNow > 0 || data.kpis.goalPct < 85
+                  ? "warning"
+                  : "good"
+            }
+            eyebrow={`Leitura Rápida · Agenda ${data.config.sectorName} (${periodLabel})`}
+            headline={`${data.kpis.closedInPeriod} ocorrências fechadas e ${data.kpis.openTotalNow} ainda em aberto${data.queues.length > 0 ? ` — maior fila: ${data.queues[0].queueName} (${data.queues[0].openCount})` : ""}.`}
+            description={
+              data.queues.length >= 2
+                ? `Os maiores gargalos agora são "${data.queues[0].queueName}" (${data.queues[0].openCount}) e "${data.queues[1].queueName}" (${data.queues[1].openCount}). Há ${data.kpis.urgentOpenNow} urgentes e ${data.kpis.rechamadoClientsCount} clientes com rechamado nos últimos 15 dias. Clique no ? de cada cartão para ver como o número é calculado.`
+                : `A equipe fechou ${data.kpis.teamOcsClosed} OCs (${data.kpis.goalPct}% da meta do período). Clique no ? de qualquer cartão para ver a explicação detalhada.`
+            }
+            highlights={[
+              {
+                label: "Meta da equipe",
+                value: `${data.kpis.goalPct}%`,
+                tone:
+                  data.kpis.goalPct >= 100
+                    ? "good"
+                    : data.kpis.goalPct >= 70
+                      ? "warning"
+                      : "critical",
+              },
+              {
+                label: "Em filas",
+                value: `${data.kpis.openQueuesNow}`,
+                tone: data.kpis.openQueuesNow > 100 ? "warning" : "neutral",
+              },
+              {
+                label: "Com operadores",
+                value: `${data.kpis.openAgentsNow}`,
+                tone: "neutral",
+              },
+              {
+                label: "Urgentes",
+                value: `${data.kpis.urgentOpenNow}`,
+                tone: data.kpis.urgentOpenNow > 0 ? "critical" : "good",
+              },
+            ]}
+          />
 
-            <div className="rounded-2xl border border-sky-200 bg-sky-50/70 p-4">
-              <div className="flex items-center gap-1.5 text-[10px] font-bold uppercase text-sky-800">
-                <FolderOpen className="h-3.5 w-3.5" />
-                Abertas Agora
-              </div>
-              <div className="mt-1.5 text-2xl font-black text-sky-950">
-                {data.kpis.openTotalNow}
-              </div>
-              <div className="mt-0.5 text-[11px] font-semibold text-sky-800/80">
-                Filas: {data.kpis.openQueuesNow} · Equipe: {data.kpis.openAgentsNow}
-              </div>
-            </div>
+          {/* KPIs Globais Explicáveis */}
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
+            <KpiCard
+              title={`OCs Fechadas (${periodLabel})`}
+              value={data.kpis.closedInPeriod}
+              unit="OCs"
+              status={
+                data.kpis.goalPct >= 100
+                  ? "good"
+                  : data.kpis.goalPct >= 70
+                    ? "info"
+                    : "warning"
+              }
+              statusLabel={
+                data.kpis.goalPct >= 100 ? "Meta batida" : `${data.kpis.goalPct}% da meta`
+              }
+              icon={<CheckCircle2 className="h-4 w-4" />}
+              progressPct={data.kpis.goalPct}
+              progressLabel={`Equipe: ${data.kpis.teamOcsClosed} / meta ${data.kpis.goalTotal}`}
+              summary="Total de ocorrências já finalizadas no período selecionado."
+              helpWhat="Quantidade de chamados (OCs) que já têm horário de término registrado dentro do período."
+              helpFormula="Soma de OCs do setor com encerramento no período e campo 'termino' preenchido."
+              helpTarget={`${data.config.dailyOcGoalPerAgent} OCs por dia por operador ativo (ajustável em Config).`}
+            />
 
-            <div className="rounded-2xl border border-rose-200 bg-rose-50/70 p-4">
-              <div className="flex items-center gap-1.5 text-[10px] font-bold uppercase text-rose-800">
-                <AlertTriangle className="h-3.5 w-3.5" />
-                Urgentes Abertas
-              </div>
-              <div className="mt-1.5 text-2xl font-black text-rose-950">
-                {data.kpis.urgentOpenNow}
-              </div>
-              <div className="mt-0.5 text-[11px] font-semibold text-rose-800/80">
-                Marcadas comoUrgente
-              </div>
-            </div>
+            <KpiCard
+              title="OCs em Aberto Agora"
+              value={data.kpis.openTotalNow}
+              unit="OCs"
+              status={
+                data.kpis.openTotalNow > 180
+                  ? "warning"
+                  : data.kpis.openTotalNow > 0
+                    ? "info"
+                    : "good"
+              }
+              statusLabel={data.kpis.openTotalNow === 0 ? "Fila zerada" : "Em andamento"}
+              icon={<FolderOpen className="h-4 w-4" />}
+              summary={`${data.kpis.openQueuesNow} esperando em filas e ${data.kpis.openAgentsNow} com operadores.`}
+              helpWhat="Todos os chamados do setor que ainda não foram encerrados neste momento (de hoje ou dias anteriores)."
+              helpFormula="OCs do setor com campo 'termino' vazio."
+              helpTarget="Manter baixo o volume parado em filas como Triagem e Apoio N1."
+            />
 
-            <div className="rounded-2xl border border-amber-200 bg-amber-50/70 p-4">
-              <div className="flex items-center gap-1.5 text-[10px] font-bold uppercase text-amber-800">
-                <Layers className="h-3.5 w-3.5" />
-                Falta Contato
-              </div>
-              <div className="mt-1.5 text-2xl font-black text-amber-950">
-                {data.kpis.faltaContatoOpenNow}
-              </div>
-              <div className="mt-0.5 text-[11px] font-semibold text-amber-800/80">
-                Aguardando retorno
-              </div>
-            </div>
+            <KpiCard
+              title="Chamados Urgentes"
+              value={data.kpis.urgentOpenNow}
+              unit="abertas"
+              status={
+                data.kpis.urgentOpenNow >= 5
+                  ? "critical"
+                  : data.kpis.urgentOpenNow > 0
+                    ? "warning"
+                    : "good"
+              }
+              statusLabel={data.kpis.urgentOpenNow === 0 ? "Sem urgentes" : "Prioridade"}
+              icon={<AlertTriangle className="h-4 w-4" />}
+              summary={
+                data.kpis.urgentOpenNow === 0
+                  ? "Nenhuma ocorrência urgente pendente."
+                  : "Clientes marcados como urgência aguardando solução."
+              }
+              helpWhat="Ocorrências em aberto que receberam sinalização de urgência no atendimento."
+              helpFormula="OCs abertas com indicador de urgência = 'SIM'."
+              helpTarget="Ideal: 0 urgentes paradas em fila."
+            />
 
-            <div className="rounded-2xl border border-slate-200 bg-white p-4">
-              <div className="flex items-center gap-1.5 text-[10px] font-bold uppercase text-slate-500">
-                <Clock className="h-3.5 w-3.5" />
-                TMA Resolução
-              </div>
-              <div className="mt-1.5 text-2xl font-black text-slate-900">
-                {data.kpis.avgDurationMin > 0 ? `${data.kpis.avgDurationMin}m` : "—"}
-              </div>
-              <div className="mt-0.5 text-[11px] text-slate-500">
-                Início → término
-              </div>
-            </div>
+            <KpiCard
+              title="Sem Retorno do Cliente"
+              value={data.kpis.faltaContatoOpenNow}
+              unit="abertas"
+              status={data.kpis.faltaContatoOpenNow > 20 ? "warning" : "neutral"}
+              statusLabel="Falta Contato"
+              icon={<Layers className="h-4 w-4" />}
+              summary="Clientes que não responderam à tentativa de contato."
+              helpWhat="Ocorrências na fila 'Falta Contato' ou com registro de tentativa sem sucesso na solução."
+              helpFormula="OCs abertas na fila Falta Contato ou citando 'falta de contato'."
+              helpTarget="Revisar diariamente para retentar contato ou encerrar corretamente."
+            />
 
-            <div className="rounded-2xl border border-purple-200 bg-purple-50/70 p-4">
-              <div className="flex items-center gap-1.5 text-[10px] font-bold uppercase text-purple-800">
-                <RefreshCw className="h-3.5 w-3.5" />
-                Rechamados (15d)
-              </div>
-              <div className="mt-1.5 text-2xl font-black text-purple-950">
-                {data.kpis.rechamadoClientsCount}
-              </div>
-              <div className="mt-0.5 text-[11px] font-semibold text-purple-800/80">
-                Clientes recorrentes
-              </div>
-            </div>
+            <KpiCard
+              title="Tempo Médio por OC"
+              value={data.kpis.avgDurationMin > 0 ? `${data.kpis.avgDurationMin}` : "—"}
+              unit={data.kpis.avgDurationMin > 0 ? "min" : ""}
+              status="neutral"
+              statusLabel="Resolução"
+              icon={<Clock className="h-4 w-4" />}
+              summary="Tempo médio entre o início e o término do atendimento."
+              helpWhat="Mostra quanto tempo, em média, um operador leva para resolver uma ocorrência depois que inicia o atendimento."
+              helpFormula="Média de (hora de término − hora de início) das OCs fechadas no período."
+              helpTarget="Quanto menor sem gerar rechamado, maior a produtividade do setor."
+            />
+
+            <KpiCard
+              title="Clientes Rechamado"
+              value={data.kpis.rechamadoClientsCount}
+              unit="clientes"
+              status={
+                data.kpis.rechamadoClientsCount >= 10
+                  ? "warning"
+                  : data.kpis.rechamadoClientsCount > 0
+                    ? "info"
+                    : "good"
+              }
+              statusLabel="Últimos 15 dias"
+              icon={<RefreshCw className="h-4 w-4" />}
+              summary="Clientes com 2 ou mais OCs técnicas em 15 dias."
+              helpWhat="Detecta clientes que voltaram a abrir chamado técnico recentemente, sinal de problema não resolvido de vez."
+              helpFormula="Agrupa OCs técnicas do cliente nos últimos 15 dias (ignora bot Pollyana, Comercial, Administrativo, Upgrade e Pós-Venda)."
+              helpTarget="Atuar na causa raiz desses clientes na aba 'Rechamados 15d'."
+            />
           </div>
 
           {/* SUB-ABA 1: VISÃO GERAL & FILAS */}
@@ -749,36 +827,37 @@ export function SofthubsAgendaTab({
             <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
               <div className="border-b border-slate-200 px-5 py-4">
                 <h3 className="text-sm font-bold text-slate-900">
-                  Produtividade 360° — OCs (Softhubs) × Voz (TV) × Pausas &amp; Ponto (RHiD)
+                  Produtividade 360° — Entregas Reais de Cada Colaborador
                 </h3>
-                <p className="text-xs text-slate-500">
-                  Visão completa da entrega real de cada colaborador em <strong>{periodLabel}</strong>. Clique nos títulos das colunas para ordenar.
+                <p className="mt-0.5 text-xs text-slate-600">
+                  Aqui você vê quem realmente está entregando em <strong>{periodLabel}</strong>: somamos{" "}
+                  <strong>Entregas Totais = OCs Fechadas (Agenda) + Ligações Atendidas (TV)</strong>, para não penalizar quem atendeu menos telefone porque resolveu mais chamados. Clique nos cabeçalhos para ordenar.
                 </p>
               </div>
               <div className="overflow-x-auto">
-                <table className="w-full min-w-[820px] border-collapse text-xs">
+                <table className="w-full min-w-[880px] border-collapse text-xs">
                   <thead>
                     <tr className="border-b border-slate-200 bg-slate-50 text-left text-[10px] font-bold uppercase tracking-wider text-slate-500">
                       <th className="px-4 py-3">Colaborador</th>
                       <th className="cursor-pointer px-3 py-3 text-right hover:text-slate-900" onClick={() => toggleSort("ocsClosed")}>
-                        OCs Fech. {sortKey === "ocsClosed" ? (sortDesc ? "↓" : "↑") : ""}
+                        OCs Fechadas {sortKey === "ocsClosed" ? (sortDesc ? "↓" : "↑") : ""}
                       </th>
                       <th className="cursor-pointer px-3 py-3 text-right hover:text-slate-900" onClick={() => toggleSort("ocsOpen")}>
-                        OCs Ab. {sortKey === "ocsOpen" ? (sortDesc ? "↓" : "↑") : ""}
+                        OCs em Aberto {sortKey === "ocsOpen" ? (sortDesc ? "↓" : "↑") : ""}
                       </th>
-                      <th className="px-3 py-3 text-right">TMA OC</th>
+                      <th className="px-3 py-3 text-right">Tempo Médio OC</th>
                       <th className="cursor-pointer px-3 py-3 text-right hover:text-slate-900" onClick={() => toggleSort("callsAnswered")}>
-                        Lig. Voz {sortKey === "callsAnswered" ? (sortDesc ? "↓" : "↑") : ""}
+                        Ligações Atend. {sortKey === "callsAnswered" ? (sortDesc ? "↓" : "↑") : ""}
                       </th>
-                      <th className="px-3 py-3 text-right">&gt;9m</th>
+                      <th className="px-3 py-3 text-right">Longas (&gt;9m)</th>
                       <th className="cursor-pointer px-3 py-3 text-right hover:text-slate-900" onClick={() => toggleSort("totalDeliveries")}>
-                        Total Entregas {sortKey === "totalDeliveries" ? (sortDesc ? "↓" : "↑") : ""}
+                        Entregas Totais {sortKey === "totalDeliveries" ? (sortDesc ? "↓" : "↑") : ""}
                       </th>
                       <th className="cursor-pointer px-3 py-3 text-right hover:text-slate-900" onClick={() => toggleSort("pausesCount")}>
-                        Pausas TV {sortKey === "pausesCount" ? (sortDesc ? "↓" : "↑") : ""}
+                        Pausas na TV {sortKey === "pausesCount" ? (sortDesc ? "↓" : "↑") : ""}
                       </th>
                       <th className="cursor-pointer px-4 py-3 text-right hover:text-slate-900" onClick={() => toggleSort("lateDaysCount")}>
-                        Ponto / Atrasos {sortKey === "lateDaysCount" ? (sortDesc ? "↓" : "↑") : ""}
+                        Ponto RHiD {sortKey === "lateDaysCount" ? (sortDesc ? "↓" : "↑") : ""}
                       </th>
                     </tr>
                   </thead>

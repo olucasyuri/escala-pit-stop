@@ -23,6 +23,7 @@ import {
   type RhidOverviewResponse,
 } from "@/types/rhid";
 import type { CallCenterAgent, ControlDeskMember } from "@/types/schedule";
+import { ExecutiveSummaryBanner, KpiCard } from "@/components/KpiCard";
 
 interface RhidAttendanceTabProps {
   agents: CallCenterAgent[];
@@ -380,64 +381,95 @@ export function RhidAttendanceTab({
         </div>
       </div>
 
-      {/* KPIs */}
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-        <div className="rounded-2xl border border-amber-200/80 bg-[#fffdf8] p-4 shadow-sm">
-          <div className="flex items-center justify-between text-xs font-semibold text-stone-500">
-            <span>Bateram Ponto</span>
-            <Clock className="h-4 w-4 text-sky-600" />
-          </div>
-          <p className="mt-2 font-mono text-2xl font-extrabold text-stone-900">
-            {overview ? `${overview.punchedCount}/${overview.totalActive}` : "—"}
-          </p>
-          <p className="mt-0.5 text-[11px] text-stone-500">
-            Dia {formatBrDateShort(selectedDate)}
-          </p>
-        </div>
+      {/* Resumo Executivo do Ponto & Banco */}
+      {overview && (
+        <ExecutiveSummaryBanner
+          status={
+            overview.pendingCount >= 5
+              ? "warning"
+              : overview.punchedCount > 0
+                ? "good"
+                : "info"
+          }
+          eyebrow={`Leitura Rápida · Ponto & Banco RHiD (${formatBrDateShort(selectedDate)})`}
+          headline={`${overview.punchedCount} de ${overview.totalActive} colaboradores ativos bateram ponto em ${formatBrDateShort(selectedDate)}${overview.pendingCount > 0 ? ` — ${overview.pendingCount} com atenção/pendência` : ""}.`}
+          description={`O banco de horas soma ${formatSignedMinutes(totalPositiveMinutes)} positivos (${overview.positiveBhCount} pessoas com crédito) e ${formatSignedMinutes(totalNegativeMinutes)} negativos (${overview.negativeBhCount} devendo horas). Clique em qualquer colaborador na tabela para abrir o espelho completo e no ? de cada cartão para entender o indicador.`}
+          highlights={[
+            { label: "Com batida", value: `${overview.punchedCount}/${overview.totalActive}`, tone: "neutral" },
+            { label: "Crédito (+)", value: formatSignedMinutes(totalPositiveMinutes), tone: "good" },
+            { label: "Débito (−)", value: formatSignedMinutes(totalNegativeMinutes), tone: overview.negativeBhCount > 0 ? "warning" : "good" },
+            { label: "Atenção", value: `${overview.pendingCount}`, tone: overview.pendingCount > 0 ? "warning" : "good" },
+          ]}
+        />
+      )}
 
-        <div className="rounded-2xl border border-emerald-200/80 bg-[#fffdf8] p-4 shadow-sm">
-          <div className="flex items-center justify-between text-xs font-semibold text-emerald-700">
-            <span>Banco Positivo</span>
-            <TrendingUp className="h-4 w-4 text-emerald-600" />
-          </div>
-          <p className="mt-2 font-mono text-2xl font-extrabold text-emerald-700">
-            {overview ? `${overview.positiveBhCount} pessoas` : "—"}
-          </p>
-          <p className="mt-0.5 font-mono text-[11px] font-semibold text-emerald-600">
-            Total: {formatSignedMinutes(totalPositiveMinutes)}
-          </p>
-        </div>
+      {/* KPIs Explicáveis */}
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <KpiCard
+          title="Bateram Ponto Hoje"
+          value={overview ? `${overview.punchedCount}/${overview.totalActive}` : "—"}
+          status="info"
+          statusLabel={`Dia ${formatBrDateShort(selectedDate)}`}
+          icon={<Clock className="h-4 w-4" />}
+          progressPct={
+            overview && overview.totalActive > 0
+              ? (overview.punchedCount / overview.totalActive) * 100
+              : 0
+          }
+          summary="Colaboradores ativos no RHiD com pelo menos 1 batida real registrada no dia."
+          helpWhat="Quantidade de pessoas da empresa (ativas no dept 4 do RHiD) que registraram entrada ou pausa nesta data."
+          helpFormula="Contagem de colaboradores com 1 ou mais batidas reais (exclui marcações projetadas de falta)."
+          helpTarget="Quem está de folga ou férias não entra na cobrança de batida do dia."
+        />
 
-        <div className="rounded-2xl border border-rose-200/80 bg-[#fffdf8] p-4 shadow-sm">
-          <div className="flex items-center justify-between text-xs font-semibold text-rose-700">
-            <span>Banco Negativo</span>
-            <TrendingDown className="h-4 w-4 text-rose-600" />
-          </div>
-          <p className="mt-2 font-mono text-2xl font-extrabold text-rose-700">
-            {overview ? `${overview.negativeBhCount} pessoas` : "—"}
-          </p>
-          <p className="mt-0.5 font-mono text-[11px] font-semibold text-rose-600">
-            Total: {formatSignedMinutes(totalNegativeMinutes)}
-          </p>
-        </div>
+        <KpiCard
+          title="Banco Positivo (Crédito)"
+          value={overview ? `${overview.positiveBhCount}` : "—"}
+          unit="pessoas"
+          status="good"
+          statusLabel="Horas a compensar"
+          icon={<TrendingUp className="h-4 w-4" />}
+          summary={`Soma acumulada: ${formatSignedMinutes(totalPositiveMinutes)} a favor dos colaboradores.`}
+          helpWhat="Total de colaboradores com saldo positivo no Banco de Horas — ou seja, fizeram mais horas do que a jornada."
+          helpFormula="Último saldo consolidado fechado no RHiD antes de hoje (evita distorcer o turno em andamento)."
+          helpTarget="Pode ser usado para planejar folgas compensatórias."
+        />
 
-        <div className="rounded-2xl border border-amber-300/80 bg-[#fffdf8] p-4 shadow-sm">
-          <div className="flex items-center justify-between text-xs font-semibold text-amber-800">
-            <span>Atenção / Atraso</span>
-            <AlertTriangle className="h-4 w-4 text-amber-600" />
-          </div>
-          <p className="mt-2 font-mono text-2xl font-extrabold text-amber-800">
-            {overview ? overview.pendingCount : "—"}
-          </p>
-          <p className="mt-0.5 text-[11px] text-stone-500">
-            {overview?.syncedAt
-              ? `Sync ${new Date(overview.syncedAt).toLocaleTimeString(
-                  "pt-BR",
-                  { hour: "2-digit", minute: "2-digit" }
-                )}`
-              : "Aguardando..."}
-          </p>
-        </div>
+        <KpiCard
+          title="Banco Negativo (Débito)"
+          value={overview ? `${overview.negativeBhCount}` : "—"}
+          unit="pessoas"
+          status={overview && overview.negativeBhCount > 0 ? "warning" : "good"}
+          statusLabel="Horas devidas"
+          icon={<TrendingDown className="h-4 w-4" />}
+          summary={`Soma acumulada: ${formatSignedMinutes(totalNegativeMinutes)} abaixo da jornada contratual.`}
+          helpWhat="Colaboradores com saldo devedor no Banco de Horas (atrasos, saídas antecipadas ou faltas)."
+          helpFormula="Último saldo consolidado fechado no RHiD antes de hoje."
+          helpTarget="Acompanhar semanalmente para evitar acúmulo grande."
+        />
+
+        <KpiCard
+          title="Atenção / Pendências"
+          value={overview ? overview.pendingCount : "—"}
+          unit="pessoas"
+          status={
+            overview && overview.pendingCount >= 5
+              ? "warning"
+              : overview && overview.pendingCount > 0
+                ? "info"
+                : "good"
+          }
+          statusLabel={overview && overview.pendingCount === 0 ? "Tudo certo" : "Revisar"}
+          icon={<AlertTriangle className="h-4 w-4" />}
+          summary={
+            overview?.syncedAt
+              ? `Atraso, falta ou batida ímpar. Atualizado às ${new Date(overview.syncedAt).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })}.`
+              : "Aguardando sincronização com o RHiD..."
+          }
+          helpWhat="Colaboradores que exigem conferência do gestor nesta data."
+          helpFormula="Soma de casos com atraso (>5m), falta no dia fechado ou número ímpar de batidas."
+          helpTarget="Conferir se o colaborador esqueceu de bater saída/volta ou precisa de ajuste no RH."
+        />
       </div>
 
       {/* Barra de Busca, Filtros e Ordenação */}

@@ -38,6 +38,7 @@ import {
   type WorkdeskHistoryResponse,
   type WorkdeskTvLiveResponse,
 } from "@/types/workdesk";
+import { ExecutiveSummaryBanner, KpiCard } from "@/components/KpiCard";
 
 export type TelephonySubView = "live" | "history" | "optimizer" | "forecast";
 
@@ -468,148 +469,171 @@ export function TelephonyMonitorTab({
             </div>
           ) : live ? (
             <>
-              {/* 6 KPIs em Tempo Real */}
-              <section className="grid grid-cols-2 gap-3.5 lg:grid-cols-3 xl:grid-cols-6">
-                {/* 1. Fila Agora */}
-                <div
-                  className={`rounded-2xl border p-4 shadow-sm ${
-                    live.telephony.waiting > 0
-                      ? "border-rose-300 bg-rose-50/70"
-                      : "border-slate-200 bg-white"
-                  }`}
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                      Na Fila Agora
-                    </span>
-                    <PhoneIncoming
-                      className={`h-4 w-4 ${
-                        live.telephony.waiting > 0
-                          ? "text-rose-600"
-                          : "text-emerald-600"
-                      }`}
-                    />
-                  </div>
-                  <div
-                    className={`mt-2 font-mono text-3xl font-extrabold ${
-                      live.telephony.waiting > 0 ? "text-rose-700" : "text-slate-900"
-                    }`}
-                  >
-                    {live.telephony.waiting}
-                  </div>
-                  <p className="mt-1.5 border-t border-black/5 pt-1.5 text-[11px] text-slate-600">
-                    Maior espera:{" "}
-                    <strong className="font-mono">
-                      {formatSecAsMmSs(live.metrics.maxCurrentQueueSeconds)}
-                    </strong>
-                  </p>
-                </div>
+              {/* Leitura Rápida da Central Agora */}
+              <ExecutiveSummaryBanner
+                status={
+                  live.telephony.waiting >= 3 || live.telephony.abandonRate >= 15
+                    ? "critical"
+                    : live.telephony.waiting > 0 || live.telephony.abandonRate >= 10
+                      ? "warning"
+                      : "good"
+                }
+                eyebrow="Leitura Rápida · Central ao Vivo (TV Workdesk)"
+                headline={
+                  live.telephony.waiting === 0
+                    ? `Fila livre agora — ${live.metrics.freeCount} operador(es) disponível(is) e ${live.telephony.talking} em atendimento.`
+                    : `Atenção: ${live.telephony.waiting} cliente(s) esperando na fila agora (maior espera: ${formatSecAsMmSs(live.metrics.maxCurrentQueueSeconds)}).`
+                }
+                description={`Hoje chegaram ${live.telephony.received} ligações: ${live.telephony.answered} foram atendidas e ${live.telephony.abandoned} desistiram (${live.telephony.abandonRate.toFixed(1)}% · meta: até 10%). O tempo médio de conversa está em ${formatSecAsMmSs(live.telephony.averageTalkSeconds)}. Clique no ? de qualquer cartão abaixo para ver a explicação.`}
+                highlights={[
+                  {
+                    label: "Livres agora",
+                    value: `${live.metrics.freeCount}`,
+                    tone: live.metrics.freeCount > 0 ? "good" : "warning",
+                  },
+                  {
+                    label: "Em ligação",
+                    value: `${live.telephony.talking}`,
+                    tone: "neutral",
+                  },
+                  {
+                    label: "Em pausa",
+                    value: `${live.metrics.pausedCount}`,
+                    tone: live.metrics.pausedCount >= 3 ? "warning" : "neutral",
+                  },
+                  {
+                    label: "Desistências hoje",
+                    value: `${live.telephony.abandonRate.toFixed(1)}%`,
+                    tone:
+                      live.telephony.abandonRate >= 15
+                        ? "critical"
+                        : live.telephony.abandonRate >= 10
+                          ? "warning"
+                          : "good",
+                  },
+                ]}
+              />
 
-                {/* 2. Em Ligação Agora */}
-                <div className="rounded-2xl border border-emerald-200 bg-white p-4 shadow-sm">
-                  <div className="flex items-center justify-between">
-                    <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-700">
-                      Em Ligação
-                    </span>
-                    <Headphones className="h-4 w-4 text-emerald-600" />
-                  </div>
-                  <div className="mt-2 font-mono text-3xl font-extrabold text-emerald-700">
-                    {live.telephony.talking}
-                  </div>
-                  <p className="mt-1.5 border-t border-slate-100 pt-1.5 text-[11px] text-slate-600">
-                    Ativas:{" "}
-                    <strong className="font-mono">{live.telephony.active}</strong> ·
-                    Pico fila:{" "}
-                    <strong className="font-mono">{live.metrics.peakQueueToday}</strong>
-                  </p>
-                </div>
+              {/* 6 KPIs em Tempo Real Explicáveis */}
+              <section className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
+                <KpiCard
+                  title="Clientes na Fila"
+                  value={live.telephony.waiting}
+                  unit="esperando"
+                  status={
+                    live.telephony.waiting >= 3
+                      ? "critical"
+                      : live.telephony.waiting > 0
+                        ? "warning"
+                        : "good"
+                  }
+                  statusLabel={
+                    live.telephony.waiting === 0
+                      ? "Fila livre"
+                      : live.telephony.waiting >= 3
+                        ? "Fila cheia"
+                        : "Em espera"
+                  }
+                  icon={<PhoneIncoming className="h-4 w-4" />}
+                  summary={`Maior espera atual: ${formatSecAsMmSs(live.metrics.maxCurrentQueueSeconds)}. Pico de hoje: ${live.metrics.peakQueueToday}.`}
+                  helpWhat="Quantos clientes estão tocando/aguardando atendimento na fila neste exato instante."
+                  helpFormula="Leitura ao vivo do painel da TV Workdesk (atualizada a cada 30s)."
+                  helpTarget="Ideal manter em 0 ou 1 cliente por menos de 1 minuto."
+                />
 
-                {/* 3. Recebidas / Atendidas Hoje */}
-                <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
-                  <div className="flex items-center justify-between">
-                    <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                      Atendidas Hoje
-                    </span>
-                    <PhoneCall className="h-4 w-4 text-navy-900" />
-                  </div>
-                  <div className="mt-2 flex items-baseline gap-1.5">
-                    <span className="font-mono text-3xl font-extrabold text-navy-900">
-                      {live.telephony.answered}
-                    </span>
-                    <span className="font-mono text-xs text-slate-400">
-                      / {live.telephony.received}
-                    </span>
-                  </div>
-                  <p className="mt-1.5 border-t border-slate-100 pt-1.5 text-[11px] text-slate-600">
-                    Recebidas hoje:{" "}
-                    <strong className="font-mono">{live.telephony.received}</strong>
-                  </p>
-                </div>
+                <KpiCard
+                  title="Em Ligação Agora"
+                  value={live.telephony.talking}
+                  unit="chamadas"
+                  status="info"
+                  statusLabel="Atendendo"
+                  icon={<Headphones className="h-4 w-4" />}
+                  summary={`${live.telephony.active} linha(s) ativa(s) no momento (incluindo URA/chamando).`}
+                  helpWhat="Quantidade de operadores falando com clientes ao vivo neste momento."
+                  helpFormula="Total de ramais com status 'em atendimento' na TV Workdesk."
+                  helpTarget="Se a fila subir e poucos estiverem falando, verifique quem está em pausa ou offline."
+                />
 
-                {/* 4. Abandonadas Hoje */}
-                <div className="rounded-2xl border border-rose-200 bg-white p-4 shadow-sm">
-                  <div className="flex items-center justify-between">
-                    <span className="text-[11px] font-bold uppercase tracking-wider text-rose-700">
-                      Abandonadas
-                    </span>
-                    <PhoneMissed className="h-4 w-4 text-rose-600" />
-                  </div>
-                  <div className="mt-2 flex items-baseline gap-2">
-                    <span className="font-mono text-3xl font-extrabold text-rose-700">
-                      {live.telephony.abandonRate.toFixed(1)}%
-                    </span>
-                  </div>
-                  <p className="mt-1.5 border-t border-slate-100 pt-1.5 text-[11px] text-slate-600">
-                    Total hoje:{" "}
-                    <strong className="font-mono text-rose-700">
-                      {live.telephony.abandoned} lig.
-                    </strong>
-                  </p>
-                </div>
+                <KpiCard
+                  title="Ligações Atendidas Hoje"
+                  value={live.telephony.answered}
+                  unit={`/ ${live.telephony.received}`}
+                  status={
+                    live.telephony.received > 0 &&
+                    live.telephony.answered / live.telephony.received >= 0.9
+                      ? "good"
+                      : "info"
+                  }
+                  statusLabel={
+                    live.telephony.received > 0
+                      ? `${Math.round((live.telephony.answered / live.telephony.received) * 100)}% atend.`
+                      : "Sem chamadas"
+                  }
+                  icon={<PhoneCall className="h-4 w-4" />}
+                  progressPct={
+                    live.telephony.received > 0
+                      ? (live.telephony.answered / live.telephony.received) * 100
+                      : 0
+                  }
+                  summary={`De ${live.telephony.received} recebidas hoje, ${live.telephony.answered} falaram com um operador.`}
+                  helpWhat="Taxa de ligações recebidas que foram efetivamente atendidas pela equipe hoje."
+                  helpFormula="(Atendidas hoje ÷ Recebidas hoje) × 100."
+                  helpTarget="Meta saudável: atender 90% ou mais das ligações."
+                />
 
-                {/* 5. TMA & TME Hoje */}
-                <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
-                  <div className="flex items-center justify-between">
-                    <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                      TMA / TME Hoje
-                    </span>
-                    <Clock className="h-4 w-4 text-amber-600" />
-                  </div>
-                  <div className="mt-2 font-mono text-2xl font-extrabold text-slate-900">
-                    {formatSecAsMmSs(live.telephony.averageTalkSeconds)}
-                  </div>
-                  <p className="mt-1.5 border-t border-slate-100 pt-1.5 text-[11px] text-slate-600">
-                    TME fila:{" "}
-                    <strong className="font-mono">
-                      {formatSecAsMmSs(live.telephony.averageQueueSeconds)}
-                    </strong>{" "}
-                    · Alerta {live.telephony.overdueAfterMinutes}m
-                  </p>
-                </div>
+                <KpiCard
+                  title="Desistências Hoje"
+                  value={`${live.telephony.abandonRate.toFixed(1)}%`}
+                  status={
+                    live.telephony.abandonRate >= 15
+                      ? "critical"
+                      : live.telephony.abandonRate >= 10
+                        ? "warning"
+                        : "good"
+                  }
+                  statusLabel={
+                    live.telephony.abandonRate >= 15
+                      ? "Crítico"
+                      : live.telephony.abandonRate >= 10
+                        ? "Atenção"
+                        : "Dentro da meta"
+                  }
+                  icon={<PhoneMissed className="h-4 w-4" />}
+                  summary={`${live.telephony.abandoned} cliente(s) desligaram antes de ser atendidos hoje.`}
+                  helpWhat="Percentual de chamadas que caíram ou foram desligadas pelo cliente enquanto esperava."
+                  helpFormula="(Abandonadas hoje ÷ Recebidas hoje) × 100."
+                  helpTarget="Meta: até 10%. Acima de 15% indica falta de gente no horário."
+                />
 
-                {/* 6. Status Equipe & Tickets */}
-                <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
-                  <div className="flex items-center justify-between">
-                    <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                      Equipe Online
-                    </span>
-                    <Activity className="h-4 w-4 text-sky-600" />
-                  </div>
-                  <div className="mt-2 flex items-baseline gap-2">
-                    <span className="font-mono text-3xl font-extrabold text-sky-700">
-                      {live.metrics.onlineCount}
-                    </span>
-                    <span className="text-xs font-semibold text-amber-700">
-                      ({live.metrics.pausedCount} pausa)
-                    </span>
-                  </div>
-                  <p className="mt-1.5 border-t border-slate-100 pt-1.5 text-[11px] text-slate-600">
-                    Livres:{" "}
-                    <strong className="font-mono">{live.metrics.freeCount}</strong> ·
-                    Offline:{" "}
-                    <strong className="font-mono">{live.metrics.offlineCount}</strong>
-                  </p>
-                </div>
+                <KpiCard
+                  title="Tempo Médio (TMA)"
+                  value={formatSecAsMmSs(live.telephony.averageTalkSeconds)}
+                  status={
+                    live.telephony.averageTalkSeconds >
+                    live.telephony.overdueAfterMinutes * 60
+                      ? "warning"
+                      : "neutral"
+                  }
+                  statusLabel={`Alerta ${live.telephony.overdueAfterMinutes}m`}
+                  icon={<Clock className="h-4 w-4" />}
+                  summary={`Espera média na fila (TME): ${formatSecAsMmSs(live.telephony.averageQueueSeconds)}.`}
+                  helpWhat="TMA é quanto tempo dura uma ligação em média; TME é quanto tempo o cliente espera até ser atendido."
+                  helpFormula="Média acumulada de hoje enviada pela TV Workdesk."
+                  helpTarget="TMA até 10:00 (setor) e TME ideal abaixo de 01:00."
+                />
+
+                <KpiCard
+                  title="Equipe Online"
+                  value={live.metrics.onlineCount}
+                  unit="operadores"
+                  status={live.metrics.freeCount === 0 && live.telephony.waiting > 0 ? "warning" : "good"}
+                  statusLabel={`${live.metrics.freeCount} livre(s)`}
+                  icon={<Activity className="h-4 w-4" />}
+                  summary={`${live.metrics.pausedCount} em pausa agora · ${live.metrics.offlineCount} offline/fora.`}
+                  helpWhat="Quantos operadores estão logados no telefone neste momento, divididos entre livres, falando e em pausa."
+                  helpFormula="Contagem ao vivo dos ramais online na TV Workdesk."
+                  helpTarget="Evitar vários operadores em pausa ao mesmo tempo nos horários de pico."
+                />
               </section>
 
               {/* Grade Ao Vivo dos Operadores + Curva Hora a Hora de Hoje */}

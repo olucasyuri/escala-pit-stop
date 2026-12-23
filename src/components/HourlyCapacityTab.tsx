@@ -11,6 +11,7 @@ import {
 import type { ScheduleOptimizationPlan } from "@/lib/scheduleOptimizer";
 import type { AnalyticsSettings, CallCenterAgent, CallCenterShift } from "@/types/schedule";
 import type { TelephonyAnalyticsResponse } from "@/types/telephony";
+import { KpiCard } from "@/components/KpiCard";
 
 interface HourlyCapacityTabProps {
   weekSummary: WeekAnalyticsSummary;
@@ -106,52 +107,72 @@ export function HourlyCapacityTab({
           </div>
         </div>
 
-        <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
-          <div className="rounded-xl bg-slate-50 p-3">
-            <span className="text-[11px] font-medium text-slate-500">Escalados / Folgas</span>
-            <p className="mt-0.5 font-mono text-lg font-bold text-slate-900">
-              {day.scheduledCount}{" "}
-              <span className="text-xs font-normal text-slate-400">
-                / {day.offCount} folgas
-              </span>
-            </p>
-          </div>
-          <div className="rounded-xl bg-slate-50 p-3">
-            <span className="text-[11px] font-medium text-slate-500">
-              Capacidade Líquida Dia
-            </span>
-            <p className="mt-0.5 font-mono text-lg font-bold text-navy-900">
-              {day.totalNetCalls.toFixed(1)}{" "}
-              <span className="text-xs font-normal text-slate-500">ligações</span>
-            </p>
-          </div>
-          <div className="rounded-xl bg-slate-50 p-3">
-            <span className="text-[11px] font-medium text-slate-500">
-              Impacto Pausas 10-20-10
-            </span>
-            <p className="mt-0.5 font-mono text-lg font-bold text-amber-700">
-              −{day.totalPauseLossCalls.toFixed(1)}{" "}
-              <span className="text-xs font-normal text-slate-500">
-                lig. (bruto: {day.totalGrossCalls.toFixed(0)})
-              </span>
-            </p>
-          </div>
-          <div className="rounded-xl bg-slate-50 p-3">
-            <span className="text-[11px] font-medium text-slate-500">
-              Saldo vs Meta do Dia
-            </span>
-            <p
-              className={`mt-0.5 font-mono text-lg font-bold ${
-                day.totalBalanceCalls >= 0 ? "text-emerald-600" : "text-rose-600"
-              }`}
-            >
-              {day.totalBalanceCalls >= 0 ? "+" : ""}
-              {day.totalBalanceCalls.toFixed(1)}{" "}
-              <span className="text-xs font-normal text-slate-500">
-                (meta: {day.totalDemandCalls})
-              </span>
-            </p>
-          </div>
+        <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <KpiCard
+            title="Escalados no Dia"
+            value={day.scheduledCount}
+            unit={`(${day.offCount} folgas)`}
+            status="info"
+            statusLabel="Equipe do dia"
+            summary="Total de operadores com turno ativo neste dia da semana."
+            helpWhat="Quantas pessoas estão escaladas para trabalhar (sem contar folga 5×2, férias ou atestado)."
+            helpFormula="Contagem de operadores ativos com turno nesta data."
+            helpTarget="Nos sábados, manter pelo menos 7 operadores escalados."
+          />
+
+          <KpiCard
+            title="Capacidade Líquida"
+            value={day.totalNetCalls.toFixed(0)}
+            unit="ligações"
+            status="neutral"
+            statusLabel="Já sem pausas"
+            summary={`Capacidade bruta sem descontar pausas seria ${day.totalGrossCalls.toFixed(0)} ligações.`}
+            helpWhat="Quantidade realista de ligações que a escala suporta no dia depois de descontar pausas e ocupação."
+            helpFormula="Soma da capacidade hora a hora descontando pausas 10-20-10."
+            helpTarget="Deve superar a demanda esperada de ligações do dia."
+          />
+
+          <KpiCard
+            title="Custo das Pausas 10-20-10"
+            value={`−${day.totalPauseLossCalls.toFixed(0)}`}
+            unit="ligações"
+            status="warning"
+            statusLabel="NR-17 obrigatórias"
+            summary="Volume de atendimento reservado para as pausas regulamentares do dia."
+            helpWhat="Mostra quantas ligações deixam de ser atendidas durante os 40 min de pausa de cada operador."
+            helpFormula="Capacidade Bruta − Capacidade Líquida."
+            helpTarget="Não remover pausas — distribua fora dos picos (08h, 09h, 15h e 16h)."
+          />
+
+          <KpiCard
+            title="Saldo vs Meta do Dia"
+            value={`${day.totalBalanceCalls >= 0 ? "+" : ""}${day.totalBalanceCalls.toFixed(0)}`}
+            unit="ligações"
+            status={
+              day.totalBalanceCalls >= 20
+                ? "good"
+                : day.totalBalanceCalls >= 0
+                  ? "info"
+                  : "critical"
+            }
+            statusLabel={
+              day.totalBalanceCalls >= 0 ? "Folga de escala" : "Déficit"
+            }
+            progressPct={
+              day.totalDemandCalls > 0
+                ? (day.totalNetCalls / day.totalDemandCalls) * 100
+                : 100
+            }
+            progressLabel={`Meta configurada: ${day.totalDemandCalls} lig./dia`}
+            summary={
+              day.totalBalanceCalls >= 0
+                ? "Sua escala atual comporta a meta do dia com segurança."
+                : "A escala está abaixo da meta esperada — vale ajustar entradas ou pausas."
+            }
+            helpWhat="Diferença entre o que a equipe consegue atender hoje e o volume esperado de chamadas."
+            helpFormula="Capacidade Líquida do Dia − Meta (Demanda) do Dia."
+            helpTarget="Saldo ≥ 0 (verde)."
+          />
         </div>
       </div>
 
