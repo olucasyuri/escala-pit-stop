@@ -31,6 +31,7 @@ export interface SameDayRechamadoClient {
   cityUf: string;
   entriesCount: number;
   tvCallsToday: number;
+  tvTicketsToday: number;
   openOcsCount: number;
   inLiveCallNow: boolean;
   inLiveChatNow: boolean;
@@ -64,4 +65,53 @@ export interface RechamadosMonitorResponse {
   };
   clients: SameDayRechamadoClient[];
   warning?: string | null;
+}
+
+export type RechamadoTratativaStatus =
+  | "pendente"
+  | "em_andamento"
+  | "escalonado"
+  | "aguardando_cliente"
+  | "resolvido";
+
+export interface RechamadoTratativa {
+  id: string;
+  snapshotDate: string;
+  clientKey: string;
+  clientId: string | null;
+  clientName: string;
+  cityUf: string | null;
+  entriesCount: number;
+  tvCallsToday: number;
+  tvTicketsToday: number;
+  channels: RechamadoChannel[];
+  currentHandler: string | null;
+  primaryReason: string | null;
+  problemSummary: string | null;
+  status: RechamadoTratativaStatus;
+  responsibleName: string;
+  actionTags: string[];
+  actionTaken: string;
+  resolutionNote: string | null;
+  createdBy: string;
+  updatedBy: string;
+  discordNotifiedAt: string | null;
+  discordNotifiedTargets: string[];
+  discordLastError: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RechamadoActionRecipient {
+  name: string;
+  role: string;
+  discordUserId: string;
+}
+
+export interface RechamadoTratativasResponse {
+  dateIso: string;
+  tratativas: RechamadoTratativa[];
+  discordRecipients: RechamadoActionRecipient[];
+  discordChannelId: string;
+  hasBotToken: boolean;
 }

@@ -1,0 +1,547 @@
+import { NextRequest, NextResponse } from "next/server";
+import { unstable_noStore as noStore } from "next/cache";
+import { getServerSessionUser } from "@/lib/authSession";
+import { createNoStoreSupabaseClient } from "@/lib/supabase";
+import { getSaoPauloTodayIso } from "@/lib/rhidClient";
+import {
+  loadDiscordConfig,
+  normalizeRechamadoActionRecipients,
+  sendRechamadoActionTestToDiscord,
+  sendRechamadoActionToDiscord,
+} from "@/lib/discordVoldemort";
+import type {
+  RechamadoChannel,
+  RechamadoTratativa,
+  RechamadoTratativaStatus,
+  RechamadoTratativasResponse,
+} from "@/types/rechamados";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+export const fetchCache = "force-no-store";
+export const preferredRegion = "gru1";
+export const maxDuration = 30;
+
+interface RawTratativaRow {
+  id: string;
+  snapshot_date: string;
+  client_key: string;
+  client_id: string | null;
+  client_name: string;
+  city_uf: string | null;
+  entries_count: number;
+  tv_calls_today: number;
+  tv_tickets_today: number;
+  channels: unknown;
+  current_handler: string | null;
+  primary_reason: string | null;
+  problem_summary: string | null;
+  status: string;
+  responsible_name: string;
+  action_tags: unknown;
+  action_taken: string;
+  resolution_note: string | null;
+  created_by: string;
+  updated_by: string;
+  discord_notified_at: string | null;
+  discord_notified_targets: unknown;
+  discord_last_error: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+const VALID_STATUSES = new Set<RechamadoTratativaStatus>([
+  "pendente",
+  "em_andamento",
+  "escalonado",
+  "aguardando_cliente",
+  "resolvido",
+]);
+
+const VALID_CHANNELS = new Set<RechamadoChannel>([
+  "PITSTOP",
+  "CHAT",
+  "ESPECIALISTA",
+  "TV_LIVE",
+]);
+
+function normalizeStatus(raw: unknown): RechamadoTratativaStatus {
+  const s = String(raw || "").trim() as RechamadoTratativaStatus;
+  return VALID_STATUSES.has(s) ? s : "em_andamento";
+}
+
+function normalizeChannels(raw: unknown): RechamadoChannel[] {
+  if (!Array.isArray(raw)) return [];
+  return Array.from(
+    new Set(
+      raw
+        .map((c) => String(c || "").trim().toUpperCase() as RechamadoChannel)
+        .filter((c) => VALID_CHANNELS.has(c))
+    )
+  );
+}
+
+function normalizeStringArray(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return Array.from(
+    new Set(
+      raw
+        .map((item) => String(item || "").trim())
+        .filter(Boolean)
+    )
+  );
+}
+
+function slugClientKey(name: string): string {
+  const norm = String(name || "")
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9]/g, "")
+    .trim();
+  return `manual:${norm || Date.now()}`;
+}
+
+function mapRow(row: RawTratativaRow): RechamadoTratativa {
+  return {
+    id: row.id,
+    snapshotDate: String(row.snapshot_date).slice(0, 10),
+    clientKey: row.client_key,
+    clientId: row.client_id,
+    clientName: row.client_name,
+    cityUf: row.city_uf,
+    entriesCount: Number(row.entries_count ?? 2),
+    tvCallsToday: Number(row.tv_calls_today ?? 0),
+    tvTicketsToday: Number(row.tv_tickets_today ?? 0),
+    channels: normalizeChannels(row.channels),
+    currentHandler: row.current_handler,
+    primaryReason: row.primary_reason,
+    problemSummary: row.problem_summary,
+    status: normalizeStatus(row.status),
+    responsibleName: row.responsible_name,
+    actionTags: normalizeStringArray(row.action_tags),
+    actionTaken: row.action_taken,
+    resolutionNote: row.resolution_note,
+    createdBy: row.created_by,
+    updatedBy: row.updated_by,
+    discordNotifiedAt: row.discord_notified_at,
+    discordNotifiedTargets: normalizeStringArray(row.discord_notified_targets),
+    discordLastError: row.discord_last_error,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+export async function GET(request: NextRequest) {
+  noStore();
+  const user = getServerSessionUser();
+  if (!user) {
+    return NextResponse.json({ error: "Não autenticado." }, { status: 401 });
+  }
+  const supabase = createNoStoreSupabaseClient();
+  if (!supabase) {
+    return NextResponse.json({ error: "Supabase não configurado." }, { status: 500 });
+  }
+
+  try {
+    const rawDate = request.nextUrl.searchParams.get("date");
+    const dateIso =
+      rawDate && /^\d{4}-\d{2}-\d{2}$/.test(rawDate)
+        ? rawDate
+        : getSaoPauloTodayIso();
+
+    const [rowsRes, cfg] = await Promise.all([
+      supabase
+        .from("rechamado_tratativas")
+        .select("*")
+        .eq("snapshot_date", dateIso)
+        .order("updated_at", { ascending: false }),
+      loadDiscordConfig(supabase),
+    ]);
+
+    if (rowsRes.error) {
+      return NextResponse.json({ error: rowsRes.error.message }, { status: 500 });
+    }
+
+    const payload: RechamadoTratativasResponse = {
+      dateIso,
+      tratativas: ((rowsRes.data || []) as RawTratativaRow[]).map(mapRow),
+      discordRecipients: cfg.rechamadoActionRecipients,
+      discordChannelId: cfg.rechamadoActionChannelId,
+      hasBotToken: Boolean(cfg.botToken),
+    };
+
+    return NextResponse.json(payload, {
+      status: 200,
+      headers: { "Cache-Control": "no-store" },
+    });
+  } catch (err) {
+    return NextResponse.json(
+      {
+        error:
+          err instanceof Error
+            ? err.message
+            : "Erro ao carregar tratativas de rechamados.",
+      },
+      { status: 500 }
+    );
+  }
+}
+
+export async function POST(request: NextRequest) {
+  noStore();
+  const user = getServerSessionUser();
+  if (!user) {
+    return NextResponse.json({ error: "Não autenticado." }, { status: 401 });
+  }
+  const supabase = createNoStoreSupabaseClient();
+  if (!supabase) {
+    return NextResponse.json({ error: "Supabase não configurado." }, { status: 500 });
+  }
+
+  try {
+    const body = (await request.json()) as {
+      action?: "save" | "resend_discord" | "test_recipients";
+      id?: string;
+      snapshotDate?: string;
+      clientKey?: string;
+      clientId?: string | null;
+      clientName?: string;
+      cityUf?: string | null;
+      entriesCount?: number;
+      tvCallsToday?: number;
+      tvTicketsToday?: number;
+      channels?: RechamadoChannel[];
+      currentHandler?: string | null;
+      primaryReason?: string | null;
+      problemSummary?: string | null;
+      status?: RechamadoTratativaStatus;
+      responsibleName?: string;
+      actionTags?: string[];
+      actionTaken?: string;
+      resolutionNote?: string | null;
+      notifyDiscord?: boolean;
+    };
+
+    // Teste de envio para Yuri & Diretor
+    if (body.action === "test_recipients") {
+      if (!user.isAdmin) {
+        return NextResponse.json(
+          { error: "Apenas administradores podem testar os destinatários." },
+          { status: 403 }
+        );
+      }
+      const discord = await sendRechamadoActionTestToDiscord(
+        supabase,
+        user.displayName
+      );
+      if (!discord.sent) {
+        return NextResponse.json(
+          { error: discord.error || "Falha ao enviar teste no Discord." },
+          { status: 400 }
+        );
+      }
+      return NextResponse.json({ ok: true, discord });
+    }
+
+    // Reenvio rápido de uma tratativa existente
+    if (body.action === "resend_discord") {
+      const targetId = String(body.id || "").trim();
+      if (!targetId) {
+        return NextResponse.json(
+          { error: "ID da tratativa não informado." },
+          { status: 400 }
+        );
+      }
+      const fetchRes = await supabase
+        .from("rechamado_tratativas")
+        .select("*")
+        .eq("id", targetId)
+        .maybeSingle();
+      if (fetchRes.error || !fetchRes.data) {
+        return NextResponse.json(
+          { error: fetchRes.error?.message || "Tratativa não encontrada." },
+          { status: 404 }
+        );
+      }
+      const current = mapRow(fetchRes.data as RawTratativaRow);
+      const discord = await sendRechamadoActionToDiscord(supabase, current, {
+        isUpdate: true,
+      });
+
+      const metaUpdate: Record<string, unknown> = {
+        discord_last_error: discord.error,
+        updated_at: new Date().toISOString(),
+      };
+      if (discord.sent) {
+        metaUpdate.discord_notified_at = new Date().toISOString();
+        metaUpdate.discord_notified_targets = discord.targets;
+      }
+
+      const updRes = await supabase
+        .from("rechamado_tratativas")
+        .update(metaUpdate)
+        .eq("id", targetId)
+        .select("*")
+        .single();
+
+      return NextResponse.json({
+        ok: true,
+        tratativa: updRes.data
+          ? mapRow(updRes.data as RawTratativaRow)
+          : current,
+        discord,
+      });
+    }
+
+    // Salvar / atualizar tratativa
+    const clientName = String(body.clientName || "").trim();
+    const actionTaken = String(body.actionTaken || "").trim();
+    if (!clientName) {
+      return NextResponse.json(
+        { error: "Informe o nome do cliente." },
+        { status: 400 }
+      );
+    }
+    if (!actionTaken) {
+      return NextResponse.json(
+        { error: "Descreva qual ação foi tomada pelo Control Desk." },
+        { status: 400 }
+      );
+    }
+
+    const snapshotDate =
+      body.snapshotDate && /^\d{4}-\d{2}-\d{2}$/.test(body.snapshotDate)
+        ? body.snapshotDate
+        : getSaoPauloTodayIso();
+    const clientKey =
+      body.clientKey && body.clientKey.trim()
+        ? body.clientKey.trim()
+        : slugClientKey(clientName);
+
+    const existingRes = await supabase
+      .from("rechamado_tratativas")
+      .select("id, created_by, discord_notified_at, discord_notified_targets")
+      .eq("snapshot_date", snapshotDate)
+      .eq("client_key", clientKey)
+      .maybeSingle();
+
+    const existing = existingRes.data as {
+      id: string;
+      created_by: string;
+      discord_notified_at: string | null;
+      discord_notified_targets: unknown;
+    } | null;
+
+    const isUpdate = Boolean(existing);
+    const nowIso = new Date().toISOString();
+    const responsibleName =
+      String(body.responsibleName || "").trim() || user.displayName;
+
+    const upsertPayload = {
+      snapshot_date: snapshotDate,
+      client_key: clientKey,
+      client_id: body.clientId ? String(body.clientId).trim() : null,
+      client_name: clientName,
+      city_uf: body.cityUf ? String(body.cityUf).trim() : null,
+      entries_count: Math.max(1, Number(body.entriesCount ?? 2)),
+      tv_calls_today: Math.max(0, Number(body.tvCallsToday ?? 0)),
+      tv_tickets_today: Math.max(0, Number(body.tvTicketsToday ?? 0)),
+      channels: normalizeChannels(body.channels),
+      current_handler: body.currentHandler
+        ? String(body.currentHandler).trim()
+        : null,
+      primary_reason: body.primaryReason
+        ? String(body.primaryReason).trim()
+        : null,
+      problem_summary: body.problemSummary
+        ? String(body.problemSummary).trim()
+        : null,
+      status: normalizeStatus(body.status),
+      responsible_name: responsibleName,
+      action_tags: normalizeStringArray(body.actionTags),
+      action_taken: actionTaken,
+      resolution_note: body.resolutionNote
+        ? String(body.resolutionNote).trim()
+        : null,
+      created_by: existing?.created_by || user.displayName,
+      updated_by: user.displayName,
+      updated_at: nowIso,
+    };
+
+    const saveRes = await supabase
+      .from("rechamado_tratativas")
+      .upsert(upsertPayload, { onConflict: "snapshot_date,client_key" })
+      .select("*")
+      .single();
+
+    if (saveRes.error || !saveRes.data) {
+      return NextResponse.json(
+        { error: saveRes.error?.message || "Erro ao salvar tratativa." },
+        { status: 500 }
+      );
+    }
+
+    let savedTratativa = mapRow(saveRes.data as RawTratativaRow);
+    let discord: { sent: boolean; targets: string[]; error: string | null } | null =
+      null;
+
+    if (body.notifyDiscord !== false) {
+      discord = await sendRechamadoActionToDiscord(supabase, savedTratativa, {
+        isUpdate,
+      });
+      const metaUpdate: Record<string, unknown> = {
+        discord_last_error: discord.error,
+      };
+      if (discord.sent) {
+        metaUpdate.discord_notified_at = new Date().toISOString();
+        metaUpdate.discord_notified_targets = discord.targets;
+      }
+      const metaRes = await supabase
+        .from("rechamado_tratativas")
+        .update(metaUpdate)
+        .eq("id", savedTratativa.id)
+        .select("*")
+        .single();
+      if (metaRes.data) {
+        savedTratativa = mapRow(metaRes.data as RawTratativaRow);
+      }
+    }
+
+    return NextResponse.json({
+      ok: true,
+      tratativa: savedTratativa,
+      discord,
+    });
+  } catch (err) {
+    return NextResponse.json(
+      {
+        error:
+          err instanceof Error ? err.message : "Erro ao processar tratativa.",
+      },
+      { status: 500 }
+    );
+  }
+}
+
+export async function PATCH(request: NextRequest) {
+  noStore();
+  const user = getServerSessionUser();
+  if (!user) {
+    return NextResponse.json({ error: "Não autenticado." }, { status: 401 });
+  }
+  if (!user.isAdmin) {
+    return NextResponse.json(
+      { error: "Apenas administradores podem configurar os destinatários." },
+      { status: 403 }
+    );
+  }
+  const supabase = createNoStoreSupabaseClient();
+  if (!supabase) {
+    return NextResponse.json({ error: "Supabase não configurado." }, { status: 500 });
+  }
+
+  try {
+    const body = (await request.json()) as {
+      discordRecipients?: unknown;
+      discordChannelId?: string;
+    };
+    const recipients = normalizeRechamadoActionRecipients(body.discordRecipients);
+    const channelId = (body.discordChannelId || "").trim() || null;
+
+    const upRes = await supabase
+      .from("discord_bot_config")
+      .update({
+        rechamado_action_recipients: recipients,
+        rechamado_action_channel_id: channelId,
+        updated_at: new Date().toISOString(),
+      })
+      .eq("id", "default");
+
+    if (upRes.error) {
+      return NextResponse.json({ error: upRes.error.message }, { status: 500 });
+    }
+
+    return NextResponse.json({
+      ok: true,
+      discordRecipients: recipients,
+      discordChannelId: channelId || "",
+    });
+  } catch (err) {
+    return NextResponse.json(
+      {
+        error:
+          err instanceof Error
+            ? err.message
+            : "Erro ao salvar destinatários Discord.",
+      },
+      { status: 500 }
+    );
+  }
+}
+
+export async function DELETE(request: NextRequest) {
+  noStore();
+  const user = getServerSessionUser();
+  if (!user) {
+    return NextResponse.json({ error: "Não autenticado." }, { status: 401 });
+  }
+  const supabase = createNoStoreSupabaseClient();
+  if (!supabase) {
+    return NextResponse.json({ error: "Supabase não configurado." }, { status: 500 });
+  }
+
+  const id = (request.nextUrl.searchParams.get("id") || "").trim();
+  if (!id) {
+    return NextResponse.json({ error: "ID não informado." }, { status: 400 });
+  }
+
+  try {
+    const fetchRes = await supabase
+      .from("rechamado_tratativas")
+      .select("id, created_by, responsible_name")
+      .eq("id", id)
+      .maybeSingle();
+
+    if (fetchRes.error || !fetchRes.data) {
+      return NextResponse.json(
+        { error: "Tratativa não encontrada." },
+        { status: 404 }
+      );
+    }
+    const row = fetchRes.data as {
+      id: string;
+      created_by: string;
+      responsible_name: string;
+    };
+    const isAuthor =
+      row.created_by.toLowerCase() === user.displayName.toLowerCase() ||
+      row.responsible_name.toLowerCase() === user.displayName.toLowerCase();
+
+    if (!user.isAdmin && !isAuthor) {
+      return NextResponse.json(
+        { error: "Sem permissão para excluir esta tratativa." },
+        { status: 403 }
+      );
+    }
+
+    const delRes = await supabase
+      .from("rechamado_tratativas")
+      .delete()
+      .eq("id", id);
+
+    if (delRes.error) {
+      return NextResponse.json({ error: delRes.error.message }, { status: 500 });
+    }
+
+    return NextResponse.json({ ok: true });
+  } catch (err) {
+    return NextResponse.json(
+      {
+        error:
+          err instanceof Error ? err.message : "Erro ao excluir tratativa.",
+      },
+      { status: 500 }
+    );
+  }
+}

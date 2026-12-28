@@ -356,6 +356,7 @@ export async function buildSameDayRechamadosReport(
     cityUf: string;
     entries: RechamadoEntryItem[];
     tvCallsToday: number;
+    tvTicketsToday: number;
     liveOperators: RechamadoLiveOperator[];
   }
 
@@ -387,6 +388,7 @@ export async function buildSameDayRechamadosReport(
         cityUf,
         entries: [],
         tvCallsToday: 0,
+        tvTicketsToday: 0,
         liveOperators: [],
       };
       buckets.set(cKey, bucket);
@@ -435,7 +437,9 @@ export async function buildSameDayRechamadosReport(
     }
 
     let bucket = targetKey ? buckets.get(targetKey) : undefined;
-    const tvCalls = Math.max(Number(req.callsToday ?? 0), Number(req.count ?? 0));
+    const tvPhoneCalls = Number(req.callsToday ?? 0);
+    const tvTickets = Number(req.count ?? 0);
+    const tvCalls = Math.max(tvPhoneCalls, tvTickets);
     const hasLiveOps = Array.isArray(req.activeOperators) && req.activeOperators.length > 0;
 
     if (!bucket && (tvCalls >= 2 || hasLiveOps)) {
@@ -447,7 +451,8 @@ export async function buildSameDayRechamadosReport(
         nameKey: reqNorm,
         cityUf: "",
         entries: [],
-        tvCallsToday: tvCalls,
+        tvCallsToday: tvPhoneCalls,
+        tvTicketsToday: tvTickets,
         liveOperators: [],
       };
       buckets.set(ck, bucket);
@@ -455,7 +460,8 @@ export async function buildSameDayRechamadosReport(
     }
 
     if (bucket) {
-      bucket.tvCallsToday = Math.max(bucket.tvCallsToday, tvCalls);
+      bucket.tvCallsToday = Math.max(bucket.tvCallsToday, tvPhoneCalls);
+      bucket.tvTicketsToday = Math.max(bucket.tvTicketsToday, tvTickets);
       if (hasLiveOps) {
         for (const op of req.activeOperators) {
           bucket.liveOperators.push({
@@ -488,7 +494,11 @@ export async function buildSameDayRechamadosReport(
 
   const clients: SameDayRechamadoClient[] = [];
   for (const bucket of Array.from(buckets.values())) {
-    const entriesCount = Math.max(bucket.entries.length, bucket.tvCallsToday);
+    const entriesCount = Math.max(
+      bucket.entries.length,
+      bucket.tvCallsToday,
+      bucket.tvTicketsToday
+    );
     if (entriesCount < 2) continue;
 
     const channels = Array.from(
@@ -583,6 +593,7 @@ export async function buildSameDayRechamadosReport(
       cityUf: bucket.cityUf,
       entriesCount,
       tvCallsToday: bucket.tvCallsToday,
+      tvTicketsToday: bucket.tvTicketsToday,
       openOcsCount,
       inLiveCallNow,
       inLiveChatNow,

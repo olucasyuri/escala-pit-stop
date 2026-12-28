@@ -21,9 +21,15 @@ import {
   type DiscordDeliveryMode,
   type DiscordManagerLink,
   type DiscordOperatorLink,
+  type DiscordRechamadoActionRecipient,
   type DiscordRoutableAlertType,
   type WatchlistOperatorDossier,
 } from "@/types/discord";
+import type {
+  RechamadoChannel,
+  RechamadoTratativa,
+  RechamadoTratativaStatus,
+} from "@/types/rechamados";
 import {
   WORKDESK_TV_PUBLIC_URL,
   type WorkdeskLiveSnapshot,
@@ -37,6 +43,7 @@ const COLORS: Record<DiscordAlertType | "emerald", number> = {
   talk_9m: 0xdc2626, // vermelho crítico (9+ min)
   queue: 0xd97706, // âmbar (fila)
   rechamado: 0x7c3aed, // roxo (rechamado em linha)
+  rechamado_action: 0x059669, // esmeralda (tratativa control desk -> diretoria)
   pause_overrun: 0xe11d48, // rosa-crimson (estouro de pausa)
   pause_audit: 0x059669, // verde Sonserina
   shift_late: 0xeab308, // âmbar-ouro (atraso na entrada)
@@ -88,6 +95,8 @@ export interface DiscordBotConfigInternal {
   watchlistRecipientIds: string[];
   watchlistReportTimes: string[];
   watchlistRealtimePauses: boolean;
+  rechamadoActionRecipients: DiscordRechamadoActionRecipient[];
+  rechamadoActionChannelId: string;
   updatedAt: string | null;
 }
 
@@ -129,6 +138,8 @@ interface RawConfigRow {
   watchlist_recipient_ids?: unknown;
   watchlist_report_times?: unknown;
   watchlist_realtime_pauses?: boolean | null;
+  rechamado_action_recipients?: unknown;
+  rechamado_action_channel_id?: string | null;
   updated_at: string | null;
 }
 
@@ -246,6 +257,27 @@ export function normalizeDiscordManagerList(raw: unknown): DiscordManagerLink[] 
   return out;
 }
 
+export function normalizeRechamadoActionRecipients(
+  raw: unknown
+): DiscordRechamadoActionRecipient[] {
+  if (!Array.isArray(raw)) return [];
+  const out: DiscordRechamadoActionRecipient[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const obj = item as Record<string, unknown>;
+    const name = String(obj.name || "").trim();
+    const role = String(obj.role || "").trim();
+    const discordUserId = String(obj.discordUserId || "").trim();
+    if (!name && !discordUserId) continue;
+    out.push({
+      name: name || "Destinatário",
+      role: role || "Gestão",
+      discordUserId,
+    });
+  }
+  return out;
+}
+
 export async function loadDiscordConfig(
   supabase: SupabaseClient
 ): Promise<DiscordBotConfigInternal> {
@@ -338,6 +370,10 @@ export async function loadDiscordConfig(
     watchlistRecipientIds,
     watchlistReportTimes,
     watchlistRealtimePauses: Boolean(row?.watchlist_realtime_pauses ?? false),
+    rechamadoActionRecipients: normalizeRechamadoActionRecipients(
+      row?.rechamado_action_recipients
+    ),
+    rechamadoActionChannelId: (row?.rechamado_action_channel_id || "").trim(),
     updatedAt: row?.updated_at ?? null,
   };
 }
@@ -384,6 +420,8 @@ export function toPublicDiscordConfig(
     watchlistRecipientIds: cfg.watchlistRecipientIds,
     watchlistReportTimes: cfg.watchlistReportTimes,
     watchlistRealtimePauses: cfg.watchlistRealtimePauses,
+    rechamadoActionRecipients: cfg.rechamadoActionRecipients,
+    rechamadoActionChannelId: cfg.rechamadoActionChannelId,
     updatedAt: cfg.updatedAt,
   };
 }
@@ -3001,6 +3039,295 @@ export async function sendWeeklyLatenessReportToDiscord(
     embed,
     skipDedup: Boolean(options.manual),
   });
+}
+
+const TRATATIVA_STATUS_META: Record<
+  RechamadoTratativaStatus,
+  { emoji: string; label: string; color: number }
+> = {
+  resolvido: { emoji: "✅", label: "Resolvido", color: 0x059669 },
+  escalonado: { emoji: "🚀", label: "Escalonado N2 / Dev", color: 0x7c3aed },
+  em_andamento: { emoji: "🛠️", label: "Em Andamento", color: 0x0284c7 },
+  aguardando_cliente: {
+    emoji: "⏳",
+    label: "Aguardando Cliente",
+    color: 0xd97706,
+  },
+  pendente: { emoji: "📌", label: "Pendente", color: 0xe11d48 },
+};
+
+function formatChannelLabelPt(ch: RechamadoChannel | string): string {
+  const up = String(ch || "").toUpperCase();
+  if (up === "CHAT") return "Chat";
+  if (up === "ESPECIALISTA") return "Especialista";
+  if (up === "TV_LIVE") return "Telefone";
+  return "PITSTOP";
+}
+
+function buildRechamadoTargetList(cfg: DiscordBotConfigInternal): {
+  dmRecipients: DiscordRechamadoActionRecipient[];
+  channelId: string;
+} {
+  const validConfigured = cfg.rechamadoActionRecipients.filter((r) =>
+    isValidSnowflake(r.discordUserId)
+  );
+  let dmRecipients = validConfigured;
+
+  if (dmRecipients.length === 0) {
+    const fallbackManager = cfg.managerDiscordIds.find((m) =>
+      isValidSnowflake(m.discordUserId)
+    );
+    if (fallbackManager) {
+      dmRecipients = [
+        {
+          name: fallbackManager.name || "Gestor",
+          role: "Gestor",
+          discordUserId: fallbackManager.discordUserId.trim(),
+        },
+      ];
+    }
+  }
+
+  const channelId = isValidSnowflake(cfg.rechamadoActionChannelId)
+    ? cfg.rechamadoActionChannelId.trim()
+    : "";
+  return { dmRecipients, channelId };
+}
+
+export async function sendRechamadoActionToDiscord(
+  supabase: SupabaseClient,
+  tratativa: RechamadoTratativa,
+  options: { isUpdate?: boolean } = {}
+): Promise<{ sent: boolean; targets: string[]; error: string | null }> {
+  const cfg = await loadDiscordConfig(supabase);
+  const { dmRecipients, channelId } = buildRechamadoTargetList(cfg);
+  const canDm = Boolean(cfg.botToken) && dmRecipients.length > 0;
+  const canChannel = Boolean(cfg.botToken) && Boolean(channelId);
+
+  if (!canDm && !canChannel) {
+    return {
+      sent: false,
+      targets: [],
+      error: !cfg.botToken
+        ? "Bot Token do Lord Voldemort não configurado."
+        : "Nenhum destinatário (Yuri / Diretor) com Discord User ID válido configurado.",
+    };
+  }
+
+  const meta =
+    TRATATIVA_STATUS_META[tratativa.status] ||
+    TRATATIVA_STATUS_META.em_andamento;
+  const clock = getBrtClockInfo();
+  const isUpdate = Boolean(options.isUpdate);
+
+  const countParts: string[] = [];
+  if (tratativa.tvCallsToday > 0) {
+    countParts.push(`${tratativa.tvCallsToday} lig.`);
+  }
+  if (tratativa.tvTicketsToday > 0) {
+    countParts.push(`${tratativa.tvTicketsToday} cham./chat`);
+  }
+  const breakdownStr =
+    countParts.length > 0 ? ` (${countParts.join(" · ")})` : "";
+
+  const channelsStr =
+    tratativa.channels && tratativa.channels.length > 0
+      ? Array.from(new Set(tratativa.channels.map(formatChannelLabelPt))).join(
+          " + "
+        )
+      : "—";
+
+  const tagsLine =
+    tratativa.actionTags && tratativa.actionTags.length > 0
+      ? tratativa.actionTags.map((t) => `\`${t}\``).join(" · ") + "\n"
+      : "";
+
+  const actionValue = `${tagsLine}${tratativa.actionTaken || "—"}`.slice(
+    0,
+    1000
+  );
+
+  const fields: DiscordEmbedField[] = [
+    {
+      name: "Status",
+      value: `${meta.emoji} **${meta.label}**`,
+      inline: true,
+    },
+    {
+      name: "Control Desk",
+      value: `**${tratativa.responsibleName}**`,
+      inline: true,
+    },
+    {
+      name: "Canais",
+      value: channelsStr,
+      inline: true,
+    },
+    {
+      name: "Motivo do Rechamado",
+      value: (tratativa.primaryReason || "Não informado").slice(0, 400),
+      inline: false,
+    },
+    {
+      name: "Ação Tomada pelo Control Desk",
+      value: actionValue,
+      inline: false,
+    },
+  ];
+
+  if (tratativa.resolutionNote && tratativa.resolutionNote.trim()) {
+    fields.push({
+      name: "Resultado / Próximo Passo",
+      value: tratativa.resolutionNote.trim().slice(0, 600),
+      inline: false,
+    });
+  }
+
+  const rawTitle = `${meta.emoji} ${isUpdate ? "ATUALIZAÇÃO DE " : ""}TRATATIVA DE RECHAMADO — ${tratativa.clientName}`;
+  const title = rawTitle.length > 250 ? `${rawTitle.slice(0, 247)}...` : rawTitle;
+  const brDate = formatBrDate(tratativa.snapshotDate).slice(0, 5);
+
+  const embed: DiscordEmbed = {
+    title,
+    description: [
+      `Cliente com **${tratativa.entriesCount}× contatos hoje**${breakdownStr} · Atendente: **${tratativa.currentHandler || "—"}**`,
+      tratativa.cityUf ? `📍 ${tratativa.cityUf}` : "",
+    ]
+      .filter(Boolean)
+      .join("\n"),
+    color: meta.color,
+    fields,
+    footer: {
+      text: `Lord Voldemort · Control Desk → Diretoria · ${brDate} ${clock.timeHHMM} BRT 🐍`,
+    },
+    timestamp: new Date().toISOString(),
+  };
+
+  const buttons: Array<{ type: 1; components: DiscordButton[] }> = [
+    {
+      type: 1,
+      components: [
+        {
+          type: 2,
+          style: 5,
+          label: "📺 TV ao Vivo",
+          url: WORKDESK_TV_PUBLIC_URL,
+        },
+        {
+          type: 2,
+          style: 5,
+          label: "🗺️ Abrir Rechamados",
+          url: MAPA_DO_MAROTO_URL,
+        },
+      ],
+    },
+  ];
+
+  const deliveredTargets: string[] = [];
+  const errors: string[] = [];
+  let lastMessageId: string | null = null;
+  const seenDmIds = new Set<string>();
+
+  if (cfg.botToken) {
+    for (const rec of dmRecipients) {
+      const uid = rec.discordUserId.trim();
+      if (seenDmIds.has(uid)) continue;
+      seenDmIds.add(uid);
+      const dm = await openDiscordDmChannel(cfg.botToken, uid);
+      if (!dm.ok || !dm.channelId) {
+        errors.push(`${rec.name}: ${dm.error || "Erro ao abrir DM"}`);
+        continue;
+      }
+      const sendRes = await postToDiscordBotChannel({
+        botToken: cfg.botToken,
+        targetChannelId: dm.channelId,
+        embed,
+        buttons,
+      });
+      if (sendRes.ok) {
+        deliveredTargets.push(rec.name || uid);
+        lastMessageId = sendRes.messageId;
+      } else {
+        errors.push(`${rec.name}: ${sendRes.error || "Falha ao enviar DM"}`);
+      }
+    }
+
+    if (channelId) {
+      const chRes = await postToDiscordBotChannel({
+        botToken: cfg.botToken,
+        targetChannelId: channelId,
+        embed,
+        buttons,
+      });
+      if (chRes.ok) {
+        deliveredTargets.push(`Canal ${channelId.slice(-4)}`);
+        lastMessageId = chRes.messageId;
+      } else {
+        errors.push(`Canal: ${chRes.error || "Falha ao enviar no canal"}`);
+      }
+    }
+  }
+
+  const dedupKey = `rechamado_action:${tratativa.snapshotDate}:${tratativa.clientKey}:${Date.now()}`;
+  const errorStr = errors.length > 0 ? errors.join(" | ").slice(0, 300) : null;
+  const summaryText = `${meta.label} · ${tratativa.responsibleName}: ${tratativa.actionTaken.slice(0, 220)}`;
+
+  await supabase.from("discord_alert_log").insert({
+    snapshot_date: tratativa.snapshotDate,
+    dedup_key: dedupKey,
+    alert_type: "rechamado_action",
+    severity: tratativa.status === "resolvido" ? "info" : "warning",
+    title,
+    summary: summaryText,
+    operator_name: tratativa.responsibleName,
+    client_name: tratativa.clientName,
+    channel_id: channelId || null,
+    discord_message_id: lastMessageId,
+    status: deliveredTargets.length > 0 ? "sent" : "failed",
+    error_message: errorStr,
+  });
+
+  return {
+    sent: deliveredTargets.length > 0,
+    targets: deliveredTargets,
+    error: errorStr,
+  };
+}
+
+export async function sendRechamadoActionTestToDiscord(
+  supabase: SupabaseClient,
+  triggeredByName: string
+): Promise<{ sent: boolean; targets: string[]; error: string | null }> {
+  const clock = getBrtClockInfo();
+  const sample: RechamadoTratativa = {
+    id: "test",
+    snapshotDate: clock.dateIso,
+    clientKey: "test:preview",
+    clientId: "0000",
+    clientName: "TESTE — Cliente Exemplo (Control Desk)",
+    cityUf: "João Pessoa/PB",
+    entriesCount: 3,
+    tvCallsToday: 2,
+    tvTicketsToday: 1,
+    channels: ["TV_LIVE", "CHAT", "PITSTOP"],
+    currentHandler: "Equipe Control Desk",
+    primaryReason: "Teste de disparo de tratativa de rechamado para Gestão e Diretoria.",
+    problemSummary: null,
+    status: "resolvido",
+    responsibleName: triggeredByName || "Admin",
+    actionTags: ["Retorno ativo ao cliente", "Problema resolvido"],
+    actionTaken:
+      "Este é um envio de teste para confirmar que os relatórios de tratativas de rechamado do Control Desk chegam corretamente no privado de Yuri e do Diretor.",
+    resolutionNote: "Nenhuma ação necessária — integração validada.",
+    createdBy: triggeredByName || "Admin",
+    updatedBy: triggeredByName || "Admin",
+    discordNotifiedAt: null,
+    discordNotifiedTargets: [],
+    discordLastError: null,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  };
+  return sendRechamadoActionToDiscord(supabase, sample, { isUpdate: false });
 }
 
 export async function sendVoldemortDiscordTest(

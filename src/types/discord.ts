@@ -13,6 +13,7 @@ export type DiscordAlertType =
   | "talk_9m"
   | "queue"
   | "rechamado"
+  | "rechamado_action"
   | "pause_overrun"
   | "pause_audit"
   | "shift_late"
@@ -59,6 +60,12 @@ export interface DiscordManagerLink {
   name: string;
   discordUserId: string;
   alerts?: DiscordRoutableAlertType[];
+}
+
+export interface DiscordRechamadoActionRecipient {
+  name: string;
+  role: string;
+  discordUserId: string;
 }
 
 export interface DiscordOperatorLink {
@@ -109,6 +116,8 @@ export interface DiscordBotConfigPublic {
   watchlistRecipientIds: string[];
   watchlistReportTimes: string[];
   watchlistRealtimePauses: boolean;
+  rechamadoActionRecipients: DiscordRechamadoActionRecipient[];
+  rechamadoActionChannelId: string;
   updatedAt: string | null;
 }
 

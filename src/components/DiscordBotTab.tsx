@@ -24,6 +24,7 @@ import {
   type DiscordDeliveryMode,
   type DiscordManagerLink,
   type DiscordOperatorLink,
+  type DiscordRechamadoActionRecipient,
   type DiscordRoutableAlertType,
   type WatchlistOperatorDossier,
 } from "@/types/discord";
@@ -113,6 +114,10 @@ const ALERT_TYPE_META: Record<
     label: "Rechamado",
     cls: "bg-purple-100 text-purple-800 border-purple-200",
   },
+  rechamado_action: {
+    label: "Tratativa Rechamado",
+    cls: "bg-emerald-100 text-emerald-900 border-emerald-300",
+  },
   pause_overrun: {
     label: "Estouro Pausa",
     cls: "bg-rose-100 text-rose-900 border-rose-300",
@@ -199,6 +204,10 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
   const [watchlistReportTimesText, setWatchlistReportTimesText] =
     useState("15:30, 19:05");
   const [watchlistRealtimePauses, setWatchlistRealtimePauses] = useState(false);
+  const [rechamadoActionRecipients, setRechamadoActionRecipients] = useState<
+    DiscordRechamadoActionRecipient[]
+  >([]);
+  const [rechamadoActionChannelId, setRechamadoActionChannelId] = useState("");
   const [watchlistDossiers, setWatchlistDossiers] = useState<WatchlistOperatorDossier[]>([]);
   const [watchlistBusy, setWatchlistBusy] = useState<string | null>(null);
   const [opLinksDraft, setOpLinksDraft] = useState<Record<string, DiscordOperatorLink>>({});
@@ -254,6 +263,15 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
         (d.config.watchlistReportTimes || ["15:30", "19:05"]).join(", ")
       );
       setWatchlistRealtimePauses(Boolean(d.config.watchlistRealtimePauses));
+      setRechamadoActionRecipients(
+        d.config.rechamadoActionRecipients && d.config.rechamadoActionRecipients.length > 0
+          ? d.config.rechamadoActionRecipients
+          : [
+              { name: "Yuri", role: "Gestor", discordUserId: "" },
+              { name: "Diretor", role: "Diretoria", discordUserId: "" },
+            ]
+      );
+      setRechamadoActionChannelId(d.config.rechamadoActionChannelId || "");
 
       const map: Record<string, DiscordOperatorLink> = {};
       for (const link of d.operatorLinks) {
@@ -349,6 +367,8 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
             .map((t) => t.trim())
             .filter((t) => /^\d{2}:\d{2}$/.test(t)),
           watchlistRealtimePauses,
+          rechamadoActionRecipients,
+          rechamadoActionChannelId,
           operatorLinks: Object.values(opLinksDraft),
         }),
       });
@@ -1589,6 +1609,139 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
                 ))}
               </div>
             )}
+          </section>
+
+          {/* Destinatários: Tratativas de Rechamado (Yuri & Diretoria) */}
+          <section className="rounded-2xl border border-emerald-200 bg-emerald-50/40 p-5 shadow-sm">
+            <div className="mb-3 flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-extrabold text-slate-900">
+                  📋 Tratativas de Rechamado (Control Desk → Yuri &amp; Diretoria)
+                </h3>
+                <p className="mt-0.5 text-xs text-slate-600">
+                  Quando a equipe do Control Desk registrar uma ação na planilha online da aba <strong>Rechamados Hoje</strong>, o Lord Voldemort dispara o resumo limpo apenas para estes destinatários (sem poluir o privado do Diretor com outros alertas).
+                </p>
+              </div>
+              {isAdmin && (
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => void handleSave()}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 px-3 py-1.5 text-xs font-bold text-white hover:bg-emerald-600 disabled:opacity-60"
+                >
+                  <Save className="h-3.5 w-3.5" />
+                  Salvar Destinatários
+                </button>
+              )}
+            </div>
+
+            <div className="space-y-2">
+              {rechamadoActionRecipients.map((rec, idx) => {
+                const valid = /^\d{15,22}$/.test(rec.discordUserId.trim());
+                return (
+                  <div
+                    key={`${idx}-${rec.role}`}
+                    className="grid grid-cols-1 gap-2 rounded-xl border border-slate-200 bg-white p-2.5 sm:grid-cols-[1fr_1fr_1.6fr_auto]"
+                  >
+                    <input
+                      type="text"
+                      disabled={!isAdmin}
+                      value={rec.name}
+                      placeholder="Nome (ex: Diretor)"
+                      onChange={(e) =>
+                        setRechamadoActionRecipients((prev) =>
+                          prev.map((item, i) =>
+                            i === idx ? { ...item, name: e.target.value } : item
+                          )
+                        )
+                      }
+                      className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-bold"
+                    />
+                    <input
+                      type="text"
+                      disabled={!isAdmin}
+                      value={rec.role}
+                      placeholder="Cargo (ex: Diretoria)"
+                      onChange={(e) =>
+                        setRechamadoActionRecipients((prev) =>
+                          prev.map((item, i) =>
+                            i === idx ? { ...item, role: e.target.value } : item
+                          )
+                        )
+                      }
+                      className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
+                    />
+                    <input
+                      type="text"
+                      disabled={!isAdmin}
+                      value={rec.discordUserId}
+                      placeholder="Discord User ID (17-20 dígitos)"
+                      onChange={(e) =>
+                        setRechamadoActionRecipients((prev) =>
+                          prev.map((item, i) =>
+                            i === idx
+                              ? { ...item, discordUserId: e.target.value }
+                              : item
+                          )
+                        )
+                      }
+                      className={`rounded-lg border px-2.5 py-1.5 font-mono text-xs ${
+                        valid
+                          ? "border-emerald-300 bg-emerald-50/40"
+                          : "border-amber-300 bg-amber-50/40"
+                      }`}
+                    />
+                    {isAdmin && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setRechamadoActionRecipients((prev) =>
+                            prev.filter((_, i) => i !== idx)
+                          )
+                        }
+                        className="inline-flex items-center justify-center rounded-lg border border-rose-200 px-2.5 py-1.5 text-rose-600 hover:bg-rose-50"
+                        title="Remover destinatário"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+              {isAdmin ? (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setRechamadoActionRecipients((prev) => [
+                      ...prev,
+                      { name: "", role: "Diretoria", discordUserId: "" },
+                    ])
+                  }
+                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-300 bg-white px-2.5 py-1.5 text-[11px] font-bold text-emerald-900 hover:bg-emerald-50"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  Adicionar Destinatário
+                </button>
+              ) : (
+                <span />
+              )}
+              <div className="flex items-center gap-2">
+                <label className="text-[11px] font-bold text-slate-600">
+                  Canal opcional:
+                </label>
+                <input
+                  type="text"
+                  disabled={!isAdmin}
+                  value={rechamadoActionChannelId}
+                  onChange={(e) => setRechamadoActionChannelId(e.target.value)}
+                  placeholder="Channel ID (opcional)"
+                  className="w-48 rounded-lg border border-slate-300 bg-white px-2.5 py-1 font-mono text-[11px]"
+                />
+              </div>
+            </div>
           </section>
 
           {/* Vínculo Operadores → Botão "Abrir Discord" */}

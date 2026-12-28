@@ -2571,7 +2571,13 @@ export function EscalaApp({
             />
           )}
 
-          {activeTab === "rechamados" && <RechamadosMonitorTab />}
+          {activeTab === "rechamados" && (
+            <RechamadosMonitorTab
+              currentUser={currentUser}
+              controlDeskMembers={workspace.controlDeskMembers}
+              onToast={showToast}
+            />
+          )}
 
           {activeTab === "rhid" && (
             <RhidAttendanceTab

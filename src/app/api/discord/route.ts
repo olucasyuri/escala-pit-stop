@@ -9,6 +9,7 @@ import {
   getDiscordDashboard,
   loadDiscordConfig,
   normalizeDiscordManagerList,
+  normalizeRechamadoActionRecipients,
   sendAgendaEodReportToDiscord,
   sendDailyMapToDiscord,
   sendVoldemortDiscordTest,
@@ -112,17 +113,21 @@ export async function PUT(request: NextRequest) {
       watchlistRecipientIds?: string[];
       watchlistReportTimes?: string[];
       watchlistRealtimePauses?: boolean;
+      rechamadoActionRecipients?: unknown;
+      rechamadoActionChannelId?: string;
       operatorLinks?: DiscordOperatorLink[];
     };
 
     const existingRes = await supabase
       .from("discord_bot_config")
-      .select("bot_token,webhook_url")
+      .select("bot_token,webhook_url,rechamado_action_recipients,rechamado_action_channel_id")
       .eq("id", "default")
       .maybeSingle();
     const existing = (existingRes.data || null) as {
       bot_token?: string | null;
       webhook_url?: string | null;
+      rechamado_action_recipients?: unknown;
+      rechamado_action_channel_id?: string | null;
     } | null;
 
     const nextBotToken = body.clearBotToken
@@ -227,6 +232,16 @@ export async function PUT(request: NextRequest) {
       watchlist_report_times:
         parsedWatchlistTimes.length > 0 ? parsedWatchlistTimes : ["15:30", "19:05"],
       watchlist_realtime_pauses: Boolean(body.watchlistRealtimePauses),
+      rechamado_action_recipients:
+        body.rechamadoActionRecipients !== undefined
+          ? normalizeRechamadoActionRecipients(body.rechamadoActionRecipients)
+          : normalizeRechamadoActionRecipients(
+              existing?.rechamado_action_recipients
+            ),
+      rechamado_action_channel_id:
+        body.rechamadoActionChannelId !== undefined
+          ? (body.rechamadoActionChannelId || "").trim() || null
+          : existing?.rechamado_action_channel_id ?? null,
       updated_at: new Date().toISOString(),
     };
 
