@@ -93,13 +93,17 @@ function normalizeStringArray(raw: unknown): string[] {
   );
 }
 
-function slugClientKey(name: string): string {
-  const norm = String(name || "")
+function normalizeClientMatchKey(raw: string | null | undefined): string {
+  return String(raw || "")
     .toLowerCase()
     .normalize("NFD")
     .replace(/[\u0300-\u036f]/g, "")
     .replace(/[^a-z0-9]/g, "")
     .trim();
+}
+
+function slugClientKey(name: string): string {
+  const norm = normalizeClientMatchKey(name);
   return `manual:${norm || Date.now()}`;
 }
 
@@ -348,20 +352,39 @@ export async function POST(request: NextRequest) {
       body.clientKey && body.clientKey.trim()
         ? body.clientKey.trim()
         : slugClientKey(clientName);
+    const nameKey = normalizeClientMatchKey(clientName);
 
-    const existingRes = await supabase
+    const dayTratativasRes = await supabase
       .from("rechamado_tratativas")
-      .select("id, created_by, discord_notified_at, discord_notified_targets")
-      .eq("snapshot_date", snapshotDate)
-      .eq("client_key", clientKey)
-      .maybeSingle();
+      .select("id, client_key, client_name, created_by, discord_notified_at, discord_notified_targets")
+      .eq("snapshot_date", snapshotDate);
 
-    const existing = existingRes.data as {
+    const dayTratativas = (dayTratativasRes.data || []) as Array<{
       id: string;
+      client_key: string;
+      client_name: string;
       created_by: string;
       discord_notified_at: string | null;
       discord_notified_targets: unknown;
-    } | null;
+    }>;
+
+    // Reconcilia tanto por client_key exata quanto por nome normalizado (tv:... <-> id:...)
+    const existing =
+      dayTratativas.find((r) => r.client_key === clientKey) ||
+      (nameKey
+        ? dayTratativas.find(
+            (r) => normalizeClientMatchKey(r.client_name) === nameKey
+          )
+        : undefined) ||
+      null;
+
+    // Mantém a chave canônica (prefere id:... sobre tv:... / manual:...)
+    const canonicalClientKey =
+      existing &&
+      existing.client_key.startsWith("id:") &&
+      !clientKey.startsWith("id:")
+        ? existing.client_key
+        : clientKey;
 
     const isUpdate = Boolean(existing);
     const nowIso = new Date().toISOString();
@@ -370,7 +393,7 @@ export async function POST(request: NextRequest) {
 
     const upsertPayload = {
       snapshot_date: snapshotDate,
-      client_key: clientKey,
+      client_key: canonicalClientKey,
       client_id: body.clientId ? String(body.clientId).trim() : null,
       client_name: clientName,
       city_uf: body.cityUf ? String(body.cityUf).trim() : null,
@@ -399,11 +422,18 @@ export async function POST(request: NextRequest) {
       updated_at: nowIso,
     };
 
-    const saveRes = await supabase
-      .from("rechamado_tratativas")
-      .upsert(upsertPayload, { onConflict: "snapshot_date,client_key" })
-      .select("*")
-      .single();
+    const saveRes = existing
+      ? await supabase
+          .from("rechamado_tratativas")
+          .update(upsertPayload)
+          .eq("id", existing.id)
+          .select("*")
+          .single()
+      : await supabase
+          .from("rechamado_tratativas")
+          .upsert(upsertPayload, { onConflict: "snapshot_date,client_key" })
+          .select("*")
+          .single();
 
     if (saveRes.error || !saveRes.data) {
       return NextResponse.json(
@@ -412,12 +442,40 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Libera imediatamente o lock de edição desse cliente após salvar
-    await supabase
+    // Libera imediatamente o lock de edição desse cliente (por chave e por nome normalizado)
+    const lockRowsRes = await supabase
       .from("rechamado_locks")
-      .delete()
-      .eq("snapshot_date", snapshotDate)
-      .eq("client_key", clientKey);
+      .select("client_key, client_name")
+      .eq("snapshot_date", snapshotDate);
+    const lockKeysToDelete = (
+      (lockRowsRes.data || []) as Array<{
+        client_key: string;
+        client_name: string | null;
+      }>
+    )
+      .filter(
+        (l) =>
+          l.client_key === clientKey ||
+          l.client_key === canonicalClientKey ||
+          (nameKey &&
+            l.client_name &&
+            normalizeClientMatchKey(l.client_name) === nameKey)
+      )
+      .map((l) => l.client_key);
+
+    if (lockKeysToDelete.length > 0) {
+      await supabase
+        .from("rechamado_locks")
+        .delete()
+        .eq("snapshot_date", snapshotDate)
+        .in("client_key", lockKeysToDelete);
+    } else {
+      await supabase
+        .from("rechamado_locks")
+        .delete()
+        .eq("snapshot_date", snapshotDate)
+        .eq("client_key", canonicalClientKey);
+    }
 
     let savedTratativa = mapRow(saveRes.data as RawTratativaRow);
     let discord: { sent: boolean; targets: string[]; error: string | null } | null =

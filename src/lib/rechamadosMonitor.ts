@@ -590,8 +590,7 @@ export async function buildSameDayRechamadosReport(
   for (const bucket of Array.from(buckets.values())) {
     const entriesCount = Math.max(
       bucket.entries.length,
-      bucket.tvCallsToday,
-      bucket.tvTicketsToday
+      bucket.tvCallsToday + bucket.tvTicketsToday
     );
     if (entriesCount < 2) continue;
 

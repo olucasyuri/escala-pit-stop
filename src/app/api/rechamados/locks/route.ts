@@ -23,6 +23,15 @@ interface RawLockRow {
   expires_at: string;
 }
 
+function normalizeClientMatchKey(raw: string | null | undefined): string {
+  return String(raw || "")
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9]/g, "")
+    .trim();
+}
+
 function mapLock(row: RawLockRow): RechamadoEditLock {
   return {
     snapshotDate: String(row.snapshot_date).slice(0, 10),
@@ -120,17 +129,44 @@ export async function POST(request: NextRequest) {
     const expiresIso = new Date(nowMs + LOCK_TTL_MS).toISOString();
 
     if (action === "release") {
-      const delQuery = supabase
-        .from("rechamado_locks")
-        .delete()
-        .eq("snapshot_date", snapshotDate)
-        .eq("client_key", clientKey);
+      const targetNameKey = normalizeClientMatchKey(body.clientName);
+      if (targetNameKey) {
+        const dayLocksRes = await supabase
+          .from("rechamado_locks")
+          .select("*")
+          .eq("snapshot_date", snapshotDate);
+        const rows = (dayLocksRes.data || []) as RawLockRow[];
+        const keysToDelete = rows
+          .filter((r) => {
+            const ownerOk = user.isAdmin || r.locked_by_user_id === user.id;
+            if (!ownerOk) return false;
+            return (
+              r.client_key === clientKey ||
+              (r.client_name &&
+                normalizeClientMatchKey(r.client_name) === targetNameKey)
+            );
+          })
+          .map((r) => r.client_key);
+        if (keysToDelete.length > 0) {
+          await supabase
+            .from("rechamado_locks")
+            .delete()
+            .eq("snapshot_date", snapshotDate)
+            .in("client_key", keysToDelete);
+        }
+      } else {
+        const delQuery = supabase
+          .from("rechamado_locks")
+          .delete()
+          .eq("snapshot_date", snapshotDate)
+          .eq("client_key", clientKey);
 
-      const finalQuery = user.isAdmin
-        ? delQuery
-        : delQuery.eq("locked_by_user_id", user.id);
+        const finalQuery = user.isAdmin
+          ? delQuery
+          : delQuery.eq("locked_by_user_id", user.id);
 
-      await finalQuery;
+        await finalQuery;
+      }
       return NextResponse.json({ ok: true, released: true });
     }
 
@@ -196,14 +232,25 @@ export async function POST(request: NextRequest) {
     }
 
     // action === "acquire"
-    const existingRes = await supabase
+    const targetNameKey = normalizeClientMatchKey(body.clientName);
+    const dayLocksRes = await supabase
       .from("rechamado_locks")
       .select("*")
-      .eq("snapshot_date", snapshotDate)
-      .eq("client_key", clientKey)
-      .maybeSingle();
+      .eq("snapshot_date", snapshotDate);
 
-    const existing = existingRes.data as RawLockRow | null;
+    const dayLocks = (dayLocksRes.data || []) as RawLockRow[];
+    const existing =
+      dayLocks.find((r) => r.client_key === clientKey) ||
+      (targetNameKey
+        ? dayLocks.find(
+            (r) =>
+              r.client_name &&
+              normalizeClientMatchKey(r.client_name) === targetNameKey &&
+              Date.parse(r.expires_at) > nowMs
+          )
+        : undefined) ||
+      null;
+
     if (
       existing &&
       !body.force &&
@@ -216,6 +263,15 @@ export async function POST(request: NextRequest) {
         conflict: true,
         lock: mapLock(existing),
       });
+    }
+
+    // Remove eventual lock antigo com chave diferente para o mesmo nome (tv:... vs id:...)
+    if (existing && existing.client_key !== clientKey) {
+      await supabase
+        .from("rechamado_locks")
+        .delete()
+        .eq("snapshot_date", snapshotDate)
+        .eq("client_key", existing.client_key);
     }
 
     const upRes = await supabase

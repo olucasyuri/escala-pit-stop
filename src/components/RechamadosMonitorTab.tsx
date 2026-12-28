@@ -208,6 +208,15 @@ function isValidSnowflake(id: string): boolean {
   return /^\d{15,22}$/.test((id || "").trim());
 }
 
+function normalizeClientMatchKey(raw: string | null | undefined): string {
+  return String(raw || "")
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9]/g, "")
+    .trim();
+}
+
 export function RechamadosMonitorTab({
   currentUser,
   controlDeskMembers,
@@ -259,20 +268,45 @@ export function RechamadosMonitorTab({
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const actionTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const reqSeqRef = useRef(0);
-  const heldLockRef = useRef<{ snapshotDate: string; clientKey: string } | null>(
-    null
-  );
+  const heldLockRef = useRef<{
+    snapshotDate: string;
+    clientKey: string;
+    clientName: string;
+  } | null>(null);
+  const onToastRef = useRef(onToast);
+  onToastRef.current = onToast;
+  const draftClientNameRef = useRef("");
+  const draftDirtyRef = useRef(false);
+  const initialDraftTextRef = useRef({ actionTaken: "", resolutionNote: "" });
 
-  const notify = useCallback(
-    (msg: string) => {
-      if (onToast) onToast(msg);
-    },
-    [onToast]
-  );
+  const openDrawerSessionKey = draft
+    ? draft.isManual
+      ? "manual"
+      : draft.clientKey
+    : null;
+  const isDrawerOpen = Boolean(draft);
+  const draftLockKey = draft && !draft.isManual ? draft.clientKey : null;
+
+  useEffect(() => {
+    draftClientNameRef.current = draft?.clientName || "";
+    draftDirtyRef.current = Boolean(
+      draft &&
+        (draft.actionTaken !== initialDraftTextRef.current.actionTaken ||
+          draft.resolutionNote !== initialDraftTextRef.current.resolutionNote)
+    );
+  }, [draft]);
+
+  const notify = useCallback((msg: string) => {
+    if (onToastRef.current) onToastRef.current(msg);
+  }, []);
 
   const releaseLock = useCallback(
     async (
-      target: { snapshotDate: string; clientKey: string } | null,
+      target: {
+        snapshotDate: string;
+        clientKey: string;
+        clientName?: string;
+      } | null,
       useBeacon = false
     ) => {
       if (!target || !target.clientKey) return;
@@ -280,6 +314,7 @@ export function RechamadosMonitorTab({
         action: "release",
         snapshotDate: target.snapshotDate,
         clientKey: target.clientKey,
+        clientName: target.clientName || null,
       });
       if (
         useBeacon &&
@@ -304,44 +339,64 @@ export function RechamadosMonitorTab({
     []
   );
 
-  const closeDrawer = useCallback(() => {
+  const forceCloseDrawer = useCallback(() => {
     const held = heldLockRef.current;
     heldLockRef.current = null;
+    draftDirtyRef.current = false;
     setDraft(null);
     setDraftError(null);
     if (held) {
+      const heldNameKey = normalizeClientMatchKey(held.clientName);
       setLocks((prev) =>
-        prev.filter(
-          (l) =>
-            !(
-              l.snapshotDate === held.snapshotDate &&
-              l.clientKey === held.clientKey &&
-              l.lockedByUserId === currentUser.id
-            )
-        )
+        prev.filter((l) => {
+          if (l.snapshotDate !== held.snapshotDate) return true;
+          if (l.lockedByUserId !== currentUser.id) return true;
+          const sameKey = l.clientKey === held.clientKey;
+          const sameName =
+            Boolean(heldNameKey) &&
+            normalizeClientMatchKey(l.clientName) === heldNameKey;
+          return !sameKey && !sameName;
+        })
       );
       void releaseLock(held);
     }
   }, [currentUser.id, releaseLock]);
 
-  // Foco automático no campo "Ação Tomada" ao abrir o drawer
+  const closeDrawer = useCallback(() => {
+    if (draftDirtyRef.current) {
+      const ok = window.confirm(
+        "Existem alterações não salvas. Deseja realmente fechar e descartar o texto digitado?"
+      );
+      if (!ok) return;
+    }
+    forceCloseDrawer();
+  }, [forceCloseDrawer]);
+
+  // Foco automático APENAS 1x ao abrir o drawer (nunca enquanto o usuário digita!)
   useEffect(() => {
-    if (!draft || draft.isManual) return;
+    if (!openDrawerSessionKey || openDrawerSessionKey === "manual") return;
     const t = window.setTimeout(() => {
-      actionTextareaRef.current?.focus();
-    }, 120);
+      const el = actionTextareaRef.current;
+      if (el && document.activeElement !== el) {
+        // Só foca se nenhum outro campo dentro do drawer já recebeu foco do usuário
+        const activeTag = document.activeElement?.tagName;
+        if (!activeTag || !["INPUT", "TEXTAREA", "SELECT"].includes(activeTag)) {
+          el.focus();
+        }
+      }
+    }, 100);
     return () => window.clearTimeout(t);
-  }, [draft]);
+  }, [openDrawerSessionKey]);
 
   // Fechar drawer com ESC
   useEffect(() => {
-    if (!draft) return;
+    if (!isDrawerOpen) return;
     const onKey = (ev: KeyboardEvent) => {
       if (ev.key === "Escape") closeDrawer();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [draft, closeDrawer]);
+  }, [isDrawerOpen, closeDrawer]);
 
   // Libera lock ao sair da página ou fechar a aba
   useEffect(() => {
@@ -360,14 +415,14 @@ export function RechamadosMonitorTab({
     };
   }, [releaseLock]);
 
-  // Heartbeat a cada 30s mantendo o lock ativo enquanto o drawer está aberto
+  // Heartbeat estável a cada 30s (não reinicia ao digitar!)
   useEffect(() => {
-    if (!draft || draft.isManual || !draft.clientKey) return;
+    if (!draftLockKey) return;
     const snapshotDate = selectedDate;
-    const clientKey = draft.clientKey;
-    const clientName = draft.clientName;
+    const clientKey = draftLockKey;
 
     const id = window.setInterval(async () => {
+      const clientName = draftClientNameRef.current;
       try {
         const res = await fetch("/api/rechamados/locks", {
           method: "POST",
@@ -387,7 +442,7 @@ export function RechamadosMonitorTab({
         };
         if (json.conflict && json.lock) {
           notify(
-            `⚠️ ${json.lock.lockedByName} assumiu a edição de ${clientName}.`
+            `⚠️ ${json.lock.lockedByName} assumiu a edição de ${clientName || clientKey}.`
           );
         }
       } catch {
@@ -396,7 +451,7 @@ export function RechamadosMonitorTab({
     }, 30_000);
 
     return () => window.clearInterval(id);
-  }, [draft, selectedDate, notify]);
+  }, [draftLockKey, selectedDate, notify]);
 
   const responsibleOptions = useMemo(() => {
     const names = [
@@ -588,6 +643,16 @@ export function RechamadosMonitorTab({
     [fetchReport, notify, todayIso]
   );
 
+  // Ao trocar a data: fecha drawer (liberando lock anterior) e limpa filtros locais
+  useEffect(() => {
+    if (heldLockRef.current && heldLockRef.current.snapshotDate !== selectedDate) {
+      forceCloseDrawer();
+    }
+    setExpandedKey(null);
+    setTreatedOwnerFilter("all");
+    setSearch("");
+  }, [selectedDate, forceCloseDrawer]);
+
   // Carrega ao abrir ou trocar data/escopo
   useEffect(() => {
     void loadTratativas(selectedDate, false);
@@ -609,7 +674,7 @@ export function RechamadosMonitorTab({
 
   // Auto-atualização da TV/radar a cada 60s quando olhando hoje e sem drawer aberto
   useEffect(() => {
-    if (selectedDate !== todayIso || draft !== null) return;
+    if (selectedDate !== todayIso || isDrawerOpen) return;
     const id = window.setInterval(() => {
       if (
         typeof document === "undefined" ||
@@ -619,26 +684,42 @@ export function RechamadosMonitorTab({
       }
     }, 60_000);
     return () => window.clearInterval(id);
-  }, [selectedDate, scope, todayIso, draft, loadProgressive]);
+  }, [selectedDate, scope, todayIso, isDrawerOpen, loadProgressive]);
 
-  const tratativaByKey = useMemo(() => {
-    const map = new Map<string, RechamadoTratativa>();
+  const { tratativaByKey, tratativaByName } = useMemo(() => {
+    const byKey = new Map<string, RechamadoTratativa>();
+    const byName = new Map<string, RechamadoTratativa>();
     for (const t of tratativas) {
-      map.set(t.clientKey, t);
+      byKey.set(t.clientKey, t);
+      const nk = normalizeClientMatchKey(t.clientName);
+      if (nk && !byName.has(nk)) byName.set(nk, t);
     }
-    return map;
+    return { tratativaByKey: byKey, tratativaByName: byName };
   }, [tratativas]);
 
-  const lockByKey = useMemo(() => {
+  const { lockByKey, lockByName } = useMemo(() => {
     const nowMs = Date.now();
-    const map = new Map<string, RechamadoEditLock>();
+    const byKey = new Map<string, RechamadoEditLock>();
+    const byName = new Map<string, RechamadoEditLock>();
     for (const l of locks) {
       if (l.snapshotDate !== selectedDate) continue;
       if (Date.parse(l.expiresAt) <= nowMs) continue;
-      map.set(l.clientKey, l);
+      byKey.set(l.clientKey, l);
+      const nk = normalizeClientMatchKey(l.clientName);
+      if (nk && !byName.has(nk)) byName.set(nk, l);
     }
-    return map;
+    return { lockByKey: byKey, lockByName: byName };
   }, [locks, selectedDate]);
+
+  const findLockForRow = useCallback(
+    (clientKey: string, clientName: string): RechamadoEditLock | null => {
+      const exact = lockByKey.get(clientKey);
+      if (exact) return exact;
+      const nk = normalizeClientMatchKey(clientName);
+      return nk ? lockByName.get(nk) || null : null;
+    },
+    [lockByKey, lockByName]
+  );
 
   const activeLocksByOthers = useMemo(
     () =>
@@ -651,10 +732,15 @@ export function RechamadosMonitorTab({
   const mergedRows = useMemo<MergedSheetRow[]>(() => {
     const rows: MergedSheetRow[] = [];
     const seenKeys = new Set<string>();
+    const seenTratativaIds = new Set<string>();
 
     for (const c of data?.clients ?? []) {
       seenKeys.add(c.clientKey);
-      const t = tratativaByKey.get(c.clientKey) || null;
+      const nk = normalizeClientMatchKey(c.clientName);
+      const t =
+        tratativaByKey.get(c.clientKey) ||
+        (nk ? tratativaByName.get(nk) || null : null);
+      if (t) seenTratativaIds.add(t.id);
       rows.push({
         clientKey: c.clientKey,
         clientId: c.clientId,
@@ -683,7 +769,7 @@ export function RechamadosMonitorTab({
     }
 
     for (const t of tratativas) {
-      if (seenKeys.has(t.clientKey)) continue;
+      if (seenTratativaIds.has(t.id) || seenKeys.has(t.clientKey)) continue;
       rows.push({
         clientKey: t.clientKey,
         clientId: t.clientId,
@@ -714,7 +800,7 @@ export function RechamadosMonitorTab({
     }
 
     return rows;
-  }, [data, tratativas, tratativaByKey]);
+  }, [data, tratativas, tratativaByKey, tratativaByName]);
 
   const pendingRows = useMemo(
     () => mergedRows.filter((r) => r.tratativa === null),
@@ -842,7 +928,7 @@ export function RechamadosMonitorTab({
 
   const openDrawerForRow = async (row: MergedSheetRow) => {
     if (acquiringKey) return;
-    const existingLock = lockByKey.get(row.clientKey);
+    const existingLock = findLockForRow(row.clientKey, row.clientName);
     const lockedByOther =
       existingLock && existingLock.lockedByUserId !== currentUser.id
         ? existingLock
@@ -901,6 +987,7 @@ export function RechamadosMonitorTab({
         heldLockRef.current = {
           snapshotDate: selectedDate,
           clientKey: row.clientKey,
+          clientName: row.clientName,
         };
         setLocks((prev) => {
           const next = prev.filter(
@@ -915,6 +1002,11 @@ export function RechamadosMonitorTab({
       }
 
       const t = row.tratativa;
+      initialDraftTextRef.current = {
+        actionTaken: t?.actionTaken || "",
+        resolutionNote: t?.resolutionNote || "",
+      };
+      draftDirtyRef.current = false;
       setDraftError(null);
       setDraft({
         isManual: false,
@@ -948,6 +1040,11 @@ export function RechamadosMonitorTab({
   };
 
   const openManualDrawer = () => {
+    initialDraftTextRef.current = {
+      actionTaken: "",
+      resolutionNote: "",
+    };
+    draftDirtyRef.current = false;
     setDraftError(null);
     setDraft({
       isManual: true,
@@ -1021,11 +1118,17 @@ export function RechamadosMonitorTab({
 
       const saved = json.tratativa;
       heldLockRef.current = null;
+      draftDirtyRef.current = false;
+      const savedNameKey = normalizeClientMatchKey(saved.clientName);
       setLocks((prev) =>
-        prev.filter(
-          (l) =>
-            !(l.snapshotDate === selectedDate && l.clientKey === saved.clientKey)
-        )
+        prev.filter((l) => {
+          if (l.snapshotDate !== selectedDate) return true;
+          const sameKey = l.clientKey === saved.clientKey || l.clientKey === draft.clientKey;
+          const sameName =
+            Boolean(savedNameKey) &&
+            normalizeClientMatchKey(l.clientName) === savedNameKey;
+          return !sameKey && !sameName;
+        })
       );
       setTratativas((prev) => {
         const next = prev.filter((item) => item.id !== saved.id);
@@ -1737,6 +1840,7 @@ export function RechamadosMonitorTab({
                   ["em_andamento", "🛠️ Em andamento"],
                   ["escalonado", "🚀 Escalonado"],
                   ["aguardando_cliente", "⏳ Aguardando"],
+                  ["pendente", "📌 Pendente"],
                 ] as Array<[TreatedStatusFilter, string]>
               ).map(([id, label]) => (
                 <button
@@ -1838,7 +1942,7 @@ export function RechamadosMonitorTab({
               const isLive = row.inLiveCallNow || row.inLiveChatNow;
               const isExp = expandedKey === row.clientKey;
               const hasEntries = (row.radarClient?.entries.length ?? 0) > 0;
-              const lock = lockByKey.get(row.clientKey) || null;
+              const lock = findLockForRow(row.clientKey, row.clientName);
               const lockedByOther =
                 lock && lock.lockedByUserId !== currentUser.id ? lock : null;
               const lockedByMe =
@@ -2263,7 +2367,9 @@ export function RechamadosMonitorTab({
                       type="text"
                       value={draft.clientName}
                       onChange={(e) =>
-                        setDraft({ ...draft, clientName: e.target.value })
+                        setDraft((prev) =>
+                          prev ? { ...prev, clientName: e.target.value } : prev
+                        )
                       }
                       placeholder="Ex: Mercado Bom Preço"
                       className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
@@ -2278,10 +2384,14 @@ export function RechamadosMonitorTab({
                       min={1}
                       value={draft.entriesCount}
                       onChange={(e) =>
-                        setDraft({
-                          ...draft,
-                          entriesCount: Number(e.target.value) || 2,
-                        })
+                        setDraft((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                entriesCount: Number(e.target.value) || 2,
+                              }
+                            : prev
+                        )
                       }
                       className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs"
                     />
@@ -2294,7 +2404,9 @@ export function RechamadosMonitorTab({
                       type="text"
                       value={draft.primaryReason}
                       onChange={(e) =>
-                        setDraft({ ...draft, primaryReason: e.target.value })
+                        setDraft((prev) =>
+                          prev ? { ...prev, primaryReason: e.target.value } : prev
+                        )
                       }
                       placeholder="Ex: Erro de NFC-e voltou após atendimento da manhã"
                       className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
@@ -2332,7 +2444,11 @@ export function RechamadosMonitorTab({
                       <button
                         key={st}
                         type="button"
-                        onClick={() => setDraft({ ...draft, status: st })}
+                        onClick={() =>
+                          setDraft((prev) =>
+                            prev ? { ...prev, status: st } : prev
+                          )
+                        }
                         className={`rounded-full border px-3 py-1.5 text-[11px] font-bold transition ${
                           active
                             ? meta.btnCls
@@ -2353,7 +2469,9 @@ export function RechamadosMonitorTab({
                 <select
                   value={draft.responsibleName}
                   onChange={(e) =>
-                    setDraft({ ...draft, responsibleName: e.target.value })
+                    setDraft((prev) =>
+                      prev ? { ...prev, responsibleName: e.target.value } : prev
+                    )
                   }
                   className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-bold"
                 >
@@ -2377,11 +2495,15 @@ export function RechamadosMonitorTab({
                         key={tag}
                         type="button"
                         onClick={() =>
-                          setDraft({
-                            ...draft,
-                            actionTags: selected
-                              ? draft.actionTags.filter((x) => x !== tag)
-                              : [...draft.actionTags, tag],
+                          setDraft((prev) => {
+                            if (!prev) return prev;
+                            const exists = prev.actionTags.includes(tag);
+                            return {
+                              ...prev,
+                              actionTags: exists
+                                ? prev.actionTags.filter((x) => x !== tag)
+                                : [...prev.actionTags, tag],
+                            };
                           })
                         }
                         className={`rounded-full border px-2.5 py-1 text-[11px] font-bold transition ${
@@ -2407,7 +2529,9 @@ export function RechamadosMonitorTab({
                   rows={5}
                   value={draft.actionTaken}
                   onChange={(e) =>
-                    setDraft({ ...draft, actionTaken: e.target.value })
+                    setDraft((prev) =>
+                      prev ? { ...prev, actionTaken: e.target.value } : prev
+                    )
                   }
                   placeholder="Descreva objetivamente o que o Control Desk fez para resolver o problema do cliente..."
                   className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs leading-relaxed focus:border-emerald-500 focus:outline-none"
@@ -2422,7 +2546,9 @@ export function RechamadosMonitorTab({
                   type="text"
                   value={draft.resolutionNote}
                   onChange={(e) =>
-                    setDraft({ ...draft, resolutionNote: e.target.value })
+                    setDraft((prev) =>
+                      prev ? { ...prev, resolutionNote: e.target.value } : prev
+                    )
                   }
                   placeholder="Ex: Cliente confirmou que normalizou; acompanhar amanhã."
                   className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs focus:border-emerald-500 focus:outline-none"
@@ -2434,7 +2560,9 @@ export function RechamadosMonitorTab({
                   type="checkbox"
                   checked={draft.notifyDiscord}
                   onChange={(e) =>
-                    setDraft({ ...draft, notifyDiscord: e.target.checked })
+                    setDraft((prev) =>
+                      prev ? { ...prev, notifyDiscord: e.target.checked } : prev
+                    )
                   }
                   className="mt-0.5 h-4 w-4 accent-emerald-600"
                 />

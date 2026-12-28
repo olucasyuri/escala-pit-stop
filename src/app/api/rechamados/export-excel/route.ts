@@ -127,6 +127,15 @@ function channelPt(ch: string): string {
   return "PITSTOP";
 }
 
+function normalizeClientMatchKey(raw: string | null | undefined): string {
+  return String(raw || "")
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9]/g, "")
+    .trim();
+}
+
 function toStringList(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [];
   return raw.map((x) => String(x || "").trim()).filter(Boolean);
@@ -180,14 +189,21 @@ export async function POST(request: NextRequest) {
 
     const dbTratativas = (trRes.data || []) as RawTratativaRow[];
     const tratativaByKey = new Map<string, RawTratativaRow>();
+    const tratativaByName = new Map<string, RawTratativaRow>();
     for (const t of dbTratativas) {
       tratativaByKey.set(t.client_key, t);
+      const nk = normalizeClientMatchKey(t.client_name);
+      if (nk && !tratativaByName.has(nk)) tratativaByName.set(nk, t);
     }
 
-    // Separa tratados e pendentes (incluindo manuais que só estão no banco)
+    // Separa tratados e pendentes (cruza por chave ou nome normalizado para zero duplicação)
     const inputByKey = new Map<string, ExportRowInput>();
+    const inputByName = new Map<string, ExportRowInput>();
     for (const r of inputRows) {
-      if (r && r.clientKey) inputByKey.set(r.clientKey, r);
+      if (!r || !r.clientKey) continue;
+      inputByKey.set(r.clientKey, r);
+      const nk = normalizeClientMatchKey(r.clientName);
+      if (nk && !inputByName.has(nk)) inputByName.set(nk, r);
     }
 
     const treatedList: Array<{
@@ -195,16 +211,22 @@ export async function POST(request: NextRequest) {
       tr: RawTratativaRow;
     }> = [];
     for (const tr of dbTratativas) {
+      const nk = normalizeClientMatchKey(tr.client_name);
       treatedList.push({
-        radar: inputByKey.get(tr.client_key) || null,
+        radar: inputByKey.get(tr.client_key) || (nk ? inputByName.get(nk) : null) || null,
         tr,
       });
     }
 
     const pendingList: ExportRowInput[] = [];
+    const seenPendingNames = new Set<string>();
     for (const r of inputRows) {
       if (!r || !r.clientKey) continue;
+      const nk = normalizeClientMatchKey(r.clientName);
       if (tratativaByKey.has(r.clientKey)) continue;
+      if (nk && tratativaByName.has(nk)) continue;
+      if (nk && seenPendingNames.has(nk)) continue;
+      if (nk) seenPendingNames.add(nk);
       pendingList.push(r);
     }
 
