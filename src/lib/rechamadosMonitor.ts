@@ -209,15 +209,28 @@ function buildProblemSummary(params: {
   return `${pieces.join(". ")}.`;
 }
 
-const REPORT_CACHE_TTL_MS = 45_000;
+const REPORT_CACHE_TTL_MS = 90_000;
+const REPORT_STALE_TTL_MS = 15 * 60_000;
+const CROSS_CACHE_TTL_MS = 5 * 60_000;
+
 const reportCache = new Map<
   string,
-  { expiresAt: number; data: RechamadosMonitorResponse }
+  { fetchedAt: number; data: RechamadosMonitorResponse }
+>();
+
+const crossCache = new Map<
+  string,
+  { fetchedAt: number; rows: RawOcRow[] }
 >();
 
 export async function buildSameDayRechamadosReport(
   supabase: SupabaseClient,
-  options: { dateIso?: string; scope?: RechamadoScope; forceRefresh?: boolean } = {}
+  options: {
+    dateIso?: string;
+    scope?: RechamadoScope;
+    forceRefresh?: boolean;
+    fastOnly?: boolean;
+  } = {}
 ): Promise<RechamadosMonitorResponse> {
   const todayIso = getSaoPauloTodayIso();
   const dateIso =
@@ -227,21 +240,34 @@ export async function buildSameDayRechamadosReport(
   const nextIso = shiftIsoDate(dateIso, 1);
   const scope: RechamadoScope =
     options.scope === "all" ? "all" : "pitstop_involved";
+  const fastOnly = Boolean(options.fastOnly) && dateIso === todayIso;
 
   const cacheKey = `${dateIso}:${scope}`;
-  if (!options.forceRefresh) {
-    const cached = reportCache.get(cacheKey);
-    if (cached && cached.expiresAt > Date.now()) {
+  const cached = reportCache.get(cacheKey);
+  const nowMs = Date.now();
+
+  if (!options.forceRefresh && cached) {
+    const age = nowMs - cached.fetchedAt;
+    if (age < REPORT_CACHE_TTL_MS) {
+      return cached.data;
+    }
+    // No modo rápido, se houver cache stale ainda útil (< 15 min), devolve já enriquecido instantaneamente!
+    if (fastOnly && age < REPORT_STALE_TTL_MS && cached.data.enriched !== false) {
       return cached.data;
     }
   }
 
-  const cfg = await loadSofthubsConfig(supabase);
   let warning: string | null = null;
+  let useStaleFallback = false;
   let rawOcs: RawOcRow[] = [];
   let liveRequesters: WorkdeskRequester[] = [];
+  const enriched = !fastOnly;
 
   const softhubsPromise = (async () => {
+    if (fastOnly) {
+      return;
+    }
+    const cfg = await loadSofthubsConfig(supabase);
     if (!cfg.enabled || !cfg.username || !cfg.password) {
       warning = "Integração Softhubs desativada — exibindo apenas dados da TV ao vivo.";
       return;
@@ -249,18 +275,18 @@ export async function buildSameDayRechamadosReport(
     try {
       const dateRange = `abertura_data >= '${dateIso}T00:00:00' AND abertura_data < '${nextIso}T00:00:00'`;
       if (scope === "pitstop_involved") {
-        // Passo 1 rápido: busca só PITSTOP do dia (~7s sem ORDER BY no SQL Server)
+        // Passo 1 rápido: busca só PITSTOP do dia (~5s sem ORDER BY no SQL Server)
         const pitstopRows = await querySofthubs<RawOcRow>(cfg, {
           entity: "vw_innovation_incidentes_2",
           where: `${dateRange} AND fechou_setor = 'PITSTOP'`,
           perPage: 500,
           maxPages: 1,
-          timeoutMs: 22000,
+          timeoutMs: 20000,
           maxRetries: 2,
         });
         rawOcs.push(...pitstopRows);
 
-        // Passo 2 ultrarrápido (~1s): cruza apenas os clientes do PITSTOP em CHAT e ESPECIALISTA
+        // Passo 2 ultrarrápido (~0,5s): IDs numéricos sem aspas em chunks de 100
         const uniqueClientIds = Array.from(
           new Set(
             pitstopRows
@@ -270,32 +296,73 @@ export async function buildSameDayRechamadosReport(
         );
         if (uniqueClientIds.length > 0) {
           const chunks: string[][] = [];
-          for (let i = 0; i < uniqueClientIds.length; i += 180) {
-            chunks.push(uniqueClientIds.slice(i, i + 180));
+          for (let i = 0; i < uniqueClientIds.length; i += 100) {
+            chunks.push(uniqueClientIds.slice(i, i + 100));
           }
+
+          const fetchCrossChunk = (chunk: string[]) => {
+            const inList = chunk.join(",");
+            return querySofthubs<RawOcRow>(cfg, {
+              entity: "vw_innovation_incidentes_2",
+              where: `id IN (${inList}) AND ${dateRange} AND fechou_setor IN ('CHAT','ESPECIALISTA')`,
+              perPage: 500,
+              maxPages: 1,
+              timeoutMs: 15000,
+              maxRetries: 2,
+            });
+          };
+
           const crossResults = await Promise.allSettled(
-            chunks.map((chunk) => {
-              const inList = chunk.map((id) => `'${id}'`).join(",");
-              return querySofthubs<RawOcRow>(cfg, {
-                entity: "vw_innovation_incidentes_2",
-                where: `id IN (${inList}) AND ${dateRange} AND fechou_setor IN ('CHAT','ESPECIALISTA')`,
-                perPage: 500,
-                maxPages: 1,
-                timeoutMs: 12000,
-                maxRetries: 1,
-              });
-            })
+            chunks.map((chunk) => fetchCrossChunk(chunk))
           );
-          for (const cr of crossResults) {
+
+          const collectedCross: RawOcRow[] = [];
+          const failedChunks: string[][] = [];
+          crossResults.forEach((cr, idx) => {
             if (cr.status === "fulfilled") {
-              rawOcs.push(...cr.value);
+              collectedCross.push(...cr.value);
             } else {
-              warning = "Cruzamento com Chat/Especialista parcialmente indisponível no momento.";
+              failedChunks.push(chunks[idx]);
+            }
+          });
+
+          // Retry pontual apenas nos chunks que falharam (sem derrubar o resto)
+          let unresolvedFailures = 0;
+          if (failedChunks.length > 0) {
+            const retryRes = await Promise.allSettled(
+              failedChunks.map((chunk) => fetchCrossChunk(chunk))
+            );
+            for (const rr of retryRes) {
+              if (rr.status === "fulfilled") {
+                collectedCross.push(...rr.value);
+              } else {
+                unresolvedFailures += 1;
+              }
+            }
+          }
+
+          if (unresolvedFailures === 0) {
+            rawOcs.push(...collectedCross);
+            crossCache.set(dateIso, {
+              fetchedAt: Date.now(),
+              rows: collectedCross,
+            });
+          } else {
+            const cachedCross = crossCache.get(dateIso);
+            if (
+              cachedCross &&
+              Date.now() - cachedCross.fetchedAt < CROSS_CACHE_TTL_MS
+            ) {
+              rawOcs.push(...collectedCross, ...cachedCross.rows);
+            } else {
+              rawOcs.push(...collectedCross);
+              warning =
+                "Cruzamento com Chat/Especialista oscilou neste instante. Tente atualizar em alguns segundos.";
             }
           }
         }
       } else {
-        // Escopo "all": consulta os 3 setores em paralelo (evita timeout sequencial)
+        // Escopo "all": consulta os 3 setores em paralelo
         const sectors: Array<"PITSTOP" | "ESPECIALISTA" | "CHAT"> = [
           "PITSTOP",
           "ESPECIALISTA",
@@ -309,7 +376,7 @@ export async function buildSameDayRechamadosReport(
               perPage: 500,
               maxPages: 1,
               timeoutMs: 26000,
-              maxRetries: 1,
+              maxRetries: 2,
             })
           )
         );
@@ -326,6 +393,14 @@ export async function buildSameDayRechamadosReport(
         }
       }
     } catch (err) {
+      if (
+        cached &&
+        cached.data.enriched !== false &&
+        Date.now() - cached.fetchedAt < REPORT_STALE_TTL_MS
+      ) {
+        useStaleFallback = true;
+        return;
+      }
       warning =
         err instanceof Error
           ? `Softhubs: ${err.message}`
@@ -346,6 +421,13 @@ export async function buildSameDayRechamadosReport(
   })();
 
   await Promise.all([softhubsPromise, tvPromise]);
+
+  if (useStaleFallback && cached) {
+    return {
+      ...cached.data,
+      warning: "Softhubs oscilou momentaneamente — exibindo os últimos dados completos carregados.",
+    };
+  }
 
   // Agrupamento principal por clientId (ou nome normalizado se faltar id)
   interface ClientBucket {
@@ -437,9 +519,13 @@ export async function buildSameDayRechamadosReport(
     }
 
     let bucket = targetKey ? buckets.get(targetKey) : undefined;
-    const tvPhoneCalls = Number(req.callsToday ?? 0);
-    const tvTickets = Number(req.count ?? 0);
-    const tvCalls = Math.max(tvPhoneCalls, tvTickets);
+    const tvPhoneCalls = Math.max(0, Number(req.callsToday ?? 0));
+    const tvTotalCount = Math.max(0, Number(req.count ?? 0));
+    const tvTickets =
+      tvTotalCount > tvPhoneCalls
+        ? tvTotalCount - tvPhoneCalls
+        : Math.max(0, Number(req.activeTicketCount ?? 0));
+    const tvCalls = Math.max(tvPhoneCalls, tvTotalCount);
     const hasLiveOps = Array.isArray(req.activeOperators) && req.activeOperators.length > 0;
 
     if (!bucket && (tvCalls >= 2 || hasLiveOps)) {
@@ -474,6 +560,12 @@ export async function buildSameDayRechamadosReport(
       }
       if (bucket.entries.length === 0 && tvCalls >= 2) {
         const liveHandler = bucket.liveOperators[0]?.name || "Em fila / TV";
+        const breakdownText =
+          tvPhoneCalls > 0 && tvTickets > 0
+            ? `${tvPhoneCalls} ligação(ões) + ${tvTickets} chamado(s)/chat`
+            : tvPhoneCalls > 0
+              ? `${tvPhoneCalls} ligação(ões) na TV`
+              : `${tvCalls} chamado(s)/contatos na TV`;
         bucket.entries.push({
           ocId: null,
           channel: "TV_LIVE",
@@ -481,8 +573,10 @@ export async function buildSameDayRechamadosReport(
           isOpen: true,
           owner: liveHandler,
           openedBy: "Central TV",
-          reasonTitle: "Cliente reincidente detectado na TV (sem OC aberta ainda)",
-          reasonFull: `A TV Workdesk detectou ${tvCalls} entrada(s) deste cliente hoje.`,
+          reasonTitle: fastOnly
+            ? `${breakdownText} hoje (buscando OCs no Softhubs...)`
+            : "Cliente reincidente detectado na TV (sem OC aberta ainda)",
+          reasonFull: `A TV Workdesk detectou ${tvCalls} contato(s) deste cliente hoje (${breakdownText}).`,
           solutionSummary: "",
           solutionFull: "",
           isUrgent: bucket.liveOperators.some((o) => o.inCall),
@@ -650,12 +744,13 @@ export async function buildSameDayRechamadosReport(
     syncedAt: new Date().toISOString(),
     kpis,
     clients,
+    enriched,
     warning,
   };
 
-  if (!warning) {
+  if (enriched && !warning) {
     reportCache.set(cacheKey, {
-      expiresAt: Date.now() + REPORT_CACHE_TTL_MS,
+      fetchedAt: Date.now(),
       data: response,
     });
   }

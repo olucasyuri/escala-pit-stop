@@ -28,11 +28,13 @@ export async function GET(request: NextRequest) {
     const scope: RechamadoScope =
       rawScope === "all" ? "all" : "pitstop_involved";
     const forceRefresh = request.nextUrl.searchParams.get("refresh") === "1";
+    const fastOnly = request.nextUrl.searchParams.get("mode") === "fast";
 
     const report = await buildSameDayRechamadosReport(supabase, {
       dateIso: dateParam,
       scope,
       forceRefresh,
+      fastOnly,
     });
     return NextResponse.json(report, {
       status: 200,

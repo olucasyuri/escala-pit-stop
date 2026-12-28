@@ -64,6 +64,7 @@ export interface RechamadosMonitorResponse {
     totalRepeatEntries: number;
   };
   clients: SameDayRechamadoClient[];
+  enriched?: boolean;
   warning?: string | null;
 }
 
