@@ -9,12 +9,14 @@ import {
   ChevronDown,
   ChevronUp,
   Clock,
-  Download,
   Edit3,
+  FileSpreadsheet,
   FolderOpen,
   History,
   Loader2,
+  Lock,
   MessageSquare,
+  PenLine,
   PhoneCall,
   Plus,
   Radio,
@@ -33,6 +35,7 @@ import type { ControlDeskMember } from "@/types/schedule";
 import type {
   RechamadoActionRecipient,
   RechamadoChannel,
+  RechamadoEditLock,
   RechamadoScope,
   RechamadoTratativa,
   RechamadoTratativasResponse,
@@ -41,13 +44,9 @@ import type {
   SameDayRechamadoClient,
 } from "@/types/rechamados";
 
-type QuickFilter =
-  | "all"
-  | "untreated"
-  | "live"
-  | "crossed"
-  | "three_plus"
-  | "treated";
+type QueueTab = "pending" | "treated";
+type PendingFilter = "all" | "live" | "crossed" | "three_plus";
+type TreatedStatusFilter = "all" | RechamadoTratativaStatus;
 
 interface RechamadosMonitorTabProps {
   currentUser: AuthUser;
@@ -205,14 +204,6 @@ function channelBadge(ch: RechamadoChannel): { label: string; cls: string } {
   };
 }
 
-function csvCell(value: string | number | null | undefined): string {
-  const str = String(value ?? "").replace(/\r?\n/g, " ");
-  if (/[;"\n]/.test(str)) {
-    return `"${str.replace(/"/g, '""')}"`;
-  }
-  return str;
-}
-
 function isValidSnowflake(id: string): boolean {
   return /^\d{15,22}$/.test((id || "").trim());
 }
@@ -225,7 +216,11 @@ export function RechamadosMonitorTab({
   const todayIso = useMemo(() => getLocalTodayIso(), []);
   const [selectedDate, setSelectedDate] = useState<string>(todayIso);
   const [scope, setScope] = useState<RechamadoScope>("pitstop_involved");
-  const [filter, setFilter] = useState<QuickFilter>("all");
+  const [queueTab, setQueueTab] = useState<QueueTab>("pending");
+  const [pendingFilter, setPendingFilter] = useState<PendingFilter>("all");
+  const [treatedStatusFilter, setTreatedStatusFilter] =
+    useState<TreatedStatusFilter>("all");
+  const [treatedOwnerFilter, setTreatedOwnerFilter] = useState<string>("all");
   const [search, setSearch] = useState("");
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
 
@@ -233,10 +228,12 @@ export function RechamadosMonitorTab({
   const [loading, setLoading] = useState(true);
   const [enriching, setEnriching] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [exportingExcel, setExportingExcel] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Tratativas (Planilha Online — carrega em <200ms independente do Softhubs)
+  // Tratativas + Locks colaborativos em tempo real (polling 6s)
   const [tratativas, setTratativas] = useState<RechamadoTratativa[]>([]);
+  const [locks, setLocks] = useState<RechamadoEditLock[]>([]);
   const [tratativasLoading, setTratativasLoading] = useState(true);
   const [discordRecipients, setDiscordRecipients] = useState<
     RechamadoActionRecipient[]
@@ -255,12 +252,16 @@ export function RechamadosMonitorTab({
 
   // Slide-over Drawer de registro/edição de tratativa
   const [draft, setDraft] = useState<TratativaDraft | null>(null);
+  const [acquiringKey, setAcquiringKey] = useState<string | null>(null);
   const [savingDraft, setSavingDraft] = useState(false);
   const [draftError, setDraftError] = useState<string | null>(null);
   const [resendingId, setResendingId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const actionTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const reqSeqRef = useRef(0);
+  const heldLockRef = useRef<{ snapshotDate: string; clientKey: string } | null>(
+    null
+  );
 
   const notify = useCallback(
     (msg: string) => {
@@ -268,6 +269,60 @@ export function RechamadosMonitorTab({
     },
     [onToast]
   );
+
+  const releaseLock = useCallback(
+    async (
+      target: { snapshotDate: string; clientKey: string } | null,
+      useBeacon = false
+    ) => {
+      if (!target || !target.clientKey) return;
+      const payload = JSON.stringify({
+        action: "release",
+        snapshotDate: target.snapshotDate,
+        clientKey: target.clientKey,
+      });
+      if (
+        useBeacon &&
+        typeof navigator !== "undefined" &&
+        typeof navigator.sendBeacon === "function"
+      ) {
+        const blob = new Blob([payload], { type: "text/plain" });
+        navigator.sendBeacon("/api/rechamados/locks", blob);
+        return;
+      }
+      try {
+        await fetch("/api/rechamados/locks", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: payload,
+          keepalive: true,
+        });
+      } catch {
+        // fallback: lock expira automaticamente em 2 min
+      }
+    },
+    []
+  );
+
+  const closeDrawer = useCallback(() => {
+    const held = heldLockRef.current;
+    heldLockRef.current = null;
+    setDraft(null);
+    setDraftError(null);
+    if (held) {
+      setLocks((prev) =>
+        prev.filter(
+          (l) =>
+            !(
+              l.snapshotDate === held.snapshotDate &&
+              l.clientKey === held.clientKey &&
+              l.lockedByUserId === currentUser.id
+            )
+        )
+      );
+      void releaseLock(held);
+    }
+  }, [currentUser.id, releaseLock]);
 
   // Foco automático no campo "Ação Tomada" ao abrir o drawer
   useEffect(() => {
@@ -282,11 +337,66 @@ export function RechamadosMonitorTab({
   useEffect(() => {
     if (!draft) return;
     const onKey = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape") setDraft(null);
+      if (ev.key === "Escape") closeDrawer();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [draft]);
+  }, [draft, closeDrawer]);
+
+  // Libera lock ao sair da página ou fechar a aba
+  useEffect(() => {
+    const onBeforeUnload = () => {
+      if (heldLockRef.current) {
+        void releaseLock(heldLockRef.current, true);
+      }
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => {
+      window.removeEventListener("beforeunload", onBeforeUnload);
+      if (heldLockRef.current) {
+        void releaseLock(heldLockRef.current, true);
+        heldLockRef.current = null;
+      }
+    };
+  }, [releaseLock]);
+
+  // Heartbeat a cada 30s mantendo o lock ativo enquanto o drawer está aberto
+  useEffect(() => {
+    if (!draft || draft.isManual || !draft.clientKey) return;
+    const snapshotDate = selectedDate;
+    const clientKey = draft.clientKey;
+    const clientName = draft.clientName;
+
+    const id = window.setInterval(async () => {
+      try {
+        const res = await fetch("/api/rechamados/locks", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "heartbeat",
+            snapshotDate,
+            clientKey,
+            clientName,
+          }),
+        });
+        const json = (await res.json()) as {
+          ok?: boolean;
+          renewed?: boolean;
+          conflict?: boolean;
+          lock?: RechamadoEditLock;
+        };
+        if (json.conflict && json.lock) {
+          notify(
+            `⚠️ ${json.lock.lockedByName} assumiu a edição de ${clientName}.`
+          );
+        }
+      } catch {
+        // tenta no próximo ciclo
+      }
+    }, 30_000);
+
+    return () => window.clearInterval(id);
+  }, [draft, selectedDate, notify]);
 
   const responsibleOptions = useMemo(() => {
     const names = [
@@ -299,8 +409,8 @@ export function RechamadosMonitorTab({
   }, [controlDeskMembers, currentUser.displayName]);
 
   const loadTratativas = useCallback(
-    async (dateIso: string) => {
-      setTratativasLoading(true);
+    async (dateIso: string, silent = false) => {
+      if (!silent) setTratativasLoading(true);
       try {
         const res = await fetch(
           `/api/rechamados/tratativas?date=${encodeURIComponent(dateIso)}&t=${Date.now()}`,
@@ -313,26 +423,31 @@ export function RechamadosMonitorTab({
           throw new Error(json.error || `HTTP ${res.status}`);
         }
         setTratativas(json.tratativas || []);
-        const rec =
-          json.discordRecipients && json.discordRecipients.length > 0
-            ? json.discordRecipients
-            : [
-                { name: "Yuri", role: "Gestor", discordUserId: "" },
-                { name: "Diretor", role: "Diretoria", discordUserId: "" },
-              ];
-        setDiscordRecipients(rec);
-        setRecipientsDraft(rec);
-        setDiscordChannelId(json.discordChannelId || "");
-        setChannelIdDraft(json.discordChannelId || "");
-        setHasBotToken(Boolean(json.hasBotToken));
+        setLocks(json.locks || []);
+        if (!silent) {
+          const rec =
+            json.discordRecipients && json.discordRecipients.length > 0
+              ? json.discordRecipients
+              : [
+                  { name: "Yuri", role: "Gestor", discordUserId: "" },
+                  { name: "Diretor", role: "Diretoria", discordUserId: "" },
+                ];
+          setDiscordRecipients(rec);
+          setRecipientsDraft(rec);
+          setDiscordChannelId(json.discordChannelId || "");
+          setChannelIdDraft(json.discordChannelId || "");
+          setHasBotToken(Boolean(json.hasBotToken));
+        }
       } catch (err) {
-        notify(
-          err instanceof Error
-            ? err.message
-            : "Erro ao carregar tratativas do Control Desk."
-        );
+        if (!silent) {
+          notify(
+            err instanceof Error
+              ? err.message
+              : "Erro ao carregar tratativas do Control Desk."
+          );
+        }
       } finally {
-        setTratativasLoading(false);
+        if (!silent) setTratativasLoading(false);
       }
     },
     [notify]
@@ -376,7 +491,6 @@ export function RechamadosMonitorTab({
     []
   );
 
-  // Carregamento progressivo em 2 fases: TV instantânea (~0.5s) → Softhubs completo em background
   const loadProgressive = useCallback(
     async (dateIso: string, targetScope: RechamadoScope, isRefresh = false) => {
       const seq = ++reqSeqRef.current;
@@ -452,7 +566,6 @@ export function RechamadosMonitorTab({
         return;
       }
 
-      // Data anterior: busca relatório completo direto
       setLoading(true);
       setEnriching(false);
       try {
@@ -475,12 +588,26 @@ export function RechamadosMonitorTab({
     [fetchReport, notify, todayIso]
   );
 
+  // Carrega ao abrir ou trocar data/escopo
   useEffect(() => {
-    void loadTratativas(selectedDate);
+    void loadTratativas(selectedDate, false);
     void loadProgressive(selectedDate, scope, false);
   }, [selectedDate, scope, loadProgressive, loadTratativas]);
 
-  // Auto-atualização leve a cada 60s quando olhando hoje e sem drawer aberto
+  // Sincronização em tempo real entre as 3 Control Desk (tratativas + locks a cada 6s!)
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      if (
+        typeof document === "undefined" ||
+        document.visibilityState === "visible"
+      ) {
+        void loadTratativas(selectedDate, true);
+      }
+    }, 6_000);
+    return () => window.clearInterval(id);
+  }, [selectedDate, loadTratativas]);
+
+  // Auto-atualização da TV/radar a cada 60s quando olhando hoje e sem drawer aberto
   useEffect(() => {
     if (selectedDate !== todayIso || draft !== null) return;
     const id = window.setInterval(() => {
@@ -489,11 +616,10 @@ export function RechamadosMonitorTab({
         document.visibilityState === "visible"
       ) {
         void loadProgressive(selectedDate, scope, false);
-        void loadTratativas(selectedDate);
       }
     }, 60_000);
     return () => window.clearInterval(id);
-  }, [selectedDate, scope, todayIso, draft, loadProgressive, loadTratativas]);
+  }, [selectedDate, scope, todayIso, draft, loadProgressive]);
 
   const tratativaByKey = useMemo(() => {
     const map = new Map<string, RechamadoTratativa>();
@@ -502,6 +628,25 @@ export function RechamadosMonitorTab({
     }
     return map;
   }, [tratativas]);
+
+  const lockByKey = useMemo(() => {
+    const nowMs = Date.now();
+    const map = new Map<string, RechamadoEditLock>();
+    for (const l of locks) {
+      if (l.snapshotDate !== selectedDate) continue;
+      if (Date.parse(l.expiresAt) <= nowMs) continue;
+      map.set(l.clientKey, l);
+    }
+    return map;
+  }, [locks, selectedDate]);
+
+  const activeLocksByOthers = useMemo(
+    () =>
+      Array.from(lockByKey.values()).filter(
+        (l) => l.lockedByUserId !== currentUser.id
+      ),
+    [lockByKey, currentUser.id]
+  );
 
   const mergedRows = useMemo<MergedSheetRow[]>(() => {
     const rows: MergedSheetRow[] = [];
@@ -571,29 +716,80 @@ export function RechamadosMonitorTab({
     return rows;
   }, [data, tratativas, tratativaByKey]);
 
+  const pendingRows = useMemo(
+    () => mergedRows.filter((r) => r.tratativa === null),
+    [mergedRows]
+  );
+
+  const treatedRows = useMemo(
+    () => mergedRows.filter((r) => r.tratativa !== null),
+    [mergedRows]
+  );
+
   const counts = useMemo(() => {
-    const treated = mergedRows.filter((r) => r.tratativa !== null).length;
-    const untreated = mergedRows.filter((r) => r.tratativa === null).length;
-    const resolved = mergedRows.filter(
+    const resolved = treatedRows.filter(
       (r) => r.tratativa?.status === "resolvido"
     ).length;
-    const live = mergedRows.filter(
+    const livePending = pendingRows.filter(
       (r) => r.inLiveCallNow || r.inLiveChatNow
     ).length;
-    const crossed = mergedRows.filter((r) => r.crossedChatAndPhone).length;
-    const threePlus = mergedRows.filter((r) => r.entriesCount >= 3).length;
+    const liveTotal = mergedRows.filter(
+      (r) => r.inLiveCallNow || r.inLiveChatNow
+    ).length;
+    const crossedPending = pendingRows.filter((r) => r.crossedChatAndPhone).length;
+    const threePlusPending = pendingRows.filter((r) => r.entriesCount >= 3).length;
     const totalEntries = mergedRows.reduce((acc, r) => acc + r.entriesCount, 0);
-    return { treated, untreated, resolved, live, crossed, threePlus, totalEntries };
-  }, [mergedRows]);
+    return {
+      total: mergedRows.length,
+      pending: pendingRows.length,
+      treated: treatedRows.length,
+      resolved,
+      livePending,
+      liveTotal,
+      crossedPending,
+      threePlusPending,
+      totalEntries,
+    };
+  }, [mergedRows, pendingRows, treatedRows]);
 
-  const filteredRows = useMemo(() => {
+  // Contagem por responsável na aba Tratados
+  const ownerChips = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const r of treatedRows) {
+      const owner = r.tratativa?.responsibleName.trim() || "Não informado";
+      map.set(owner, (map.get(owner) || 0) + 1);
+    }
+    return Array.from(map.entries()).sort((a, b) =>
+      b[1] !== a[1] ? b[1] - a[1] : a[0].localeCompare(b[0], "pt-BR")
+    );
+  }, [treatedRows]);
+
+  const displayedRows = useMemo(() => {
+    const base = queueTab === "pending" ? pendingRows : treatedRows;
     const q = search.trim().toLowerCase();
-    return mergedRows.filter((r) => {
-      if (filter === "live" && !r.inLiveCallNow && !r.inLiveChatNow) return false;
-      if (filter === "crossed" && !r.crossedChatAndPhone) return false;
-      if (filter === "three_plus" && r.entriesCount < 3) return false;
-      if (filter === "untreated" && r.tratativa !== null) return false;
-      if (filter === "treated" && r.tratativa === null) return false;
+
+    return base.filter((r) => {
+      if (queueTab === "pending") {
+        if (pendingFilter === "live" && !r.inLiveCallNow && !r.inLiveChatNow) {
+          return false;
+        }
+        if (pendingFilter === "crossed" && !r.crossedChatAndPhone) return false;
+        if (pendingFilter === "three_plus" && r.entriesCount < 3) return false;
+      } else {
+        if (
+          treatedStatusFilter !== "all" &&
+          r.tratativa?.status !== treatedStatusFilter
+        ) {
+          return false;
+        }
+        if (
+          treatedOwnerFilter !== "all" &&
+          (r.tratativa?.responsibleName || "") !== treatedOwnerFilter
+        ) {
+          return false;
+        }
+      }
+
       if (!q) return true;
       return (
         r.clientName.toLowerCase().includes(q) ||
@@ -610,7 +806,15 @@ export function RechamadosMonitorTab({
           false)
       );
     });
-  }, [mergedRows, filter, search]);
+  }, [
+    queueTab,
+    pendingRows,
+    treatedRows,
+    pendingFilter,
+    treatedStatusFilter,
+    treatedOwnerFilter,
+    search,
+  ]);
 
   const missingDirectorId = useMemo(() => {
     const director = discordRecipients.find(
@@ -636,29 +840,111 @@ export function RechamadosMonitorTab({
       .join(" · ");
   }, [discordRecipients]);
 
-  const openDrawerForRow = (row: MergedSheetRow) => {
-    const t = row.tratativa;
-    setDraftError(null);
-    setDraft({
-      isManual: false,
-      clientKey: row.clientKey,
-      clientId: row.clientId,
-      clientName: row.clientName,
-      cityUf: row.cityUf,
-      entriesCount: row.entriesCount,
-      tvCallsToday: row.tvCallsToday,
-      tvTicketsToday: row.tvTicketsToday,
-      channels: row.channels,
-      currentHandler: row.currentHandler,
-      primaryReason: row.primaryReason,
-      problemSummary: row.problemSummary,
-      status: t?.status || "em_andamento",
-      responsibleName: t?.responsibleName || currentUser.displayName,
-      actionTags: t?.actionTags || [],
-      actionTaken: t?.actionTaken || "",
-      resolutionNote: t?.resolutionNote || "",
-      notifyDiscord: true,
-    });
+  const openDrawerForRow = async (row: MergedSheetRow) => {
+    if (acquiringKey) return;
+    const existingLock = lockByKey.get(row.clientKey);
+    const lockedByOther =
+      existingLock && existingLock.lockedByUserId !== currentUser.id
+        ? existingLock
+        : null;
+
+    let force = false;
+    if (lockedByOther) {
+      const ok = window.confirm(
+        `🔒 "${row.clientName}" está sendo editado agora por ${lockedByOther.lockedByName} (desde ${fmtShortTimeBrt(lockedByOther.lockedAt)}).\n\nDeseja assumir a edição mesmo assim? (Faça isso somente se ${lockedByOther.lockedByName} já tiver saído.)`
+      );
+      if (!ok) return;
+      force = true;
+    }
+
+    setAcquiringKey(row.clientKey);
+    try {
+      const res = await fetch("/api/rechamados/locks", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "acquire",
+          snapshotDate: selectedDate,
+          clientKey: row.clientKey,
+          clientName: row.clientName,
+          force,
+        }),
+      });
+      const json = (await res.json()) as {
+        ok?: boolean;
+        acquired?: boolean;
+        conflict?: boolean;
+        lock?: RechamadoEditLock;
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(json.error || `HTTP ${res.status}`);
+      }
+      if (json.conflict && json.lock) {
+        setLocks((prev) => {
+          const next = prev.filter(
+            (l) =>
+              !(
+                l.snapshotDate === json.lock!.snapshotDate &&
+                l.clientKey === json.lock!.clientKey
+              )
+          );
+          return [...next, json.lock!];
+        });
+        notify(
+          `🔒 ${json.lock.lockedByName} acabou de abrir "${row.clientName}" para tratar!`
+        );
+        return;
+      }
+
+      if (json.lock) {
+        heldLockRef.current = {
+          snapshotDate: selectedDate,
+          clientKey: row.clientKey,
+        };
+        setLocks((prev) => {
+          const next = prev.filter(
+            (l) =>
+              !(
+                l.snapshotDate === json.lock!.snapshotDate &&
+                l.clientKey === json.lock!.clientKey
+              )
+          );
+          return [...next, json.lock!];
+        });
+      }
+
+      const t = row.tratativa;
+      setDraftError(null);
+      setDraft({
+        isManual: false,
+        clientKey: row.clientKey,
+        clientId: row.clientId,
+        clientName: row.clientName,
+        cityUf: row.cityUf,
+        entriesCount: row.entriesCount,
+        tvCallsToday: row.tvCallsToday,
+        tvTicketsToday: row.tvTicketsToday,
+        channels: row.channels,
+        currentHandler: row.currentHandler,
+        primaryReason: row.primaryReason,
+        problemSummary: row.problemSummary,
+        status: t?.status || "em_andamento",
+        responsibleName: t?.responsibleName || currentUser.displayName,
+        actionTags: t?.actionTags || [],
+        actionTaken: t?.actionTaken || "",
+        resolutionNote: t?.resolutionNote || "",
+        notifyDiscord: true,
+      });
+    } catch (err) {
+      notify(
+        err instanceof Error
+          ? err.message
+          : "Não foi possível reservar este cliente para edição."
+      );
+    } finally {
+      setAcquiringKey(null);
+    }
   };
 
   const openManualDrawer = () => {
@@ -733,24 +1019,32 @@ export function RechamadosMonitorTab({
         throw new Error(json.error || `HTTP ${res.status}`);
       }
 
+      const saved = json.tratativa;
+      heldLockRef.current = null;
+      setLocks((prev) =>
+        prev.filter(
+          (l) =>
+            !(l.snapshotDate === selectedDate && l.clientKey === saved.clientKey)
+        )
+      );
       setTratativas((prev) => {
-        const next = prev.filter((item) => item.id !== json.tratativa!.id);
-        return [json.tratativa!, ...next];
+        const next = prev.filter((item) => item.id !== saved.id);
+        return [saved, ...next];
       });
       setDraft(null);
 
       if (draft.notifyDiscord) {
         if (json.discord?.sent) {
           notify(
-            `✅ Salvo e enviado pelo Lord Voldemort para: ${json.discord.targets.join(", ")}!`
+            `✅ "${saved.clientName}" movido para Tratados e enviado no Discord para: ${json.discord.targets.join(", ")}!`
           );
         } else {
           notify(
-            `⚠️ Salvo na planilha, mas o Discord não enviou: ${json.discord?.error || "verifique os IDs."}`
+            `⚠️ "${saved.clientName}" movido para Tratados, mas o Discord não enviou: ${json.discord?.error || "verifique os IDs."}`
           );
         }
       } else {
-        notify("✅ Tratativa salva na planilha online!");
+        notify(`✅ "${saved.clientName}" salvo e movido para a aba Tratados!`);
       }
     } catch (err) {
       setDraftError(
@@ -804,7 +1098,7 @@ export function RechamadosMonitorTab({
   const handleDeleteTratativa = async (tratativa: RechamadoTratativa) => {
     if (
       !window.confirm(
-        `Remover a tratativa de "${tratativa.clientName}" da planilha de ${selectedDate}?`
+        `Remover a tratativa de "${tratativa.clientName}"? O cliente voltará para a aba "Faltam Tratar".`
       )
     ) {
       return;
@@ -820,7 +1114,7 @@ export function RechamadosMonitorTab({
         throw new Error(json.error || `HTTP ${res.status}`);
       }
       setTratativas((prev) => prev.filter((item) => item.id !== tratativa.id));
-      notify("Tratativa removida da planilha.");
+      notify("Tratativa removida — cliente retornou para 'Faltam Tratar'.");
     } catch (err) {
       notify(err instanceof Error ? err.message : "Erro ao remover tratativa.");
     } finally {
@@ -886,72 +1180,66 @@ export function RechamadosMonitorTab({
     }
   };
 
-  const handleExportCsv = () => {
-    const header = [
-      "Data",
-      "Cliente",
-      "ID Cliente",
-      "Cidade/UF",
-      "Contatos Hoje",
-      "Ligacoes TV",
-      "Chamados/Chat TV",
-      "Canais",
-      "Atendente Atual",
-      "Motivo Principal",
-      "Status Tratativa",
-      "Responsavel Control Desk",
-      "Tags de Acao",
-      "Acao Tomada",
-      "Resultado / Proximo Passo",
-      "Discord Enviado Em",
-      "Destinatarios Discord",
-    ];
-    const lines = [header.map(csvCell).join(";")];
-    for (const r of filteredRows) {
-      const t = r.tratativa;
-      lines.push(
-        [
-          selectedDate,
-          r.clientName,
-          r.clientId || "",
-          r.cityUf,
-          r.entriesCount,
-          r.tvCallsToday,
-          r.tvTicketsToday,
-          r.channels.join(" + "),
-          r.currentHandler,
-          r.primaryReason,
-          t ? STATUS_META[t.status].label : "Sem tratativa",
-          t?.responsibleName || "",
-          t?.actionTags.join(", ") || "",
-          t?.actionTaken || "",
-          t?.resolutionNote || "",
-          t?.discordNotifiedAt ? fmtShortTimeBrt(t.discordNotifiedAt) : "",
-          t?.discordNotifiedTargets.join(", ") || "",
-        ]
-          .map(csvCell)
-          .join(";")
-      );
+  const handleExportExcel = async () => {
+    setExportingExcel(true);
+    try {
+      const res = await fetch("/api/rechamados/export-excel", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          dateIso: selectedDate,
+          scopeLabel:
+            scope === "pitstop_involved" ? "Minha Operação" : "Todos os Setores",
+          controlDeskNames: controlDeskMembers
+            .filter((m) => m.active)
+            .map((m) => m.name),
+          rows: mergedRows.map((r) => ({
+            clientKey: r.clientKey,
+            clientId: r.clientId,
+            clientName: r.clientName,
+            cityUf: r.cityUf,
+            entriesCount: r.entriesCount,
+            tvCallsToday: r.tvCallsToday,
+            tvTicketsToday: r.tvTicketsToday,
+            openOcsCount: r.openOcsCount,
+            inLiveCallNow: r.inLiveCallNow,
+            inLiveChatNow: r.inLiveChatNow,
+            crossedChatAndPhone: r.crossedChatAndPhone,
+            channels: r.channels,
+            currentHandler: r.currentHandler,
+            primaryReason: r.primaryReason,
+            problemSummary: r.problemSummary,
+            firstTime: r.firstTime,
+            lastTime: r.lastTime,
+          })),
+        }),
+      });
+      if (!res.ok) {
+        const errJson = (await res.json().catch(() => null)) as {
+          error?: string;
+        } | null;
+        throw new Error(errJson?.error || `HTTP ${res.status}`);
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `rechamados_controldesk_${selectedDate}.xlsx`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+      notify("📊 Excel organizado (.xlsx) baixado com 3 abas!");
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Erro ao exportar Excel.");
+    } finally {
+      setExportingExcel(false);
     }
-    const blob = new Blob(["\uFEFF" + lines.join("\r\n")], {
-      type: "text/csv;charset=utf-8;",
-    });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `planilha_rechamados_controldesk_${selectedDate}.csv`;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(url);
-    notify("Planilha CSV exportada com sucesso!");
   };
 
   const isToday = selectedDate === todayIso;
   const treatedPct =
-    mergedRows.length > 0
-      ? Math.round((counts.treated / mergedRows.length) * 100)
-      : 0;
+    counts.total > 0 ? Math.round((counts.treated / counts.total) * 100) : 0;
 
   return (
     <div className="w-full min-w-0 space-y-3.5">
@@ -970,7 +1258,7 @@ export function RechamadosMonitorTab({
                 {isToday && (
                   <span className="inline-flex items-center gap-1 rounded-full bg-rose-500/25 px-2 py-0.5 text-[10px] font-bold text-rose-200 ring-1 ring-rose-400/40">
                     <Radio className="h-2.5 w-2.5 animate-pulse" />
-                    TV ao vivo
+                    Sync 6s (3 Control Desk)
                   </span>
                 )}
                 {enriching && (
@@ -981,7 +1269,8 @@ export function RechamadosMonitorTab({
                 )}
               </div>
               <p className="truncate text-[11px] text-rose-100/75">
-                Disparo Discord (Lord Voldemort): <strong>{validRecipientSummary}</strong>
+                Disparo Discord (Lord Voldemort):{" "}
+                <strong>{validRecipientSummary}</strong>
               </p>
             </div>
           </div>
@@ -1055,13 +1344,17 @@ export function RechamadosMonitorTab({
 
             <button
               type="button"
-              onClick={handleExportCsv}
-              disabled={filteredRows.length === 0}
-              className="inline-flex items-center gap-1 rounded-lg border border-white/20 bg-white/10 px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-white/20 disabled:opacity-50"
-              title="Baixar planilha CSV compatível com Excel"
+              disabled={exportingExcel}
+              onClick={() => void handleExportExcel()}
+              className="inline-flex items-center gap-1 rounded-lg border border-emerald-300/60 bg-emerald-500/20 px-2.5 py-1.5 text-[11px] font-bold text-emerald-100 hover:bg-emerald-500/30 disabled:opacity-60"
+              title="Baixar Excel (.xlsx) organizado com Resumo, Tratados e Faltam Tratar"
             >
-              <Download className="h-3.5 w-3.5" />
-              CSV
+              {exportingExcel ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <FileSpreadsheet className="h-3.5 w-3.5" />
+              )}
+              Exportar Excel
             </button>
 
             <button
@@ -1069,7 +1362,7 @@ export function RechamadosMonitorTab({
               disabled={refreshing || loading}
               onClick={() => {
                 void loadProgressive(selectedDate, scope, true);
-                void loadTratativas(selectedDate);
+                void loadTratativas(selectedDate, false);
               }}
               className="inline-flex items-center gap-1 rounded-lg bg-rose-500 px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-rose-400 disabled:opacity-60"
             >
@@ -1082,6 +1375,22 @@ export function RechamadosMonitorTab({
         </div>
       </section>
 
+      {/* Banner de colaboração ativa (mostra se colegas estão editando algum cliente agora) */}
+      {activeLocksByOthers.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2 rounded-xl border border-indigo-300 bg-indigo-50 px-3.5 py-2 text-xs font-semibold text-indigo-950">
+          <PenLine className="h-4 w-4 shrink-0 text-indigo-600" />
+          <span>Em edição agora pela equipe:</span>
+          {activeLocksByOthers.map((lk) => (
+            <span
+              key={lk.clientKey}
+              className="inline-flex items-center gap-1 rounded-full bg-indigo-600 px-2.5 py-0.5 text-[11px] font-bold text-white"
+            >
+              {lk.lockedByName} → {lk.clientName || lk.clientKey}
+            </span>
+          ))}
+        </div>
+      )}
+
       {/* Painel Rápido de Destinatários Discord (Yuri & Diretor) */}
       {showRecipientsPanel && currentUser.isAdmin && (
         <section className="rounded-2xl border border-emerald-300 bg-emerald-50/80 p-4 shadow-sm">
@@ -1092,7 +1401,10 @@ export function RechamadosMonitorTab({
                 Quem recebe as tratativas pelo Lord Voldemort
               </h3>
               <p className="mt-0.5 text-xs text-slate-600">
-                Cole o <strong>Discord User ID</strong> do Diretor abaixo (Modo Desenvolvedor → perfil → <em>Copiar ID do Usuário</em>). Ele recebe <strong>somente</strong> as tratativas do Control Desk — zero spam.
+                Cole o <strong>Discord User ID</strong> do Diretor abaixo (Modo
+                Desenvolvedor → perfil → <em>Copiar ID do Usuário</em>). Ele
+                recebe <strong>somente</strong> as tratativas do Control Desk —
+                zero spam.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -1127,7 +1439,8 @@ export function RechamadosMonitorTab({
 
           {!hasBotToken && (
             <div className="mb-3 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-900">
-              ⚠️ O Bot Token do Lord Voldemort não está configurado na aba <strong>Discord Bot</strong>.
+              ⚠️ O Bot Token do Lord Voldemort não está configurado na aba{" "}
+              <strong>Discord Bot</strong>.
             </div>
           )}
 
@@ -1242,7 +1555,7 @@ export function RechamadosMonitorTab({
         </div>
       )}
 
-      {/* Faixa Slim de 4 Métricas (conteúdo útil já acima da dobra!) */}
+      {/* Faixa Slim de 4 Métricas */}
       <section className="grid grid-cols-2 gap-2.5 lg:grid-cols-4">
         <div className="flex items-center justify-between rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 shadow-sm">
           <div>
@@ -1250,7 +1563,7 @@ export function RechamadosMonitorTab({
               Rechamados Hoje
             </p>
             <p className="mt-0.5 text-xl font-black text-slate-900">
-              {mergedRows.length}
+              {counts.total}
               <span className="ml-1.5 text-[11px] font-semibold text-slate-400">
                 ({counts.totalEntries} contatos)
               </span>
@@ -1261,7 +1574,7 @@ export function RechamadosMonitorTab({
 
         <div
           className={`flex items-center justify-between rounded-xl border px-3.5 py-2.5 shadow-sm ${
-            counts.live > 0
+            counts.liveTotal > 0
               ? "border-rose-300 bg-rose-50"
               : "border-slate-200 bg-white"
           }`}
@@ -1271,7 +1584,7 @@ export function RechamadosMonitorTab({
               Em Atendimento Agora
             </p>
             <p className="mt-0.5 text-xl font-black text-rose-700">
-              {counts.live}
+              {counts.liveTotal}
               <span className="ml-1.5 text-[11px] font-semibold text-rose-500">
                 ao vivo
               </span>
@@ -1279,88 +1592,202 @@ export function RechamadosMonitorTab({
           </div>
           <PhoneCall
             className={`h-5 w-5 ${
-              counts.live > 0
+              counts.liveTotal > 0
                 ? "animate-pulse text-rose-600"
                 : "text-slate-300"
             }`}
           />
         </div>
 
-        <div
-          className={`flex items-center justify-between rounded-xl border px-3.5 py-2.5 shadow-sm ${
-            counts.untreated > 0
-              ? "border-amber-300 bg-amber-50/70"
+        <button
+          type="button"
+          onClick={() => setQueueTab("pending")}
+          className={`flex items-center justify-between rounded-xl border px-3.5 py-2.5 text-left shadow-sm transition ${
+            counts.pending > 0
+              ? "border-amber-300 bg-amber-50/70 hover:bg-amber-50"
               : "border-emerald-200 bg-emerald-50/60"
           }`}
         >
           <div>
             <p className="text-[10px] font-bold uppercase tracking-wider text-amber-800">
-              Pendentes Control Desk
+              Faltam Tratar
             </p>
             <p className="mt-0.5 text-xl font-black text-amber-900">
-              {counts.untreated}
+              {counts.pending}
               <span className="ml-1.5 text-[11px] font-semibold text-amber-700">
-                sem ação
+                pendente(s)
               </span>
             </p>
           </div>
           <AlertTriangle className="h-5 w-5 text-amber-600" />
-        </div>
+        </button>
 
-        <div className="flex items-center justify-between rounded-xl border border-emerald-200 bg-white px-3.5 py-2.5 shadow-sm">
+        <button
+          type="button"
+          onClick={() => setQueueTab("treated")}
+          className="flex items-center justify-between rounded-xl border border-emerald-200 bg-white px-3.5 py-2.5 text-left shadow-sm transition hover:bg-emerald-50/40"
+        >
           <div>
             <p className="text-[10px] font-bold uppercase tracking-wider text-emerald-700">
               Tratados / Resolvidos
             </p>
             <p className="mt-0.5 text-xl font-black text-emerald-700">
-              {counts.treated}/{mergedRows.length}
+              {counts.treated}/{counts.total}
               <span className="ml-1.5 text-[11px] font-semibold text-emerald-600">
                 ({treatedPct}% · {counts.resolved} res.)
               </span>
             </p>
           </div>
           <CheckCircle2 className="h-5 w-5 text-emerald-600" />
-        </div>
+        </button>
       </section>
 
-      {/* Barra Única de Filtros + Busca */}
-      <div className="flex flex-col gap-2.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 shadow-sm lg:flex-row lg:items-center lg:justify-between">
-        <div className="flex flex-wrap items-center gap-1.5">
-          {(
-            [
-              ["all", `Todos (${mergedRows.length})`],
-              ["untreated", `⏳ Sem tratativa (${counts.untreated})`],
-              ["live", `🔴 Ao vivo (${counts.live})`],
-              ["crossed", `🔀 Chat+Tel (${counts.crossed})`],
-              ["three_plus", `🔥 3+ vezes (${counts.threePlus})`],
-              ["treated", `✅ Tratados (${counts.treated})`],
-            ] as Array<[QuickFilter, string]>
-          ).map(([id, label]) => (
+      {/* ==================== ABAS PRINCIPAIS: FALTAM TRATAR vs TRATADOS ==================== */}
+      <div className="space-y-2.5 rounded-xl border border-slate-200 bg-white p-3 shadow-sm">
+        <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center lg:justify-between">
+          <div className="inline-flex w-full rounded-xl bg-slate-100 p-1 sm:w-auto">
             <button
-              key={id}
               type="button"
-              onClick={() => setFilter(id)}
-              className={`rounded-full px-2.5 py-1 text-[11px] font-bold transition ${
-                filter === id
-                  ? "bg-navy-900 text-white shadow-sm"
-                  : "border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100"
+              onClick={() => setQueueTab("pending")}
+              className={`inline-flex flex-1 items-center justify-center gap-2 rounded-lg px-4 py-2 text-xs font-extrabold transition sm:flex-none ${
+                queueTab === "pending"
+                  ? "bg-amber-500 text-white shadow-sm"
+                  : "text-slate-600 hover:text-slate-900"
               }`}
             >
-              {label}
+              <Clock className="h-3.5 w-3.5" />
+              Faltam Tratar
+              <span
+                className={`rounded-full px-2 py-0.5 font-mono text-[10px] ${
+                  queueTab === "pending"
+                    ? "bg-white/25 text-white"
+                    : "bg-amber-100 text-amber-900"
+                }`}
+              >
+                {counts.pending}
+              </span>
             </button>
-          ))}
+            <button
+              type="button"
+              onClick={() => setQueueTab("treated")}
+              className={`inline-flex flex-1 items-center justify-center gap-2 rounded-lg px-4 py-2 text-xs font-extrabold transition sm:flex-none ${
+                queueTab === "treated"
+                  ? "bg-emerald-700 text-white shadow-sm"
+                  : "text-slate-600 hover:text-slate-900"
+              }`}
+            >
+              <CheckCircle2 className="h-3.5 w-3.5" />
+              Tratados
+              <span
+                className={`rounded-full px-2 py-0.5 font-mono text-[10px] ${
+                  queueTab === "treated"
+                    ? "bg-white/25 text-white"
+                    : "bg-emerald-100 text-emerald-900"
+                }`}
+              >
+                {counts.treated}
+              </span>
+            </button>
+          </div>
+
+          <div className="relative w-full lg:w-72">
+            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Buscar cliente, atendente, ação ou OC..."
+              className="w-full rounded-lg border border-slate-300 bg-white py-1.5 pl-8 pr-3 text-xs focus:border-rose-500 focus:outline-none"
+            />
+          </div>
         </div>
 
-        <div className="relative w-full lg:w-72">
-          <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
-          <input
-            type="text"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Buscar cliente, atendente, ação ou OC..."
-            className="w-full rounded-lg border border-slate-300 bg-white py-1.5 pl-8 pr-3 text-xs focus:border-rose-500 focus:outline-none"
-          />
-        </div>
+        {/* Sub-filtros contextuais por aba */}
+        {queueTab === "pending" ? (
+          <div className="flex flex-wrap items-center gap-1.5 border-t border-slate-100 pt-2">
+            {(
+              [
+                ["all", `Todos (${counts.pending})`],
+                ["live", `🔴 Ao vivo (${counts.livePending})`],
+                ["crossed", `🔀 Chat+Tel (${counts.crossedPending})`],
+                ["three_plus", `🔥 3+ vezes (${counts.threePlusPending})`],
+              ] as Array<[PendingFilter, string]>
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setPendingFilter(id)}
+                className={`rounded-full px-2.5 py-1 text-[11px] font-bold transition ${
+                  pendingFilter === id
+                    ? "bg-navy-900 text-white shadow-sm"
+                    : "border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100"
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        ) : (
+          <div className="flex flex-col gap-2 border-t border-slate-100 pt-2 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(
+                [
+                  ["all", "Todos status"],
+                  ["resolvido", "✅ Resolvido"],
+                  ["em_andamento", "🛠️ Em andamento"],
+                  ["escalonado", "🚀 Escalonado"],
+                  ["aguardando_cliente", "⏳ Aguardando"],
+                ] as Array<[TreatedStatusFilter, string]>
+              ).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setTreatedStatusFilter(id)}
+                  className={`rounded-full px-2.5 py-1 text-[11px] font-bold transition ${
+                    treatedStatusFilter === id
+                      ? "bg-emerald-700 text-white shadow-sm"
+                      : "border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            {ownerChips.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1">
+                <span className="mr-1 text-[10px] font-bold uppercase text-slate-400">
+                  Quem tratou:
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setTreatedOwnerFilter("all")}
+                  className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                    treatedOwnerFilter === "all"
+                      ? "bg-slate-800 text-white"
+                      : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+                  }`}
+                >
+                  Todos ({treatedRows.length})
+                </button>
+                {ownerChips.map(([owner, qty]) => (
+                  <button
+                    key={owner}
+                    type="button"
+                    onClick={() => setTreatedOwnerFilter(owner)}
+                    className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                      treatedOwnerFilter === owner
+                        ? "bg-indigo-700 text-white"
+                        : "bg-indigo-50 text-indigo-800 hover:bg-indigo-100"
+                    }`}
+                  >
+                    {owner} ({qty})
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Lista Fluida Sem Scroll Horizontal (Botão Ação SEMPRE VISÍVEL!) */}
@@ -1371,29 +1798,53 @@ export function RechamadosMonitorTab({
             Carregando rechamados ao vivo da TV Workdesk...
           </p>
         </div>
-      ) : filteredRows.length === 0 ? (
-        <div className="rounded-2xl border border-emerald-200 bg-emerald-50/60 p-8 text-center text-xs font-semibold text-emerald-900">
-          {loading
-            ? "Carregando clientes reincidentes..."
-            : "Nenhum cliente encontrado neste filtro. Clique em '+ Manual' para lançar um registro."}
-        </div>
+      ) : displayedRows.length === 0 ? (
+        queueTab === "pending" && pendingRows.length === 0 ? (
+          <div className="rounded-2xl border border-emerald-200 bg-emerald-50/70 p-8 text-center">
+            <CheckCircle2 className="mx-auto mb-2 h-8 w-8 text-emerald-600" />
+            <p className="text-sm font-extrabold text-emerald-900">
+              Todos os rechamados do dia já foram tratados!
+            </p>
+            <p className="mt-1 text-xs text-emerald-800/80">
+              Clique na aba <strong>Tratados ({counts.treated})</strong> para
+              conferir ou baixe o relatório em <strong>Exportar Excel</strong>.
+            </p>
+          </div>
+        ) : (
+          <div className="rounded-2xl border border-slate-200 bg-slate-50 p-8 text-center text-xs font-semibold text-slate-600">
+            {loading
+              ? "Carregando clientes reincidentes..."
+              : queueTab === "pending"
+                ? "Nenhum cliente pendente neste filtro."
+                : "Nenhuma tratativa encontrada neste filtro."}
+          </div>
+        )
       ) : (
         <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
           {/* Cabeçalho Desktop */}
-          <div className="hidden border-b border-slate-200 bg-slate-50 px-4 py-2 text-[10px] font-bold uppercase tracking-wider text-slate-500 lg:grid lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1.45fr)_minmax(0,1.35fr)_156px] lg:gap-4">
+          <div className="hidden border-b border-slate-200 bg-slate-50 px-4 py-2 text-[10px] font-bold uppercase tracking-wider text-slate-500 lg:grid lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1.45fr)_minmax(0,1.35fr)_164px] lg:gap-4">
             <span>Cliente &amp; Contatos</span>
             <span>Motivo &amp; Histórico</span>
-            <span>Tratativa Control Desk</span>
+            <span>
+              {queueTab === "pending" ? "Status de Edição" : "Tratativa Control Desk"}
+            </span>
             <span className="text-right">Ação</span>
           </div>
 
           <div className="divide-y divide-slate-100">
-            {filteredRows.map((row) => {
+            {displayedRows.map((row) => {
               const t = row.tratativa;
               const sMeta = t ? STATUS_META[t.status] : null;
               const isLive = row.inLiveCallNow || row.inLiveChatNow;
               const isExp = expandedKey === row.clientKey;
               const hasEntries = (row.radarClient?.entries.length ?? 0) > 0;
+              const lock = lockByKey.get(row.clientKey) || null;
+              const lockedByOther =
+                lock && lock.lockedByUserId !== currentUser.id ? lock : null;
+              const lockedByMe =
+                lock && lock.lockedByUserId === currentUser.id ? lock : null;
+              const isAcquiring = acquiringKey === row.clientKey;
+
               const canDelete =
                 t &&
                 (currentUser.isAdmin ||
@@ -1406,17 +1857,30 @@ export function RechamadosMonitorTab({
                 <div
                   key={row.clientKey}
                   className={`transition ${
-                    isLive
-                      ? "bg-rose-50/40"
-                      : !t
-                        ? "bg-amber-50/15 hover:bg-amber-50/35"
-                        : "hover:bg-slate-50/80"
+                    lockedByOther
+                      ? "bg-indigo-50/75 ring-1 ring-inset ring-indigo-300"
+                      : isLive && !t
+                        ? "bg-rose-50/40"
+                        : !t
+                          ? "bg-amber-50/10 hover:bg-amber-50/30"
+                          : "hover:bg-slate-50/80"
                   }`}
                 >
-                  <div className="grid grid-cols-1 gap-3 px-4 py-3 lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1.45fr)_minmax(0,1.35fr)_156px] lg:items-start lg:gap-4">
+                  <div className="grid grid-cols-1 gap-3 px-4 py-3 lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1.45fr)_minmax(0,1.35fr)_164px] lg:items-start lg:gap-4">
                     {/* Coluna 1: Cliente & Contatos */}
                     <div className="min-w-0 space-y-1">
                       <div className="flex flex-wrap items-center gap-1">
+                        {lockedByOther && (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-indigo-600 px-2 py-0.5 text-[9px] font-extrabold text-white">
+                            <PenLine className="h-2.5 w-2.5 animate-pulse" />
+                            Editando: {lockedByOther.lockedByName}
+                          </span>
+                        )}
+                        {lockedByMe && (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-emerald-600 px-2 py-0.5 text-[9px] font-extrabold text-white">
+                            Você está editando
+                          </span>
+                        )}
                         {row.inLiveCallNow && (
                           <span className="inline-flex items-center gap-1 rounded bg-rose-600 px-1.5 py-0.5 text-[9px] font-extrabold text-white">
                             <PhoneCall className="h-2.5 w-2.5 animate-pulse" />
@@ -1457,7 +1921,7 @@ export function RechamadosMonitorTab({
 
                       <button
                         type="button"
-                        onClick={() => openDrawerForRow(row)}
+                        onClick={() => void openDrawerForRow(row)}
                         className="block max-w-full break-words text-left text-[13px] font-extrabold leading-snug text-slate-900 hover:text-emerald-700"
                       >
                         {row.clientName}
@@ -1539,9 +2003,20 @@ export function RechamadosMonitorTab({
                       </div>
                     </div>
 
-                    {/* Coluna 3: Tratativa Control Desk */}
+                    {/* Coluna 3: Status de Edição (Pendentes) OU Tratativa (Tratados) */}
                     <div className="min-w-0 space-y-1 text-xs">
-                      {t && sMeta ? (
+                      {lockedByOther ? (
+                        <div className="rounded-xl border border-indigo-200 bg-white/90 px-2.5 py-2 text-[11px] text-indigo-950">
+                          <p className="flex items-center gap-1 font-extrabold text-indigo-700">
+                            <Lock className="h-3 w-3" />
+                            Em edição por {lockedByOther.lockedByName}
+                          </p>
+                          <p className="mt-0.5 text-[10px] text-indigo-600">
+                            Desde {fmtShortTimeBrt(lockedByOther.lockedAt)} ·
+                            aguarde finalizar para evitar duplicidade.
+                          </p>
+                        </div>
+                      ) : t && sMeta ? (
                         <>
                           <div className="flex flex-wrap items-center gap-1.5">
                             <span
@@ -1549,7 +2024,7 @@ export function RechamadosMonitorTab({
                             >
                               {sMeta.emoji} {sMeta.shortLabel}
                             </span>
-                            <span className="text-[11px] font-bold text-slate-700">
+                            <span className="text-[11px] font-bold text-slate-800">
                               {t.responsibleName}
                             </span>
                             <span className="font-mono text-[10px] text-slate-400">
@@ -1579,34 +2054,45 @@ export function RechamadosMonitorTab({
                           ) : null}
                         </>
                       ) : (
-                        <button
-                          type="button"
-                          onClick={() => openDrawerForRow(row)}
-                          className="inline-flex flex-col items-start gap-1 text-left"
-                        >
+                        <div className="space-y-0.5">
                           <span className="inline-flex rounded-full border border-dashed border-amber-300 bg-amber-50 px-2 py-0.5 text-[10px] font-bold text-amber-800">
-                            ⏳ Sem tratativa
+                            ⏳ Livre para tratar
                           </span>
-                          <span className="text-[11px] text-slate-400 hover:text-emerald-700">
-                            Clique para registrar a ação tomada
-                          </span>
-                        </button>
+                          <p className="text-[11px] text-slate-400">
+                            Ao abrir, fica sinalizado para a equipe.
+                          </p>
+                        </div>
                       )}
                     </div>
 
-                    {/* Coluna 4: Ação (SEMPRE VISÍVEL, NUNCA SAI DA TELA!) */}
-                    <div className="flex shrink-0 flex-row items-center gap-1.5 lg:w-[156px] lg:flex-col lg:items-stretch">
+                    {/* Coluna 4: Ação (SEMPRE VISÍVEL!) */}
+                    <div className="flex shrink-0 flex-row items-center gap-1.5 lg:w-[164px] lg:flex-col lg:items-stretch">
                       <button
                         type="button"
-                        onClick={() => openDrawerForRow(row)}
-                        className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl px-3 py-2 text-xs font-extrabold transition lg:w-full ${
-                          t
-                            ? "border border-slate-300 bg-white text-slate-800 hover:bg-slate-100"
-                            : "bg-emerald-700 text-white shadow-sm hover:bg-emerald-600"
+                        disabled={isAcquiring}
+                        onClick={() => void openDrawerForRow(row)}
+                        className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl px-3 py-2 text-xs font-extrabold transition disabled:opacity-60 lg:w-full ${
+                          lockedByOther
+                            ? "border border-indigo-300 bg-indigo-100 text-indigo-900 hover:bg-indigo-200"
+                            : t
+                              ? "border border-slate-300 bg-white text-slate-800 hover:bg-slate-100"
+                              : "bg-emerald-700 text-white shadow-sm hover:bg-emerald-600"
                         }`}
                       >
-                        <Edit3 className="h-3.5 w-3.5 shrink-0" />
-                        <span>{t ? "Editar Ação" : "Registrar Ação"}</span>
+                        {isAcquiring ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : lockedByOther ? (
+                          <Lock className="h-3.5 w-3.5 shrink-0" />
+                        ) : (
+                          <Edit3 className="h-3.5 w-3.5 shrink-0" />
+                        )}
+                        <span className="truncate">
+                          {lockedByOther
+                            ? `Com ${lockedByOther.lockedByName.split(" ")[0]}`
+                            : t
+                              ? "Editar Ação"
+                              : "Registrar Ação"}
+                        </span>
                       </button>
 
                       {t && (
@@ -1630,7 +2116,7 @@ export function RechamadosMonitorTab({
                               type="button"
                               disabled={deletingId === t.id}
                               onClick={() => void handleDeleteTratativa(t)}
-                              title="Excluir tratativa"
+                              title="Excluir e voltar para Faltam Tratar"
                               className="inline-flex items-center justify-center rounded-lg border border-rose-200 bg-white p-1.5 text-rose-600 hover:bg-rose-50 disabled:opacity-50"
                             >
                               <Trash2 className="h-3 w-3" />
@@ -1710,7 +2196,7 @@ export function RechamadosMonitorTab({
       {draft && (
         <div
           className="fixed inset-0 z-50 flex justify-end bg-slate-950/50 backdrop-blur-[2px]"
-          onClick={() => setDraft(null)}
+          onClick={closeDrawer}
         >
           <aside
             className="flex h-full w-full max-w-lg flex-col bg-white shadow-2xl"
@@ -1719,11 +2205,19 @@ export function RechamadosMonitorTab({
             {/* Topo Fixo */}
             <div className="flex shrink-0 items-start justify-between gap-3 border-b border-slate-200 bg-gradient-to-r from-[#0b231b] to-[#112038] px-5 py-4 text-white">
               <div className="min-w-0">
-                <span className="inline-block rounded bg-emerald-500/25 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-emerald-200">
-                  {draft.isManual
-                    ? "Lançamento Manual"
-                    : "Tratativa Control Desk"}
-                </span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="inline-block rounded bg-emerald-500/25 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-emerald-200">
+                    {draft.isManual
+                      ? "Lançamento Manual"
+                      : "Tratativa Control Desk"}
+                  </span>
+                  {!draft.isManual && (
+                    <span className="inline-flex items-center gap-1 rounded bg-indigo-500/30 px-2 py-0.5 text-[10px] font-bold text-indigo-100">
+                      <Lock className="h-2.5 w-2.5" />
+                      Reservado para {currentUser.displayName}
+                    </span>
+                  )}
+                </div>
                 <h3 className="mt-1 break-words text-sm font-extrabold">
                   {draft.isManual
                     ? "Registrar Novo Cliente Reincidente"
@@ -1744,7 +2238,7 @@ export function RechamadosMonitorTab({
               </div>
               <button
                 type="button"
-                onClick={() => setDraft(null)}
+                onClick={closeDrawer}
                 className="rounded-lg p-1.5 text-slate-300 hover:bg-white/10 hover:text-white"
               >
                 <X className="h-5 w-5" />
@@ -1959,38 +2453,45 @@ export function RechamadosMonitorTab({
                 <div className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-900">
                   <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" />
                   <span>
-                    O <strong>Discord User ID do Diretor</strong> ainda não foi cadastrado — por enquanto o envio vai apenas para os demais IDs válidos.
+                    O <strong>Discord User ID do Diretor</strong> ainda não foi
+                    cadastrado — por enquanto o envio vai apenas para os demais
+                    IDs válidos.
                   </span>
                 </div>
               )}
             </div>
 
             {/* Rodapé Fixo */}
-            <div className="flex shrink-0 items-center justify-end gap-2 border-t border-slate-200 bg-slate-50 px-5 py-3">
-              <button
-                type="button"
-                onClick={() => setDraft(null)}
-                className="rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-bold text-slate-700 hover:bg-slate-100"
-              >
-                Cancelar
-              </button>
-              <button
-                type="button"
-                disabled={savingDraft}
-                onClick={() => void handleSaveDraft()}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 px-4 py-2 text-xs font-extrabold text-white shadow-sm hover:bg-emerald-600 disabled:opacity-60"
-              >
-                {savingDraft ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : draft.notifyDiscord ? (
-                  <Send className="h-3.5 w-3.5" />
-                ) : (
-                  <Save className="h-3.5 w-3.5" />
-                )}
-                {draft.notifyDiscord
-                  ? "Salvar & Enviar no Discord"
-                  : "Salvar Tratativa"}
-              </button>
+            <div className="flex shrink-0 items-center justify-between gap-2 border-t border-slate-200 bg-slate-50 px-5 py-3">
+              <span className="text-[10px] font-medium text-slate-500">
+                Ao salvar, vai para <strong>Tratados</strong>.
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={closeDrawer}
+                  className="rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-bold text-slate-700 hover:bg-slate-100"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  disabled={savingDraft}
+                  onClick={() => void handleSaveDraft()}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 px-4 py-2 text-xs font-extrabold text-white shadow-sm hover:bg-emerald-600 disabled:opacity-60"
+                >
+                  {savingDraft ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : draft.notifyDiscord ? (
+                    <Send className="h-3.5 w-3.5" />
+                  ) : (
+                    <Save className="h-3.5 w-3.5" />
+                  )}
+                  {draft.notifyDiscord
+                    ? "Salvar & Enviar no Discord"
+                    : "Salvar Tratativa"}
+                </button>
+              </div>
             </div>
           </aside>
         </div>

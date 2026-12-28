@@ -109,9 +109,20 @@ export interface RechamadoActionRecipient {
   discordUserId: string;
 }
 
+export interface RechamadoEditLock {
+  snapshotDate: string;
+  clientKey: string;
+  clientName: string | null;
+  lockedByUserId: string;
+  lockedByName: string;
+  lockedAt: string;
+  expiresAt: string;
+}
+
 export interface RechamadoTratativasResponse {
   dateIso: string;
   tratativas: RechamadoTratativa[];
+  locks: RechamadoEditLock[];
   discordRecipients: RechamadoActionRecipient[];
   discordChannelId: string;
   hasBotToken: boolean;

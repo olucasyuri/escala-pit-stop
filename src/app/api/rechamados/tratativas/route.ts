@@ -11,6 +11,7 @@ import {
 } from "@/lib/discordVoldemort";
 import type {
   RechamadoChannel,
+  RechamadoEditLock,
   RechamadoTratativa,
   RechamadoTratativaStatus,
   RechamadoTratativasResponse,
@@ -132,6 +133,28 @@ function mapRow(row: RawTratativaRow): RechamadoTratativa {
   };
 }
 
+interface RawLockRow {
+  snapshot_date: string;
+  client_key: string;
+  client_name: string | null;
+  locked_by_user_id: string;
+  locked_by_name: string;
+  locked_at: string;
+  expires_at: string;
+}
+
+function mapLockRow(row: RawLockRow): RechamadoEditLock {
+  return {
+    snapshotDate: String(row.snapshot_date).slice(0, 10),
+    clientKey: row.client_key,
+    clientName: row.client_name,
+    lockedByUserId: row.locked_by_user_id,
+    lockedByName: row.locked_by_name,
+    lockedAt: row.locked_at,
+    expiresAt: row.expires_at,
+  };
+}
+
 export async function GET(request: NextRequest) {
   noStore();
   const user = getServerSessionUser();
@@ -149,13 +172,19 @@ export async function GET(request: NextRequest) {
       rawDate && /^\d{4}-\d{2}-\d{2}$/.test(rawDate)
         ? rawDate
         : getSaoPauloTodayIso();
+    const nowIso = new Date().toISOString();
 
-    const [rowsRes, cfg] = await Promise.all([
+    const [rowsRes, locksRes, cfg] = await Promise.all([
       supabase
         .from("rechamado_tratativas")
         .select("*")
         .eq("snapshot_date", dateIso)
         .order("updated_at", { ascending: false }),
+      supabase
+        .from("rechamado_locks")
+        .select("*")
+        .eq("snapshot_date", dateIso)
+        .gt("expires_at", nowIso),
       loadDiscordConfig(supabase),
     ]);
 
@@ -166,6 +195,7 @@ export async function GET(request: NextRequest) {
     const payload: RechamadoTratativasResponse = {
       dateIso,
       tratativas: ((rowsRes.data || []) as RawTratativaRow[]).map(mapRow),
+      locks: ((locksRes.data || []) as RawLockRow[]).map(mapLockRow),
       discordRecipients: cfg.rechamadoActionRecipients,
       discordChannelId: cfg.rechamadoActionChannelId,
       hasBotToken: Boolean(cfg.botToken),
@@ -381,6 +411,13 @@ export async function POST(request: NextRequest) {
         { status: 500 }
       );
     }
+
+    // Libera imediatamente o lock de edição desse cliente após salvar
+    await supabase
+      .from("rechamado_locks")
+      .delete()
+      .eq("snapshot_date", snapshotDate)
+      .eq("client_key", clientKey);
 
     let savedTratativa = mapRow(saveRes.data as RawTratativaRow);
     let discord: { sent: boolean; targets: string[]; error: string | null } | null =
