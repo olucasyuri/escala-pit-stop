@@ -1,10 +1,16 @@
 export type RechamadoScope = "pitstop_involved" | "all";
 
-export type RechamadoChannel = "PITSTOP" | "CHAT" | "ESPECIALISTA" | "TV_LIVE";
+export type RechamadoChannel =
+  | "PITSTOP"
+  | "CHAT"
+  | "ESPECIALISTA"
+  | "TV_LIVE"
+  | "OUTRO_SETOR";
 
 export interface RechamadoEntryItem {
   ocId: number | null;
   channel: RechamadoChannel;
+  sectorName?: string;
   timeHHMM: string;
   isOpen: boolean;
   owner: string;

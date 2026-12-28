@@ -64,6 +64,7 @@ const VALID_CHANNELS = new Set<RechamadoChannel>([
   "CHAT",
   "ESPECIALISTA",
   "TV_LIVE",
+  "OUTRO_SETOR",
 ]);
 
 function normalizeStatus(raw: unknown): RechamadoTratativaStatus {

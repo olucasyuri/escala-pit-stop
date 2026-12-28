@@ -3061,6 +3061,7 @@ function formatChannelLabelPt(ch: RechamadoChannel | string): string {
   if (up === "CHAT") return "Chat";
   if (up === "ESPECIALISTA") return "Especialista";
   if (up === "TV_LIVE") return "Telefone";
+  if (up === "OUTRO_SETOR") return "Outros Setores";
   return "PITSTOP";
 }
 

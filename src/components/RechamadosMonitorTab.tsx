@@ -198,6 +198,12 @@ function channelBadge(ch: RechamadoChannel): { label: string; cls: string } {
       cls: "bg-rose-50 text-rose-800 border-rose-200",
     };
   }
+  if (ch === "OUTRO_SETOR") {
+    return {
+      label: "Outros Setores",
+      cls: "bg-slate-100 text-slate-700 border-slate-300",
+    };
+  }
   return {
     label: "PITSTOP",
     cls: "bg-sky-50 text-sky-800 border-sky-200",
@@ -236,6 +242,7 @@ export function RechamadosMonitorTab({
   const [data, setData] = useState<RechamadosMonitorResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [enriching, setEnriching] = useState(false);
+  const [enrichFailed, setEnrichFailed] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [exportingExcel, setExportingExcel] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -553,11 +560,13 @@ export function RechamadosMonitorTab({
 
       if (isRefresh) {
         setRefreshing(true);
+        setEnrichFailed(false);
         try {
           const full = await fetchReport(dateIso, targetScope, { refresh: true });
           if (seq === reqSeqRef.current && full) {
             setData(full);
             setEnriching(false);
+            setEnrichFailed(full.enriched === false);
           }
         } catch (err) {
           if (seq === reqSeqRef.current) {
@@ -579,6 +588,7 @@ export function RechamadosMonitorTab({
       const isTodayTarget = dateIso === todayIso;
       if (isTodayTarget) {
         setLoading(true);
+        setEnrichFailed(false);
         try {
           const fast = await fetchReport(dateIso, targetScope, { fast: true });
           if (seq !== reqSeqRef.current) return;
@@ -587,24 +597,36 @@ export function RechamadosMonitorTab({
             setLoading(false);
             if (fast.enriched === false) {
               setEnriching(true);
-              try {
-                const full = await fetchReport(dateIso, targetScope);
-                if (seq === reqSeqRef.current && full) {
-                  setData(full);
+              let enrichedOk = false;
+              for (let attempt = 0; attempt < 2; attempt++) {
+                try {
+                  if (attempt > 0) {
+                    await new Promise((resolve) => window.setTimeout(resolve, 3000));
+                    if (seq !== reqSeqRef.current) return;
+                  }
+                  const full = await fetchReport(dateIso, targetScope);
+                  if (seq === reqSeqRef.current && full) {
+                    setData(full);
+                    enrichedOk = full.enriched !== false;
+                    break;
+                  }
+                } catch (bgErr) {
+                  if (attempt === 1 && seq === reqSeqRef.current) {
+                    notify(
+                      bgErr instanceof Error
+                        ? `Agenda (Softhubs): ${bgErr.message}`
+                        : "Não foi possível carregar detalhes da Agenda (Softhubs) agora."
+                    );
+                  }
                 }
-              } catch (bgErr) {
-                if (seq === reqSeqRef.current) {
-                  notify(
-                    bgErr instanceof Error
-                      ? bgErr.message
-                      : "Não foi possível carregar detalhes do Softhubs agora."
-                  );
-                }
-              } finally {
-                if (seq === reqSeqRef.current) setEnriching(false);
+              }
+              if (seq === reqSeqRef.current) {
+                setEnriching(false);
+                setEnrichFailed(!enrichedOk);
               }
             } else {
               setEnriching(false);
+              setEnrichFailed(false);
             }
           }
         } catch (err) {
@@ -1370,6 +1392,11 @@ export function RechamadosMonitorTab({
                     Buscando motivos no Softhubs...
                   </span>
                 )}
+                {!enriching && !loading && data?.enriched !== false && data && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/25 px-2 py-0.5 text-[10px] font-bold text-emerald-100 ring-1 ring-emerald-400/40">
+                    ✓ TV + Agenda completos
+                  </span>
+                )}
               </div>
               <p className="truncate text-[11px] text-rose-100/75">
                 Disparo Discord (Lord Voldemort):{" "}
@@ -1655,6 +1682,22 @@ export function RechamadosMonitorTab({
       {data?.warning && (
         <div className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2 text-xs font-semibold text-amber-900">
           ⚠️ {data.warning}
+        </div>
+      )}
+      {isToday && !enriching && !loading && (enrichFailed || data?.enriched === false) && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs font-semibold text-amber-950">
+          <span>
+            ⚠️ Exibindo apenas os clientes da TV Workdesk — a Agenda (Softhubs) oscilou neste momento.
+          </span>
+          <button
+            type="button"
+            disabled={refreshing}
+            onClick={() => void loadProgressive(selectedDate, scope, true)}
+            className="inline-flex items-center gap-1 rounded-lg bg-amber-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-amber-500 disabled:opacity-60"
+          >
+            <RefreshCw className={`h-3 w-3 ${refreshing ? "animate-spin" : ""}`} />
+            Tentar carregar Agenda agora
+          </button>
         </div>
       )}
 
@@ -2253,7 +2296,9 @@ export function RechamadosMonitorTab({
                                   <span
                                     className={`rounded border px-1.5 py-0.5 text-[9px] font-bold ${cb.cls}`}
                                   >
-                                    {cb.label}
+                                    {e.channel === "OUTRO_SETOR" && e.sectorName
+                                      ? e.sectorName
+                                      : cb.label}
                                   </span>
                                   {e.ocId && (
                                     <span className="font-mono font-bold text-slate-800">

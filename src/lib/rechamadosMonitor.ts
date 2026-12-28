@@ -161,13 +161,15 @@ function toChannel(setor: string): RechamadoChannel {
   const up = setor.trim().toUpperCase();
   if (up === "CHAT") return "CHAT";
   if (up === "ESPECIALISTA") return "ESPECIALISTA";
-  return "PITSTOP";
+  if (up === "PITSTOP" || up === "TELEMARKETING") return "PITSTOP";
+  return "OUTRO_SETOR";
 }
 
 function channelLabelPt(ch: RechamadoChannel): string {
   if (ch === "CHAT") return "Chat";
   if (ch === "ESPECIALISTA") return "Especialista";
   if (ch === "TV_LIVE") return "Telefone ao Vivo";
+  if (ch === "OUTRO_SETOR") return "Outros Setores";
   return "PITSTOP";
 }
 
@@ -275,18 +277,18 @@ export async function buildSameDayRechamadosReport(
     try {
       const dateRange = `abertura_data >= '${dateIso}T00:00:00' AND abertura_data < '${nextIso}T00:00:00'`;
       if (scope === "pitstop_involved") {
-        // Passo 1 rápido: busca só PITSTOP do dia (~5s sem ORDER BY no SQL Server)
+        // Passo 1 rápido: busca PITSTOP + TELEMARKETING do dia (maxPages: 2 evita corte em dias de pico!)
         const pitstopRows = await querySofthubs<RawOcRow>(cfg, {
           entity: "vw_innovation_incidentes_2",
-          where: `${dateRange} AND fechou_setor = 'PITSTOP'`,
+          where: `${dateRange} AND fechou_setor IN ('PITSTOP','TELEMARKETING')`,
           perPage: 500,
-          maxPages: 1,
-          timeoutMs: 20000,
-          maxRetries: 2,
+          maxPages: 2,
+          timeoutMs: 22000,
+          maxRetries: 3,
         });
         rawOcs.push(...pitstopRows);
 
-        // Passo 2 ultrarrápido (~0,5s): IDs numéricos sem aspas em chunks de 100
+        // Passo 2 ultrarrápido (~0,7s): cruza TODOS os outros setores operacionais (exceto DESATIVADO)
         const uniqueClientIds = Array.from(
           new Set(
             pitstopRows
@@ -304,11 +306,11 @@ export async function buildSameDayRechamadosReport(
             const inList = chunk.join(",");
             return querySofthubs<RawOcRow>(cfg, {
               entity: "vw_innovation_incidentes_2",
-              where: `id IN (${inList}) AND ${dateRange} AND fechou_setor IN ('CHAT','ESPECIALISTA')`,
+              where: `id IN (${inList}) AND ${dateRange} AND fechou_setor NOT IN ('PITSTOP','TELEMARKETING','DESATIVADO')`,
               perPage: 500,
-              maxPages: 1,
-              timeoutMs: 15000,
-              maxRetries: 2,
+              maxPages: 2,
+              timeoutMs: 16000,
+              maxRetries: 3,
             });
           };
 
@@ -486,9 +488,11 @@ export async function buildSameDayRechamadosReport(
     const timeRaw = String(raw.abertura_hora || "").trim();
     const timeHHMM = /^\d{2}:\d{2}/.test(timeRaw) ? timeRaw.slice(0, 5) : "--:--";
 
+    const rawSector = String(raw.fechou_setor || "PITSTOP").trim().toUpperCase();
     bucket.entries.push({
       ocId: ocId || null,
-      channel: toChannel(String(raw.fechou_setor || "PITSTOP")),
+      channel: toChannel(rawSector),
+      sectorName: rawSector,
       timeHHMM,
       isOpen: !termino,
       owner,
@@ -521,14 +525,17 @@ export async function buildSameDayRechamadosReport(
     let bucket = targetKey ? buckets.get(targetKey) : undefined;
     const tvPhoneCalls = Math.max(0, Number(req.callsToday ?? 0));
     const tvTotalCount = Math.max(0, Number(req.count ?? 0));
+    const activeTicketCount = Math.max(0, Number(req.activeTicketCount ?? 0));
     const tvTickets =
       tvTotalCount > tvPhoneCalls
         ? tvTotalCount - tvPhoneCalls
-        : Math.max(0, Number(req.activeTicketCount ?? 0));
+        : activeTicketCount;
     const tvCalls = Math.max(tvPhoneCalls, tvTotalCount);
     const hasLiveOps = Array.isArray(req.activeOperators) && req.activeOperators.length > 0;
+    const qualifiesTvRepeat =
+      tvCalls >= 2 || (tvPhoneCalls >= 1 && tvTotalCount >= 1 && tvPhoneCalls + tvTickets >= 2);
 
-    if (!bucket && (tvCalls >= 2 || hasLiveOps)) {
+    if (!bucket && (qualifiesTvRepeat || hasLiveOps)) {
       const ck = `tv:${reqNorm}`;
       bucket = {
         clientKey: ck,
@@ -558,7 +565,7 @@ export async function buildSameDayRechamadosReport(
           });
         }
       }
-      if (bucket.entries.length === 0 && tvCalls >= 2) {
+      if (bucket.entries.length === 0 && qualifiesTvRepeat) {
         const liveHandler = bucket.liveOperators[0]?.name || "Em fila / TV";
         const breakdownText =
           tvPhoneCalls > 0 && tvTickets > 0
