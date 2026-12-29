@@ -1423,6 +1423,9 @@ export function RechamadosMonitorTab({
                     ✓ TV + Agenda completos
                   </span>
                 )}
+                <span className="inline-flex items-center gap-1 rounded-full bg-indigo-500/25 px-2 py-0.5 text-[10px] font-bold text-indigo-100 ring-1 ring-indigo-300/40">
+                  Somente Técnico · sem Financeiro/Comercial
+                </span>
               </div>
               <p className="truncate text-[11px] text-rose-100/75">
                 Disparo Discord (Lord Voldemort):{" "}

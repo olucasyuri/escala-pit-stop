@@ -185,7 +185,7 @@ const SECTION_META: Record<
   },
   rechamados: {
     title: "Rechamados do Dia — Radar ao Vivo",
-    subtitle: "Clientes que entraram 2+ vezes hoje (Telefone + Chat + PITSTOP + Especialista)",
+    subtitle: "Clientes com 2+ contatos técnicos hoje (exclui Financeiro e Comercial)",
   },
   rhid: {
     title: "Ponto & Pausas — RHiD",

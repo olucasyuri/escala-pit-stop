@@ -2,6 +2,7 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import { getSaoPauloTodayIso, shiftIsoDate } from "@/lib/rhidClient";
 import { getMondayOfDate, timeToMinutes } from "@/lib/scheduleEngine";
 import { normalizeWorkdeskOperatorKey } from "@/lib/workdeskTv";
+import { isExcludedTechnicalRechamadoOc } from "@/lib/rechamadoFilter";
 import type {
   SofthubsAgentAgendaSummary,
   SofthubsConfigPublic,
@@ -534,28 +535,7 @@ function getDateRangeForPeriod(
 }
 
 function isExcludedFromRechamado(raw: RawOcRow): boolean {
-  const abriuNorm = String(raw.abriu || "")
-    .trim()
-    .toLowerCase();
-  if (abriuNorm === "pollyana") return true;
-
-  const setor = String(raw.fechou_setor || "")
-    .trim()
-    .toUpperCase();
-  if (
-    setor === "ADMINISTRATIVO" ||
-    setor === "COMERCIAL" ||
-    setor === "UPGRADE" ||
-    setor === "DESATIVADO"
-  ) {
-    return true;
-  }
-
-  const motivo = String(raw.motivo || "").toLowerCase();
-  if (motivo.includes("sucesso do cliente: realizar pos remota")) return true;
-  if (motivo.includes("sucesso do cliente: realizar pós remota")) return true;
-
-  return false;
+  return isExcludedTechnicalRechamadoOc(raw);
 }
 
 interface RawAgentRow {

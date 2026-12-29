@@ -3,6 +3,11 @@ import { getSaoPauloTodayIso, shiftIsoDate } from "@/lib/rhidClient";
 import { loadSofthubsConfig, querySofthubs } from "@/lib/softhubsClient";
 import { fetchWorkdeskLiveSnapshot } from "@/lib/workdeskTv";
 import { checkSameDayReturnsFromReport } from "@/lib/rechamadoReturnWatcher";
+import {
+  EXCLUDED_SOFTHUBS_SECTORS_SQL,
+  isExcludedTechnicalRechamadoOc,
+  isFinancialOrCommercialOc,
+} from "@/lib/rechamadoFilter";
 import type { WorkdeskRequester } from "@/types/workdesk";
 import type {
   RechamadoChannel,
@@ -26,6 +31,8 @@ interface RawOcRow {
   abriu?: string | null;
   fechou?: string | null;
   fechou_setor?: string | null;
+  fechou_subsetor?: string | null;
+  tipo_atendimento?: string | null;
   motivo?: string | null;
   solucao?: string | null;
   comoUrgente?: string | null;
@@ -38,22 +45,6 @@ function normalizeClientNameKey(raw: string): string {
     .replace(/[\u0300-\u036f]/g, "")
     .replace(/[^a-z0-9]/g, "")
     .trim();
-}
-
-function isExcludedOc(raw: RawOcRow): boolean {
-  const abriu = String(raw.abriu || "")
-    .trim()
-    .toLowerCase();
-  if (abriu === "pollyana") return true;
-
-  const motivoLower = String(raw.motivo || "")
-    .toLowerCase()
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "");
-  if (motivoLower.includes("sucesso do cliente: realizar pos remota")) {
-    return true;
-  }
-  return false;
 }
 
 function extractCleanReason(rawMotivo: string): string {
@@ -278,10 +269,10 @@ export async function buildSameDayRechamadosReport(
     try {
       const dateRange = `abertura_data >= '${dateIso}T00:00:00' AND abertura_data < '${nextIso}T00:00:00'`;
       if (scope === "pitstop_involved") {
-        // Passo 1 rápido: busca PITSTOP + TELEMARKETING do dia (maxPages: 2 evita corte em dias de pico!)
+        // Passo 1 rápido: busca somente PITSTOP do dia (TELEMARKETING na Agenda Softhubs é comercial/vendas)
         const pitstopRows = await querySofthubs<RawOcRow>(cfg, {
           entity: "vw_innovation_incidentes_2",
-          where: `${dateRange} AND fechou_setor IN ('PITSTOP','TELEMARKETING')`,
+          where: `${dateRange} AND fechou_setor = 'PITSTOP'`,
           perPage: 500,
           maxPages: 2,
           timeoutMs: 22000,
@@ -289,7 +280,7 @@ export async function buildSameDayRechamadosReport(
         });
         rawOcs.push(...pitstopRows);
 
-        // Passo 2 ultrarrápido (~0,7s): cruza TODOS os outros setores operacionais (exceto DESATIVADO)
+        // Passo 2 ultrarrápido (~0,7s): cruza setores técnicos (exclui Financeiro, Comercial, Cobrança, Upgrade, Desativado, etc.)
         const uniqueClientIds = Array.from(
           new Set(
             pitstopRows
@@ -307,7 +298,7 @@ export async function buildSameDayRechamadosReport(
             const inList = chunk.join(",");
             return querySofthubs<RawOcRow>(cfg, {
               entity: "vw_innovation_incidentes_2",
-              where: `id IN (${inList}) AND ${dateRange} AND fechou_setor NOT IN ('PITSTOP','TELEMARKETING','DESATIVADO')`,
+              where: `id IN (${inList}) AND ${dateRange} AND fechou_setor NOT IN (${EXCLUDED_SOFTHUBS_SECTORS_SQL})`,
               perPage: 500,
               maxPages: 2,
               timeoutMs: 16000,
@@ -448,12 +439,38 @@ export async function buildSameDayRechamadosReport(
   const buckets = new Map<string, ClientBucket>();
   const keyByNameKey = new Map<string, string>();
   const seenOcIds = new Set<number>();
+  const excludedFinComCountByName = new Map<string, number>();
+
+  const getExcludedFinComCount = (nameKey: string): number => {
+    if (!nameKey) return 0;
+    const exact = excludedFinComCountByName.get(nameKey);
+    if (exact !== undefined) return exact;
+    if (nameKey.length >= 6) {
+      for (const [nk, cnt] of Array.from(excludedFinComCountByName.entries())) {
+        if (nk.length >= 6 && (nk.includes(nameKey) || nameKey.includes(nk))) {
+          return cnt;
+        }
+      }
+    }
+    return 0;
+  };
 
   for (const raw of rawOcs) {
-    if (isExcludedOc(raw)) continue;
     const ocId = Number(raw.oc_id ?? 0);
     if (ocId && seenOcIds.has(ocId)) continue;
     if (ocId) seenOcIds.add(ocId);
+
+    if (isFinancialOrCommercialOc(raw)) {
+      const exKey = normalizeClientNameKey(String(raw.cliente || ""));
+      if (exKey) {
+        excludedFinComCountByName.set(
+          exKey,
+          (excludedFinComCountByName.get(exKey) || 0) + 1
+        );
+      }
+      continue;
+    }
+    if (isExcludedTechnicalRechamadoOc(raw)) continue;
 
     const cid = String(raw.id ?? "").trim();
     const cname = String(raw.cliente || "Cliente não informado").trim();
@@ -533,10 +550,16 @@ export async function buildSameDayRechamadosReport(
         : activeTicketCount;
     const tvCalls = Math.max(tvPhoneCalls, tvTotalCount);
     const hasLiveOps = Array.isArray(req.activeOperators) && req.activeOperators.length > 0;
+    const excludedCount = getExcludedFinComCount(reqNorm);
+    const adjustedTvTotal = Math.max(
+      0,
+      Math.max(tvTotalCount, tvPhoneCalls + tvTickets) - excludedCount
+    );
     const qualifiesTvRepeat =
-      tvCalls >= 2 || (tvPhoneCalls >= 1 && tvTotalCount >= 1 && tvPhoneCalls + tvTickets >= 2);
+      adjustedTvTotal >= 2 &&
+      (tvCalls >= 2 || (tvPhoneCalls >= 1 && tvTotalCount >= 1 && tvPhoneCalls + tvTickets >= 2));
 
-    if (!bucket && (qualifiesTvRepeat || hasLiveOps)) {
+    if (!bucket && (qualifiesTvRepeat || (hasLiveOps && adjustedTvTotal >= 2))) {
       const ck = `tv:${reqNorm}`;
       bucket = {
         clientKey: ck,
@@ -596,10 +619,12 @@ export async function buildSameDayRechamadosReport(
 
   const clients: SameDayRechamadoClient[] = [];
   for (const bucket of Array.from(buckets.values())) {
-    const entriesCount = Math.max(
-      bucket.entries.length,
-      bucket.tvCallsToday + bucket.tvTicketsToday
+    const excludedCount = getExcludedFinComCount(bucket.nameKey);
+    const adjustedTvTotal = Math.max(
+      0,
+      bucket.tvCallsToday + bucket.tvTicketsToday - excludedCount
     );
+    const entriesCount = Math.max(bucket.entries.length, adjustedTvTotal);
     if (entriesCount < 2) continue;
 
     const channels = Array.from(
