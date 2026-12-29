@@ -189,7 +189,7 @@ const SECTION_META: Record<
   },
   rechamados: {
     title: "Rechamados do Dia — Radar ao Vivo",
-    subtitle: "Clientes com 2+ contatos técnicos hoje (exclui Financeiro e Comercial)",
+    subtitle: "Radar técnico ao vivo · padrão 3+ rechamados (exclui Financeiro e Comercial)",
   },
   rhid: {
     title: "Ponto & Pausas — RHiD",

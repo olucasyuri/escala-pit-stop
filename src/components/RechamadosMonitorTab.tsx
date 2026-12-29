@@ -293,6 +293,9 @@ export function RechamadosMonitorTab({
   const [resendingId, setResendingId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [updateAvailable, setUpdateAvailable] = useState(false);
+  const [dismissedDiscordErr, setDismissedDiscordErr] = useState<string | null>(
+    null
+  );
   const initialAppVersionRef = useRef<string | null>(null);
   const actionTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const reqSeqRef = useRef(0);
@@ -1701,17 +1704,31 @@ export function RechamadosMonitorTab({
   };
 
   const recentDiscordErrorSummary = useMemo(() => {
-    const errors: Array<{ error: string; count: number }> = [];
+    let latestCleanSuccessMs = 0;
+    for (const t of tratativas) {
+      if (t.discordNotifiedAt && !(t.discordLastError || "").trim()) {
+        const ms = Date.parse(t.discordNotifiedAt);
+        if (Number.isFinite(ms) && ms > latestCleanSuccessMs) {
+          latestCleanSuccessMs = ms;
+        }
+      }
+    }
+
     const byMsg = new Map<string, number>();
     for (const t of tratativas) {
       const err = (t.discordLastError || "").trim();
       if (!err) continue;
+      if (latestCleanSuccessMs > 0) {
+        const errTs = Date.parse(t.discordNotifiedAt || t.updatedAt || "");
+        if (!Number.isFinite(errTs) || errTs <= latestCleanSuccessMs) {
+          continue;
+        }
+      }
       byMsg.set(err, (byMsg.get(err) || 0) + 1);
     }
-    for (const [error, count] of Array.from(byMsg.entries())) {
-      errors.push({ error, count });
-    }
-    return errors[0] || null;
+
+    const first = Array.from(byMsg.entries())[0];
+    return first ? { error: first[0], count: first[1] } : null;
   }, [tratativas]);
 
   const handleExportExcel = async () => {
@@ -1781,51 +1798,33 @@ export function RechamadosMonitorTab({
 
   return (
     <div className="w-full min-w-0 space-y-3.5">
-      {/* Cabeçalho Compacto */}
-      <section className="rounded-2xl border border-rose-300/60 bg-gradient-to-r from-[#240d18] via-[#1c132b] to-[#121f38] px-4 py-3.5 text-white shadow-sm">
-        <div className="flex flex-col gap-3 xl:flex-row xl:items-center xl:justify-between">
-          <div className="flex min-w-0 items-center gap-3">
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-rose-400/40 bg-rose-500/20 text-rose-200">
-              <Repeat className="h-5 w-5" />
+      {/* Cabeçalho Slim (1 linha: título + ações) */}
+      <section className="rounded-2xl border border-slate-800/60 bg-gradient-to-r from-[#240d18] via-[#1c132b] to-[#121f38] px-4 py-3 text-white shadow-sm">
+        <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center lg:justify-between">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-rose-400/40 bg-rose-500/20 text-rose-200">
+              <Repeat className="h-4 w-4" />
             </div>
-            <div className="min-w-0">
-              <div className="flex flex-wrap items-center gap-2">
-                <h2 className="text-sm font-extrabold tracking-tight sm:text-base">
-                  Rechamados Hoje &amp; Control Desk
-                </h2>
-                {isToday && (
-                  <span className="inline-flex items-center gap-1 rounded-full bg-rose-500/25 px-2 py-0.5 text-[10px] font-bold text-rose-200 ring-1 ring-rose-400/40">
-                    <Radio className="h-2.5 w-2.5 animate-pulse" />
-                    Sync 6s (3 Control Desk)
-                  </span>
-                )}
-                {enriching && (
-                  <span className="inline-flex items-center gap-1 rounded-full bg-sky-500/25 px-2 py-0.5 text-[10px] font-bold text-sky-100 ring-1 ring-sky-400/40">
-                    <Loader2 className="h-2.5 w-2.5 animate-spin" />
-                    Buscando motivos no Softhubs...
-                  </span>
-                )}
-                {!enriching && !loading && data?.enriched !== false && data && (
-                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/25 px-2 py-0.5 text-[10px] font-bold text-emerald-100 ring-1 ring-emerald-400/40">
-                    ✓ TV + Agenda completos
-                  </span>
-                )}
-                <span className="inline-flex items-center gap-1 rounded-full bg-indigo-500/25 px-2 py-0.5 text-[10px] font-bold text-indigo-100 ring-1 ring-indigo-300/40">
-                  Somente Técnico · sem Financeiro/Comercial
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <h2 className="text-sm font-extrabold tracking-tight sm:text-base">
+                Rechamados &amp; Control Desk
+              </h2>
+              {enriching ? (
+                <span className="inline-flex items-center gap-1 rounded-full bg-sky-500/25 px-2.5 py-0.5 text-[10px] font-bold text-sky-100 ring-1 ring-sky-400/40">
+                  <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                  Buscando Agenda...
                 </span>
-                <span className="inline-flex items-center gap-1 rounded-full bg-amber-400/25 px-2 py-0.5 text-[10px] font-bold text-amber-100 ring-1 ring-amber-300/40">
-                  Filtro: {entriesFilterLabel}
+              ) : isToday ? (
+                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/20 px-2.5 py-0.5 text-[10px] font-bold text-emerald-200 ring-1 ring-emerald-400/35">
+                  <Radio className="h-2.5 w-2.5 animate-pulse" />
+                  Ao vivo · sync 6s
                 </span>
-              </div>
-              <p className="truncate text-[11px] text-rose-100/75">
-                Disparo Discord (Lord Voldemort):{" "}
-                <strong>{validRecipientSummary}</strong>
-              </p>
+              ) : null}
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
-            <div className="inline-flex items-center gap-1 rounded-lg border border-white/20 bg-white/10 px-2 py-1.5 text-xs">
+            <div className="inline-flex items-center gap-1.5 rounded-lg border border-white/20 bg-white/10 px-2.5 py-1.5 text-xs">
               <Calendar className="h-3.5 w-3.5 text-rose-200" />
               <input
                 type="date"
@@ -1836,69 +1835,44 @@ export function RechamadosMonitorTab({
               />
             </div>
 
-            <div className="inline-flex rounded-lg border border-white/15 bg-white/10 p-0.5 text-[11px] font-bold">
-              <button
-                type="button"
-                onClick={() => setScope("pitstop_involved")}
-                className={`rounded-md px-2 py-1 transition ${
-                  scope === "pitstop_involved"
-                    ? "bg-white text-slate-900 shadow-sm"
-                    : "text-rose-100 hover:bg-white/10"
-                }`}
-              >
-                Minha Operação
-              </button>
-              <button
-                type="button"
-                onClick={() => setScope("all")}
-                className={`rounded-md px-2 py-1 transition ${
-                  scope === "all"
-                    ? "bg-white text-slate-900 shadow-sm"
-                    : "text-rose-100 hover:bg-white/10"
-                }`}
-              >
-                Todos
-              </button>
-            </div>
-
-            <div
-              className="inline-flex rounded-lg border border-amber-300/35 bg-white/10 p-0.5 text-[11px] font-bold"
-              title="Escolha a quantidade mínima de rechamados exibida na tela"
+            <button
+              type="button"
+              onClick={openManualDrawer}
+              className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1.5 text-[11px] font-bold text-white transition hover:bg-emerald-500"
             >
-              <button
-                type="button"
-                onClick={() => handleEntriesFilterChange("three_plus")}
-                className={`rounded-md px-2 py-1 transition ${
-                  entriesFilter === "three_plus"
-                    ? "bg-amber-400 text-slate-950 shadow-sm"
-                    : "text-amber-100 hover:bg-white/10"
-                }`}
-              >
-                🔥 3+ ({rawClientBucketCounts.threePlus})
-              </button>
-              <button
-                type="button"
-                onClick={() => handleEntriesFilterChange("only_2")}
-                className={`rounded-md px-2 py-1 transition ${
-                  entriesFilter === "only_2"
-                    ? "bg-white text-slate-900 shadow-sm"
-                    : "text-rose-100 hover:bg-white/10"
-                }`}
-              >
-                Só 2× ({rawClientBucketCounts.onlyTwo})
-              </button>
-              <button
-                type="button"
-                onClick={() => handleEntriesFilterChange("all_2plus")}
-                className={`rounded-md px-2 py-1 transition ${
-                  entriesFilter === "all_2plus"
-                    ? "bg-white text-slate-900 shadow-sm"
-                    : "text-rose-100 hover:bg-white/10"
-                }`}
-              >
-                Todos 2+ ({rawClientBucketCounts.allTwoPlus})
-              </button>
-            </div>
+              <Plus className="h-3.5 w-3.5" />
+              Manual
+            </button>
+
+            <button
+              type="button"
+              disabled={exportingExcel}
+              onClick={() => void handleExportExcel()}
+              className="inline-flex items-center gap-1 rounded-lg border border-white/20 bg-white/10 px-2.5 py-1.5 text-[11px] font-bold text-white transition hover:bg-white/20 disabled:opacity-60"
+              title="Baixar Excel (.xlsx) organizado com Resumo, Tratados e Faltam Tratar"
+            >
+              {exportingExcel ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <FileSpreadsheet className="h-3.5 w-3.5" />
+              )}
+              Excel
+            </button>
+
+            <button
+              type="button"
+              disabled={refreshing || loading}
+              onClick={() => {
+                void loadProgressive(selectedDate, scope, true);
+                void loadTratativas(selectedDate, false);
+              }}
+              className="inline-flex items-center gap-1 rounded-lg bg-rose-500 px-2.5 py-1.5 text-[11px] font-bold text-white transition hover:bg-rose-400 disabled:opacity-60"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`}
+              />
+              Atualizar
+            </button>
 
             {currentUser.isAdmin && onOpenDispatchHub && (
               <button
@@ -1912,7 +1886,7 @@ export function RechamadosMonitorTab({
                 title="Abrir Central de Disparos (Discord)"
               >
                 <Settings2 className="h-3.5 w-3.5" />
-                Controle de Disparos
+                Disparos
                 {(missingDirectorId || recentDiscordErrorSummary) && (
                   <span className="rounded bg-amber-400 px-1 text-[9px] font-extrabold text-amber-950">
                     !
@@ -1920,44 +1894,106 @@ export function RechamadosMonitorTab({
                 )}
               </button>
             )}
+          </div>
+        </div>
+      </section>
 
+      {/* Barra de Filtros Principal (limpa e fácil de encontrar) */}
+      <section className="flex flex-col gap-2.5 rounded-xl border border-slate-200 bg-white px-4 py-3 shadow-sm md:flex-row md:items-center md:justify-between">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <span className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500">
+            Exibir rechamados:
+          </span>
+          <div className="inline-flex flex-wrap items-center gap-1 rounded-xl bg-slate-100 p-1">
             <button
               type="button"
-              onClick={openManualDrawer}
-              className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-emerald-500"
+              onClick={() => handleEntriesFilterChange("three_plus")}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-extrabold transition ${
+                entriesFilter === "three_plus"
+                  ? "bg-rose-600 text-white shadow-sm"
+                  : "text-slate-700 hover:bg-white/70"
+              }`}
             >
-              <Plus className="h-3.5 w-3.5" />
-              Manual
+              <span>🔥 3+ rechamados</span>
+              <span
+                className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] ${
+                  entriesFilter === "three_plus"
+                    ? "bg-white/25 text-white"
+                    : "bg-slate-200 text-slate-700"
+                }`}
+              >
+                {rawClientBucketCounts.threePlus}
+              </span>
             </button>
-
             <button
               type="button"
-              disabled={exportingExcel}
-              onClick={() => void handleExportExcel()}
-              className="inline-flex items-center gap-1 rounded-lg border border-emerald-300/60 bg-emerald-500/20 px-2.5 py-1.5 text-[11px] font-bold text-emerald-100 hover:bg-emerald-500/30 disabled:opacity-60"
-              title="Baixar Excel (.xlsx) organizado com Resumo, Tratados e Faltam Tratar"
+              onClick={() => handleEntriesFilterChange("only_2")}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition ${
+                entriesFilter === "only_2"
+                  ? "bg-slate-900 text-white shadow-sm"
+                  : "text-slate-700 hover:bg-white/70"
+              }`}
             >
-              {exportingExcel ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <FileSpreadsheet className="h-3.5 w-3.5" />
-              )}
-              Exportar Excel
+              <span>Apenas 2×</span>
+              <span
+                className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] ${
+                  entriesFilter === "only_2"
+                    ? "bg-white/20 text-white"
+                    : "bg-slate-200 text-slate-700"
+                }`}
+              >
+                {rawClientBucketCounts.onlyTwo}
+              </span>
             </button>
-
             <button
               type="button"
-              disabled={refreshing || loading}
-              onClick={() => {
-                void loadProgressive(selectedDate, scope, true);
-                void loadTratativas(selectedDate, false);
-              }}
-              className="inline-flex items-center gap-1 rounded-lg bg-rose-500 px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-rose-400 disabled:opacity-60"
+              onClick={() => handleEntriesFilterChange("all_2plus")}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition ${
+                entriesFilter === "all_2plus"
+                  ? "bg-slate-900 text-white shadow-sm"
+                  : "text-slate-700 hover:bg-white/70"
+              }`}
             >
-              <RefreshCw
-                className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`}
-              />
-              Atualizar
+              <span>Todos (2+)</span>
+              <span
+                className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] ${
+                  entriesFilter === "all_2plus"
+                    ? "bg-white/20 text-white"
+                    : "bg-slate-200 text-slate-700"
+                }`}
+              >
+                {rawClientBucketCounts.allTwoPlus}
+              </span>
+            </button>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5">
+          <span className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500">
+            Escopo:
+          </span>
+          <div className="inline-flex items-center rounded-xl bg-slate-100 p-1">
+            <button
+              type="button"
+              onClick={() => setScope("pitstop_involved")}
+              className={`rounded-lg px-3 py-1.5 text-xs font-bold transition ${
+                scope === "pitstop_involved"
+                  ? "bg-white text-slate-900 shadow-sm"
+                  : "text-slate-600 hover:text-slate-900"
+              }`}
+            >
+              Minha Operação
+            </button>
+            <button
+              type="button"
+              onClick={() => setScope("all")}
+              className={`rounded-lg px-3 py-1.5 text-xs font-bold transition ${
+                scope === "all"
+                  ? "bg-white text-slate-900 shadow-sm"
+                  : "text-slate-600 hover:text-slate-900"
+              }`}
+            >
+              Todos os Setores
             </button>
           </div>
         </div>
@@ -2007,31 +2043,45 @@ export function RechamadosMonitorTab({
         </div>
       )}
 
-      {/* Aviso sutil caso alguma tratativa recente tenha falhado ao entregar DM */}
-      {recentDiscordErrorSummary && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs text-amber-950">
-          <div className="flex min-w-0 flex-1 items-start gap-2">
-            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
-            <span className="break-words">
-              <strong>Falha parcial no Discord</strong> ({recentDiscordErrorSummary.count}{" "}
-              tratativa(s) hoje):{" "}
-              {recentDiscordErrorSummary.error.includes("50278")
-                ? `${recentDiscordErrorSummary.error.split(":")[0]} — sem servidor em comum com o bot Lord Voldemort (convide a pessoa para o servidor do bot).`
-                : recentDiscordErrorSummary.error}
-            </span>
+      {/* Aviso sutil caso alguma tratativa recente (após último envio ok) tenha falhado ao entregar DM */}
+      {recentDiscordErrorSummary &&
+        dismissedDiscordErr !== recentDiscordErrorSummary.error && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs text-amber-950">
+            <div className="flex min-w-0 flex-1 items-start gap-2">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+              <span className="break-words">
+                <strong>Falha parcial no Discord</strong> ({recentDiscordErrorSummary.count}{" "}
+                tratativa(s) recente(s)):{" "}
+                {recentDiscordErrorSummary.error.includes("50278")
+                  ? `${recentDiscordErrorSummary.error.split(":")[0]} — sem servidor em comum com o bot Lord Voldemort (convide a pessoa para o servidor do bot).`
+                  : recentDiscordErrorSummary.error}
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              {currentUser.isAdmin && onOpenDispatchHub && (
+                <button
+                  type="button"
+                  onClick={onOpenDispatchHub}
+                  className="inline-flex items-center gap-1 rounded-lg bg-amber-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-amber-500"
+                >
+                  <Settings2 className="h-3 w-3" />
+                  Abrir Central de Disparos
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() =>
+                  setDismissedDiscordErr(recentDiscordErrorSummary.error)
+                }
+                title="Fechar aviso"
+                aria-label="Fechar aviso"
+                className="rounded-lg p-1 text-amber-700 hover:bg-amber-200/70"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
           </div>
-          {currentUser.isAdmin && onOpenDispatchHub && (
-            <button
-              type="button"
-              onClick={onOpenDispatchHub}
-              className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-amber-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-amber-500"
-            >
-              <Settings2 className="h-3 w-3" />
-              Abrir Central de Disparos
-            </button>
-          )}
-        </div>
-      )}
+        )}
 
       {error && (
         <div className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-semibold text-rose-800">
