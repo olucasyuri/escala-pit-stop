@@ -152,4 +152,5 @@ export interface RechamadoTratativasResponse {
   controlDeskDiscordIds: RechamadoControlDeskDiscordId[];
   discordChannelId: string;
   hasBotToken: boolean;
+  appVersion?: string;
 }

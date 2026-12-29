@@ -283,6 +283,8 @@ export function RechamadosMonitorTab({
   const [draftError, setDraftError] = useState<string | null>(null);
   const [resendingId, setResendingId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [updateAvailable, setUpdateAvailable] = useState(false);
+  const initialAppVersionRef = useRef<string | null>(null);
   const actionTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const reqSeqRef = useRef(0);
   const heldLockRef = useRef<{
@@ -489,7 +491,7 @@ export function RechamadosMonitorTab({
       if (!silent) setTratativasLoading(true);
       try {
         const res = await fetch(
-          `/api/rechamados/tratativas?date=${encodeURIComponent(dateIso)}&t=${Date.now()}`,
+          `/api/rechamados/tratativas?date=${encodeURIComponent(dateIso)}&v=2&t=${Date.now()}`,
           { cache: "no-store" }
         );
         const json = (await res.json()) as RechamadoTratativasResponse & {
@@ -497,6 +499,13 @@ export function RechamadosMonitorTab({
         };
         if (!res.ok) {
           throw new Error(json.error || `HTTP ${res.status}`);
+        }
+        if (json.appVersion) {
+          if (initialAppVersionRef.current === null) {
+            initialAppVersionRef.current = json.appVersion;
+          } else if (json.appVersion !== initialAppVersionRef.current) {
+            setUpdateAvailable(true);
+          }
         }
         setTratativas(json.tratativas || []);
         setLocks(json.locks || []);
@@ -1815,6 +1824,34 @@ export function RechamadosMonitorTab({
           </div>
         </div>
       </section>
+
+      {/* Banner de nova versão publicada (evita aba antiga exibindo dados desatualizados) */}
+      {updateAvailable && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-400 bg-sky-50 px-3.5 py-2.5 text-xs font-semibold text-sky-950 shadow-sm">
+          <span>
+            🔄 Nova versão da tela de Rechamados disponível — salve o que estiver
+            editando e clique em &quot;Atualizar tela&quot; para carregar as melhorias.
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              if (
+                draftDirtyRef.current &&
+                !window.confirm(
+                  "Existem alterações não salvas no formulário aberto. Deseja atualizar a tela mesmo assim?"
+                )
+              ) {
+                return;
+              }
+              window.location.reload();
+            }}
+            className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-sky-700 px-3 py-1.5 text-[11px] font-bold text-white hover:bg-sky-600"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            Atualizar tela
+          </button>
+        </div>
+      )}
 
       {/* Banner de colaboração ativa (mostra se colegas estão editando algum cliente agora) */}
       {activeLocksByOthers.length > 0 && (

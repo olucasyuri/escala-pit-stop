@@ -24,6 +24,12 @@ export const fetchCache = "force-no-store";
 export const preferredRegion = "gru1";
 export const maxDuration = 30;
 
+const APP_VERSION = (
+  process.env.VERCEL_GIT_COMMIT_SHA ||
+  process.env.VERCEL_DEPLOYMENT_ID ||
+  "dev"
+).slice(0, 12);
+
 interface RawTratativaRow {
   id: string;
   snapshot_date: string;
@@ -242,9 +248,47 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ error: rowsRes.error.message }, { status: 500 });
     }
 
+    const isV2 = request.nextUrl.searchParams.get("v") === "2";
+    const mappedTratativas = ((rowsRes.data || []) as RawTratativaRow[]).map(
+      mapRow
+    );
+
+    let responseTratativas = mappedTratativas;
+    if (!isV2) {
+      // Compatibilidade com abas abertas antes do deploy de ciclos (#c2, #c3...):
+      // expõe o ciclo mais recente na clientKey base para que o bundle antigo exiba
+      // imediatamente o texto mais novo salvo pelo Control Desk.
+      const latestByClient = new Map<string, RechamadoTratativa>();
+      for (const t of mappedTratativas) {
+        const groupKey =
+          normalizeClientMatchKey(t.clientName) || baseClientKey(t.clientKey);
+        const prev = latestByClient.get(groupKey);
+        if (
+          !prev ||
+          (t.cycleNumber || 1) > (prev.cycleNumber || 1) ||
+          ((t.cycleNumber || 1) === (prev.cycleNumber || 1) &&
+            (t.updatedAt || "") > (prev.updatedAt || ""))
+        ) {
+          latestByClient.set(groupKey, t);
+        }
+      }
+
+      responseTratativas = mappedTratativas.map((t) => {
+        const groupKey =
+          normalizeClientMatchKey(t.clientName) || baseClientKey(t.clientKey);
+        const latest = latestByClient.get(groupKey);
+        if (!latest || (latest.cycleNumber || 1) <= 1) return t;
+        const bk = baseClientKey(t.clientKey);
+        if (t.id === latest.id) {
+          return { ...t, clientKey: bk };
+        }
+        return { ...t, clientKey: `${bk}#c${t.cycleNumber || 1}` };
+      });
+    }
+
     const payload: RechamadoTratativasResponse = {
       dateIso,
-      tratativas: ((rowsRes.data || []) as RawTratativaRow[]).map(mapRow),
+      tratativas: responseTratativas,
       locks: ((locksRes.data || []) as RawLockRow[]).map(mapLockRow),
       discordRecipients: cfg.rechamadoActionRecipients,
       controlDeskDiscordIds: cfg.managerDiscordIds.map((m) => ({
@@ -253,6 +297,7 @@ export async function GET(request: NextRequest) {
       })),
       discordChannelId: cfg.rechamadoActionChannelId,
       hasBotToken: Boolean(cfg.botToken),
+      appVersion: APP_VERSION,
     };
 
     return NextResponse.json(payload, {
