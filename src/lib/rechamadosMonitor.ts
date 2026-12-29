@@ -7,6 +7,7 @@ import {
   EXCLUDED_SOFTHUBS_SECTORS_SQL,
   isExcludedTechnicalRechamadoOc,
   isFinancialOrCommercialOc,
+  isInternalSoftcomClient,
 } from "@/lib/rechamadoFilter";
 import type { WorkdeskRequester } from "@/types/workdesk";
 import type {
@@ -26,6 +27,8 @@ interface RawOcRow {
   cidade?: string | null;
   abertura_data?: string | null;
   abertura_hora?: string | null;
+  data_cadastro?: string | null;
+  assunto?: string | null;
   inicio?: string | null;
   termino?: string | null;
   abriu?: string | null;
@@ -527,6 +530,7 @@ export async function buildSameDayRechamadosReport(
   // Cruza com solicitantes ao vivo / reincidentes da TV Workdesk
   for (const req of liveRequesters) {
     const reqName = String(req.name || "").trim();
+    if (isInternalSoftcomClient(reqName)) continue;
     const reqNorm = normalizeClientNameKey(reqName);
     if (!reqNorm) continue;
 

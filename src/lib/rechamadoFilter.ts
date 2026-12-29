@@ -1,14 +1,19 @@
 export interface FilterableOcFields {
   abriu?: string | null;
+  fechou?: string | null;
   fechou_setor?: string | null;
   fechou_subsetor?: string | null;
   tipo_atendimento?: string | null;
+  assunto?: string | null;
+  cliente?: string | null;
+  data_cadastro?: string | null;
+  abertura_data?: string | null;
   motivo?: string | null;
   solucao?: string | null;
 }
 
 export const EXCLUDED_SOFTHUBS_SECTORS_SQL =
-  "'PITSTOP','TELEMARKETING','DESATIVADO','ADMINISTRATIVO','COMERCIAL','FRANQUIA COMERCIAL','FINANCEIRO','UPGRADE','COBRANCA','COBRANÇA','VENDAS','FATURAMENTO','CONTRATOS','RENOVACAO','RENOVAÇÃO','GENTE CULTURA'";
+  "'PITSTOP','TELEMARKETING','DESATIVADO','ADMINISTRATIVO','COMERCIAL','FRANQUIA COMERCIAL','FINANCEIRO','UPGRADE','COBRANCA','COBRANÇA','VENDAS','FATURAMENTO','CONTRATOS','RENOVACAO','RENOVAÇÃO','GENTE CULTURA','PARAMETRIZACAO','PARAMETRIZAÇÃO'";
 
 const EXCLUDED_SECTORS_EXACT = new Set([
   "ADMINISTRATIVO",
@@ -23,6 +28,7 @@ const EXCLUDED_SECTORS_EXACT = new Set([
   "CONTRATOS",
   "RENOVACAO",
   "GENTE CULTURA",
+  "PARAMETRIZACAO",
 ]);
 
 const EXCLUDED_SECTOR_SUBSTRINGS = [
@@ -53,6 +59,29 @@ const EXCLUDED_TIPO_EXACT = new Set([
   "RENOVACAO",
   "VENDAS",
   "FATURAMENTO",
+  "PARAMETRIZACAO",
+]);
+
+const EXCLUDED_OWNERS_EXACT = new Set([
+  "UPGRADE",
+  "PARTNER",
+  "PARAMETRIZADOR",
+  "COMERCIAL",
+  "FINANCEIRO",
+  "COBRANCA",
+  "ADMINISTRATIVO",
+]);
+
+const EXCLUDED_ASSUNTOS_EXACT = new Set([
+  "CLIENTE NOVO",
+  "OPORTUNIDADE",
+  "BAIXAR PAGAMENTO",
+  "FINANCEIRO",
+  "COMERCIAL",
+  "COBRANCA",
+  "UPGRADE",
+  "RENOVACAO",
+  "IMPLANTACAO",
 ]);
 
 const EXCLUDED_MOTIVO_PATTERNS = [
@@ -69,13 +98,43 @@ const EXCLUDED_MOTIVO_PATTERNS = [
   "gerar boletos mensal",
   "oportunidade n:",
   "gravar somente a venda",
+  "cliente fechou ",
   "cliente fechou o pix meu banco",
   "cliente fechou tef",
   "cliente fechou meu carrinho",
   "cliente fechou //",
   "cliente fechou -",
   "fechou migracao",
+  "parametrizar sistema",
+  "agendar instalacao",
+  "pos instalacao",
+  "pos-instalacao",
+  "endereco liberado",
+  "lancar programadas",
+  "conforme descriminado em contato",
+  "conforme discriminado em contato",
+  "aquisicao bonificada",
+  "aquisicao bonficada",
+  "baixar pagamento",
+  "anexado pagamento realizado",
 ];
+
+const ONBOARDING_KEYWORDS = [
+  "instalacao",
+  "parametriz",
+  "chave",
+  "venda",
+  "upgrade",
+  "mensal",
+  "contrato",
+  "bonificad",
+  "bonficad",
+];
+
+export function isInternalSoftcomClient(rawName: string | null | undefined): boolean {
+  const n = normText(rawName);
+  return n.includes("softcom matriz") || n.includes("softcom tecnologia");
+}
 
 const TRANSFER_FIN_COM_REGEX =
   /\b(falar com(?: o)?|transferir para(?: o)?|transferid[oa] para(?: o)?|transferencia para(?: o)?|passar para(?: o)?|encaminhad[oa] para(?: o)?|contato com(?: o)?|setor)\s+(financeiro|comercial|cobranca|faturamento)\b/;
@@ -122,6 +181,24 @@ function normUpper(raw: string | null | undefined): string {
 }
 
 export function isFinancialOrCommercialOc(raw: FilterableOcFields): boolean {
+  const abriu = normText(raw.abriu);
+  if (abriu === "parametrizador") {
+    return true;
+  }
+
+  const fechou = normUpper(raw.fechou);
+  if (
+    fechou &&
+    (EXCLUDED_OWNERS_EXACT.has(fechou) || fechou.includes("PARAMETRIZADOR"))
+  ) {
+    return true;
+  }
+
+  const assunto = normUpper(raw.assunto);
+  if (assunto && EXCLUDED_ASSUNTOS_EXACT.has(assunto)) {
+    return true;
+  }
+
   const setor = normUpper(raw.fechou_setor);
   if (setor) {
     if (EXCLUDED_SECTORS_EXACT.has(setor)) return true;
@@ -151,6 +228,20 @@ export function isFinancialOrCommercialOc(raw: FilterableOcFields): boolean {
     return true;
   }
 
+  // Programadas / onboarding abertos no mesmo dia de cadastro do cliente
+  const cadDate = String(raw.data_cadastro || "").slice(0, 10);
+  const openDate = String(raw.abertura_data || "").slice(0, 10);
+  if (cadDate && openDate && cadDate === openDate) {
+    if (
+      setor === "EXTERNO" ||
+      setor === "PARAMETRIZACAO" ||
+      setor === "CLIENTE" ||
+      ONBOARDING_KEYWORDS.some((kw) => motivoNorm.includes(kw))
+    ) {
+      return true;
+    }
+  }
+
   const solucaoNorm = normText(raw.solucao);
   const combined = `${motivoNorm} ${solucaoNorm}`.trim();
   if (combined && TRANSFER_FIN_COM_REGEX.test(combined)) {
@@ -168,6 +259,8 @@ export function isFinancialOrCommercialOc(raw: FilterableOcFields): boolean {
 export function isExcludedTechnicalRechamadoOc(
   raw: FilterableOcFields
 ): boolean {
+  if (isInternalSoftcomClient(raw.cliente)) return true;
+
   const abriu = normText(raw.abriu);
   if (abriu === "pollyana") return true;
 

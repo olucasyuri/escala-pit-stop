@@ -55,6 +55,8 @@ interface RawOcRow {
   pdv?: string | null;
   abertura_data?: string | null;
   abertura_hora?: string | null;
+  data_cadastro?: string | null;
+  assunto?: string | null;
   encerramento?: string | null;
   inicio?: string | null;
   termino?: string | null;
