@@ -154,6 +154,14 @@ function toStringList(raw: unknown): string[] {
   return raw.map((x) => String(x || "").trim()).filter(Boolean);
 }
 
+type EntriesFilter = "three_plus" | "only_2" | "all_2plus";
+
+function matchesEntriesFilter(count: number, filter: EntriesFilter): boolean {
+  if (filter === "three_plus") return count >= 3;
+  if (filter === "only_2") return count <= 2;
+  return true;
+}
+
 export async function POST(request: NextRequest) {
   noStore();
   const user = getServerSessionUser();
@@ -169,9 +177,15 @@ export async function POST(request: NextRequest) {
     const body = (await request.json()) as {
       dateIso?: string;
       scopeLabel?: string;
+      entriesFilter?: EntriesFilter;
       rows?: ExportRowInput[];
       controlDeskNames?: string[];
     };
+
+    const entriesFilter: EntriesFilter =
+      body.entriesFilter === "three_plus" || body.entriesFilter === "only_2"
+        ? body.entriesFilter
+        : "all_2plus";
 
     const dateIso =
       body.dateIso && /^\d{4}-\d{2}-\d{2}$/.test(body.dateIso)
@@ -200,7 +214,36 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: trRes.error.message }, { status: 500 });
     }
 
-    const dbTratativas = (trRes.data || []) as RawTratativaRow[];
+    // Índice completo do radar para calcular o total real de entradas por cliente antes do filtro
+    const inputByKey = new Map<string, ExportRowInput>();
+    const inputByName = new Map<string, ExportRowInput>();
+    for (const r of inputRows) {
+      if (!r || !r.clientKey) continue;
+      inputByKey.set(baseClientKey(r.clientKey), r);
+      const nk = normalizeClientMatchKey(r.clientName);
+      if (nk && !inputByName.has(nk)) inputByName.set(nk, r);
+    }
+
+    const dbTratativas = ((trRes.data || []) as RawTratativaRow[]).filter(
+      (tr) => {
+        const bk = baseClientKey(tr.client_key);
+        const nk = normalizeClientMatchKey(tr.client_name);
+        const radar =
+          inputByKey.get(bk) || (nk ? inputByName.get(nk) : null) || null;
+        const eff = Math.max(
+          radar?.entriesCount ?? 0,
+          Number(tr.returned_entries_count ?? 0),
+          Number(tr.entries_count ?? 0)
+        );
+        return matchesEntriesFilter(eff, entriesFilter);
+      }
+    );
+
+    const filteredInputRows = inputRows.filter((r) =>
+      r && r.clientKey
+        ? matchesEntriesFilter(Number(r.entriesCount || 0), entriesFilter)
+        : false
+    );
 
     const isNewerCycle = (cand: RawTratativaRow, curr: RawTratativaRow): boolean => {
       const cc = Number(cand.cycle_number ?? 1);
@@ -220,16 +263,6 @@ export async function POST(request: NextRequest) {
         const prevN = latestByName.get(nk);
         if (!prevN || isNewerCycle(t, prevN)) latestByName.set(nk, t);
       }
-    }
-
-    // Separa tratados e pendentes (cruza por baseKey ou nome normalizado para zero duplicação)
-    const inputByKey = new Map<string, ExportRowInput>();
-    const inputByName = new Map<string, ExportRowInput>();
-    for (const r of inputRows) {
-      if (!r || !r.clientKey) continue;
-      inputByKey.set(baseClientKey(r.clientKey), r);
-      const nk = normalizeClientMatchKey(r.clientName);
-      if (nk && !inputByName.has(nk)) inputByName.set(nk, r);
     }
 
     const treatedList: Array<{
@@ -310,7 +343,7 @@ export async function POST(request: NextRequest) {
     }
 
     // 2) Clientes sem nenhuma tratativa ainda
-    for (const r of inputRows) {
+    for (const r of filteredInputRows) {
       if (!r || !r.clientKey) continue;
       const bk = baseClientKey(r.clientKey);
       const nk = normalizeClientMatchKey(r.clientName);
@@ -343,7 +376,7 @@ export async function POST(request: NextRequest) {
 
     // Conta clientes únicos (sem duplicar ciclos de retorno no total de rechamados)
     const uniqueClientIds = new Set<string>();
-    for (const r of inputRows) {
+    for (const r of filteredInputRows) {
       if (!r || !r.clientKey) continue;
       uniqueClientIds.add(normalizeClientMatchKey(r.clientName) || baseClientKey(r.clientKey));
     }

@@ -44,8 +44,15 @@ import type {
 } from "@/types/rechamados";
 
 type QueueTab = "pending" | "watching" | "treated";
+type EntriesFilter = "three_plus" | "only_2" | "all_2plus";
 type PendingFilter = "all" | "returned" | "live" | "crossed" | "three_plus";
 type TreatedStatusFilter = "all" | "returned" | RechamadoTratativaStatus;
+
+function matchesEntriesFilter(count: number, filter: EntriesFilter): boolean {
+  if (filter === "three_plus") return count >= 3;
+  if (filter === "only_2") return count <= 2;
+  return true;
+}
 
 interface RechamadosMonitorTabProps {
   currentUser: AuthUser;
@@ -251,6 +258,8 @@ export function RechamadosMonitorTab({
   const todayIso = useMemo(() => getLocalTodayIso(), []);
   const [selectedDate, setSelectedDate] = useState<string>(todayIso);
   const [scope, setScope] = useState<RechamadoScope>("pitstop_involved");
+  const [entriesFilter, setEntriesFilter] =
+    useState<EntriesFilter>("three_plus");
   const [queueTab, setQueueTab] = useState<QueueTab>("pending");
   const [pendingFilter, setPendingFilter] = useState<PendingFilter>("all");
   const [treatedStatusFilter, setTreatedStatusFilter] =
@@ -792,6 +801,63 @@ export function RechamadosMonitorTab({
     return { radarByKey: byKey, radarByName: byName };
   }, [data]);
 
+  const handleEntriesFilterChange = useCallback((next: EntriesFilter) => {
+    setEntriesFilter(next);
+    setPendingFilter((prev) => (prev === "three_plus" ? "all" : prev));
+  }, []);
+
+  const entriesFilterLabel =
+    entriesFilter === "three_plus"
+      ? "3+ rechamados"
+      : entriesFilter === "only_2"
+        ? "Apenas 2×"
+        : "Todos (2+)";
+
+  const rawClientBucketCounts = useMemo(() => {
+    const countsByClient = new Map<string, number>();
+    for (const c of data?.clients ?? []) {
+      const bk = baseClientKey(c.clientKey);
+      const nk = normalizeClientMatchKey(c.clientName);
+      const id = nk || bk;
+      const latestTr =
+        latestTratativaByKey.get(bk) ||
+        (nk ? latestTratativaByName.get(nk) || null : null);
+      const eff = Math.max(
+        c.entriesCount,
+        latestTr?.returnedEntriesCount ?? 0,
+        latestTr?.entriesCount ?? 0
+      );
+      countsByClient.set(id, Math.max(countsByClient.get(id) ?? 0, eff));
+    }
+    for (const t of tratativas) {
+      const bk = baseClientKey(t.clientKey);
+      const nk = normalizeClientMatchKey(t.clientName);
+      const id = nk || bk;
+      const radar =
+        radarByKey.get(bk) || (nk ? radarByName.get(nk) || null : null);
+      const eff = Math.max(
+        radar?.entriesCount ?? 0,
+        t.returnedEntriesCount ?? 0,
+        t.entriesCount
+      );
+      countsByClient.set(id, Math.max(countsByClient.get(id) ?? 0, eff));
+    }
+    let threePlus = 0;
+    let onlyTwo = 0;
+    for (const cnt of Array.from(countsByClient.values())) {
+      if (cnt >= 3) threePlus += 1;
+      else onlyTwo += 1;
+    }
+    return { threePlus, onlyTwo, allTwoPlus: threePlus + onlyTwo };
+  }, [
+    data,
+    tratativas,
+    latestTratativaByKey,
+    latestTratativaByName,
+    radarByKey,
+    radarByName,
+  ]);
+
   const pendingRows = useMemo<MergedSheetRow[]>(() => {
     const rows: MergedSheetRow[] = [];
     const seenBaseKeys = new Set<string>();
@@ -819,8 +885,6 @@ export function RechamadosMonitorTab({
       const bk = baseClientKey(latest.clientKey);
       const nk = normalizeClientMatchKey(latest.clientName);
       if (seenBaseKeys.has(bk) || (nk && seenNames.has(nk))) continue;
-      seenBaseKeys.add(bk);
-      if (nk) seenNames.add(nk);
 
       const radar =
         radarByKey.get(bk) || (nk ? radarByName.get(nk) || null : null);
@@ -830,6 +894,11 @@ export function RechamadosMonitorTab({
         latest.returnedEntriesCount ?? 0,
         latest.entriesCount
       );
+      if (!matchesEntriesFilter(effectiveEntries, entriesFilter)) continue;
+
+      seenBaseKeys.add(bk);
+      if (nk) seenNames.add(nk);
+
       returnCandidates.push({
         rowId: `return:${bk}:c${nextCycle}`,
         clientKey: bk,
@@ -887,6 +956,7 @@ export function RechamadosMonitorTab({
 
     // 2) Clientes reincidentes sem nenhuma tratativa ainda
     for (const c of data?.clients ?? []) {
+      if (!matchesEntriesFilter(c.entriesCount, entriesFilter)) continue;
       const bk = baseClientKey(c.clientKey);
       const nk = normalizeClientMatchKey(c.clientName);
       if (
@@ -933,6 +1003,7 @@ export function RechamadosMonitorTab({
     return rows;
   }, [
     data,
+    entriesFilter,
     latestTratativaByKey,
     latestTratativaByName,
     radarByKey,
@@ -945,13 +1016,18 @@ export function RechamadosMonitorTab({
       const nk = normalizeClientMatchKey(t.clientName);
       const radar =
         radarByKey.get(bk) || (nk ? radarByName.get(nk) || null : null);
+      const effectiveEntries = Math.max(
+        radar?.entriesCount ?? 0,
+        t.returnedEntriesCount ?? 0,
+        t.entriesCount
+      );
       return {
         rowId: `t:${t.id}`,
         clientKey: bk,
         clientId: radar?.clientId ?? t.clientId,
         clientName: t.clientName,
         cityUf: radar?.cityUf ?? t.cityUf ?? "",
-        entriesCount: radar?.entriesCount ?? t.entriesCount,
+        entriesCount: effectiveEntries,
         tvCallsToday: radar?.tvCallsToday ?? t.tvCallsToday,
         tvTicketsToday: radar?.tvTicketsToday ?? t.tvTicketsToday,
         openOcsCount: radar?.openOcsCount ?? 0,
@@ -989,14 +1065,16 @@ export function RechamadosMonitorTab({
     () =>
       tratativas
         .filter((t) => t.status === "em_acompanhamento")
-        .map(mapTratativaToRow),
-    [tratativas, mapTratativaToRow]
+        .map(mapTratativaToRow)
+        .filter((r) => matchesEntriesFilter(r.entriesCount, entriesFilter)),
+    [tratativas, mapTratativaToRow, entriesFilter]
   );
 
   const treatedRows = useMemo(() => {
     const list = tratativas
       .filter((t) => t.status !== "em_acompanhamento")
-      .map(mapTratativaToRow);
+      .map(mapTratativaToRow)
+      .filter((r) => matchesEntriesFilter(r.entriesCount, entriesFilter));
     // Retornos ainda pendentes de nova rodada sobem primeiro; depois mais recentes
     return [...list].sort((a, b) => {
       const ar =
@@ -1012,7 +1090,7 @@ export function RechamadosMonitorTab({
         a.tratativa?.updatedAt || ""
       );
     });
-  }, [tratativas, mapTratativaToRow]);
+  }, [tratativas, mapTratativaToRow, entriesFilter]);
 
   const returnedPendingRows = useMemo(
     () => pendingRows.filter((r) => r.isReturnRound),
@@ -1027,6 +1105,15 @@ export function RechamadosMonitorTab({
       const nk = normalizeClientMatchKey(c.clientName);
       const id = nk || bk;
       if (seen.has(id)) continue;
+      const latestTr =
+        latestTratativaByKey.get(bk) ||
+        (nk ? latestTratativaByName.get(nk) || null : null);
+      const eff = Math.max(
+        c.entriesCount,
+        latestTr?.returnedEntriesCount ?? 0,
+        latestTr?.entriesCount ?? 0
+      );
+      if (!matchesEntriesFilter(eff, entriesFilter)) continue;
       seen.add(id);
       out.push({
         rowId: `exp:${bk}`,
@@ -1034,7 +1121,7 @@ export function RechamadosMonitorTab({
         clientId: c.clientId,
         clientName: c.clientName,
         cityUf: c.cityUf,
-        entriesCount: c.entriesCount,
+        entriesCount: eff,
         tvCallsToday: c.tvCallsToday,
         tvTicketsToday: c.tvTicketsToday ?? 0,
         openOcsCount: c.openOcsCount,
@@ -1063,11 +1150,20 @@ export function RechamadosMonitorTab({
       const nk = normalizeClientMatchKey(t.clientName);
       const id = nk || bk;
       if (seen.has(id)) continue;
+      const row = mapTratativaToRow(t);
+      if (!matchesEntriesFilter(row.entriesCount, entriesFilter)) continue;
       seen.add(id);
-      out.push(mapTratativaToRow(t));
+      out.push(row);
     }
     return out;
-  }, [data, tratativas, mapTratativaToRow]);
+  }, [
+    data,
+    tratativas,
+    entriesFilter,
+    latestTratativaByKey,
+    latestTratativaByName,
+    mapTratativaToRow,
+  ]);
 
   const counts = useMemo(() => {
     const uniqueClientIds = new Set<string>();
@@ -1081,12 +1177,10 @@ export function RechamadosMonitorTab({
         totalEntries += r.entriesCount;
       }
     }
-    for (const t of tratativas) {
-      if (t.status !== "em_acompanhamento") {
-        treatedUniqueIds.add(
-          normalizeClientMatchKey(t.clientName) || baseClientKey(t.clientKey)
-        );
-      }
+    for (const r of treatedRows) {
+      treatedUniqueIds.add(
+        normalizeClientMatchKey(r.clientName) || baseClientKey(r.clientKey)
+      );
     }
 
     const resolved = treatedRows.filter(
@@ -1118,7 +1212,7 @@ export function RechamadosMonitorTab({
       threePlusPending,
       totalEntries,
     };
-  }, [exportableRows, tratativas, pendingRows, watchingRows, treatedRows, returnedPendingRows]);
+  }, [exportableRows, pendingRows, watchingRows, treatedRows, returnedPendingRows]);
 
   const watchingOwnerChips = useMemo(() => {
     const map = new Map<string, number>();
@@ -1393,7 +1487,7 @@ export function RechamadosMonitorTab({
       clientId: null,
       clientName: "",
       cityUf: "",
-      entriesCount: 2,
+      entriesCount: entriesFilter === "only_2" ? 2 : 3,
       tvCallsToday: 0,
       tvTicketsToday: 0,
       channels: ["TV_LIVE"],
@@ -1628,8 +1722,10 @@ export function RechamadosMonitorTab({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           dateIso: selectedDate,
-          scopeLabel:
-            scope === "pitstop_involved" ? "Minha Operação" : "Todos os Setores",
+          entriesFilter,
+          scopeLabel: `${
+            scope === "pitstop_involved" ? "Minha Operação" : "Todos os Setores"
+          } · ${entriesFilterLabel}`,
           controlDeskNames: controlDeskMembers
             .filter((m) => m.active)
             .map((m) => m.name),
@@ -1717,6 +1813,9 @@ export function RechamadosMonitorTab({
                 <span className="inline-flex items-center gap-1 rounded-full bg-indigo-500/25 px-2 py-0.5 text-[10px] font-bold text-indigo-100 ring-1 ring-indigo-300/40">
                   Somente Técnico · sem Financeiro/Comercial
                 </span>
+                <span className="inline-flex items-center gap-1 rounded-full bg-amber-400/25 px-2 py-0.5 text-[10px] font-bold text-amber-100 ring-1 ring-amber-300/40">
+                  Filtro: {entriesFilterLabel}
+                </span>
               </div>
               <p className="truncate text-[11px] text-rose-100/75">
                 Disparo Discord (Lord Voldemort):{" "}
@@ -1759,6 +1858,45 @@ export function RechamadosMonitorTab({
                 }`}
               >
                 Todos
+              </button>
+            </div>
+
+            <div
+              className="inline-flex rounded-lg border border-amber-300/35 bg-white/10 p-0.5 text-[11px] font-bold"
+              title="Escolha a quantidade mínima de rechamados exibida na tela"
+            >
+              <button
+                type="button"
+                onClick={() => handleEntriesFilterChange("three_plus")}
+                className={`rounded-md px-2 py-1 transition ${
+                  entriesFilter === "three_plus"
+                    ? "bg-amber-400 text-slate-950 shadow-sm"
+                    : "text-amber-100 hover:bg-white/10"
+                }`}
+              >
+                🔥 3+ ({rawClientBucketCounts.threePlus})
+              </button>
+              <button
+                type="button"
+                onClick={() => handleEntriesFilterChange("only_2")}
+                className={`rounded-md px-2 py-1 transition ${
+                  entriesFilter === "only_2"
+                    ? "bg-white text-slate-900 shadow-sm"
+                    : "text-rose-100 hover:bg-white/10"
+                }`}
+              >
+                Só 2× ({rawClientBucketCounts.onlyTwo})
+              </button>
+              <button
+                type="button"
+                onClick={() => handleEntriesFilterChange("all_2plus")}
+                className={`rounded-md px-2 py-1 transition ${
+                  entriesFilter === "all_2plus"
+                    ? "bg-white text-slate-900 shadow-sm"
+                    : "text-rose-100 hover:bg-white/10"
+                }`}
+              >
+                Todos 2+ ({rawClientBucketCounts.allTwoPlus})
               </button>
             </div>
 
@@ -2142,7 +2280,11 @@ export function RechamadosMonitorTab({
                   : []),
                 ["live", `🔴 Ao vivo (${counts.livePending})`],
                 ["crossed", `🔀 Chat+Tel (${counts.crossedPending})`],
-                ["three_plus", `🔥 3+ vezes (${counts.threePlusPending})`],
+                ...(entriesFilter === "all_2plus"
+                  ? ([["three_plus", `🔥 3+ vezes (${counts.threePlusPending})`]] as Array<
+                      [PendingFilter, string]
+                    >)
+                  : []),
               ] as Array<[PendingFilter, string]>
             ).map(([id, label]) => (
               <button
@@ -2284,12 +2426,34 @@ export function RechamadosMonitorTab({
           <div className="rounded-2xl border border-emerald-200 bg-emerald-50/70 p-8 text-center">
             <CheckCircle2 className="mx-auto mb-2 h-8 w-8 text-emerald-600" />
             <p className="text-sm font-extrabold text-emerald-900">
-              Todos os rechamados do dia já foram tratados!
+              {entriesFilter === "three_plus"
+                ? "Todos os rechamados 3+ do dia já foram tratados!"
+                : entriesFilter === "only_2"
+                  ? "Todos os clientes com 2× contatos já foram tratados!"
+                  : "Todos os rechamados do dia já foram tratados!"}
             </p>
             <p className="mt-1 text-xs text-emerald-800/80">
               Clique na aba <strong>Tratados ({counts.treated})</strong> para
               conferir ou baixe o relatório em <strong>Exportar Excel</strong>.
             </p>
+            {entriesFilter === "three_plus" && rawClientBucketCounts.onlyTwo > 0 && (
+              <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleEntriesFilterChange("only_2")}
+                  className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-[11px] font-bold text-slate-800 hover:bg-slate-50"
+                >
+                  Ver apenas 2× ({rawClientBucketCounts.onlyTwo})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleEntriesFilterChange("all_2plus")}
+                  className="rounded-lg bg-slate-900 px-3 py-1.5 text-[11px] font-bold text-white hover:bg-slate-800"
+                >
+                  Ver todos 2+ ({rawClientBucketCounts.allTwoPlus})
+                </button>
+              </div>
+            )}
           </div>
         ) : (
           <div className="rounded-2xl border border-slate-200 bg-slate-50 p-8 text-center text-xs font-semibold text-slate-600">
