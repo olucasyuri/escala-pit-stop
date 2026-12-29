@@ -13,7 +13,7 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const fetchCache = "force-no-store";
 export const preferredRegion = "gru1";
-export const maxDuration = 30;
+export const maxDuration = 45;
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",

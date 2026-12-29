@@ -1,13 +1,35 @@
 import { randomBytes, timingSafeEqual } from "crypto";
 import type { SupabaseClient } from "@supabase/supabase-js";
-import { getSaoPauloTodayIso } from "@/lib/rhidClient";
-import { fetchWorkdeskLiveSnapshot, normalizeWorkdeskOperatorKey } from "@/lib/workdeskTv";
+import {
+  buildEmployeeSummary,
+  fetchRhidApuracaoRange,
+  getRhidPersonsCached,
+  getSaoPauloTodayIso,
+  isRhidConfigured,
+  matchOperatorsToRhidPersons,
+  shiftIsoDate,
+  type RawRhidPerson,
+} from "@/lib/rhidClient";
+import {
+  fetchPevRhidApuracaoRange,
+  fetchPevRhidPersons,
+  getPevRhidAvailability,
+  loadPevRhidConfig,
+} from "@/lib/pevRhidClient";
+import { loadPevMembers } from "@/lib/pevMonitor";
+import {
+  fetchWorkdeskLiveSnapshot,
+  getBrtClockInfo,
+  normalizeWorkdeskOperatorKey,
+} from "@/lib/workdeskTv";
 import { buildSameDayRechamadosReport } from "@/lib/rechamadosMonitor";
 import { buildSofthubsDashboard } from "@/lib/softhubsClient";
 import { buildWatchedOperatorDossiers } from "@/lib/watchlistMonitor";
 import { computeEndTime, getWeekday } from "@/lib/scheduleEngine";
+import { formatSignedMinutes, formatUnsignedMinutes } from "@/types/rhid";
 import type { RechamadoScope } from "@/types/rechamados";
 import type { SofthubsPeriod } from "@/types/softhubs";
+import type { WorkdeskTvOperator } from "@/types/workdesk";
 
 export const MUSE_ENDPOINT_URL = "https://escala-pit-stop.vercel.app/api/mcp";
 
@@ -240,13 +262,37 @@ export const MUSE_TOOLS: MuseToolDefinition[] = [
   {
     name: "ponto_e_atrasos_hoje",
     description:
-      "Consulta batidas de entrada registradas no RHiD, atrasos acima da tolerância (5 min) e divergências de Pausa × Ponto (> 5 min) auditadas pelo Lord Voldemort.",
+      "Consulta atrasos acima da tolerância (5 min) e divergências de Pausa × Ponto (> 5 min) auditadas pelo Lord Voldemort. Para consultar horários de batida em tempo real, tempo restante de pausa/almoço ou se já bateu o final do expediente, use consultar_ponto_rhid.",
     inputSchema: {
       type: "object",
       properties: {
         date: {
           type: "string",
           description: "Data no formato AAAA-MM-DD (padrão: hoje em Brasília).",
+        },
+      },
+    },
+  },
+  {
+    name: "consultar_ponto_rhid",
+    description:
+      "Consulta em tempo real no RHiD as batidas de ponto de qualquer colaborador (Call Center, Control Desk, Gestão/Yuri ou PEV quando o RHiD PEV estiver conectado). Retorna todas as batidas do dia, se está em pausa ou almoço agora com tempo decorrido/restante/estouro e previsão de retorno, pausas/almoço já feitos e restantes, se já bateu o final do expediente (com horário previsto e quanto falta) e saldo do Banco de Horas.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        colaborador: {
+          type: "string",
+          description:
+            "Nome (ou nomes separados por vírgula) do colaborador no RHiD ou na escala (ex.: 'Yuri', 'Tony', 'Maria Fernanda', 'Zenaide', 'Gabriel Santos'). Se omitido ou 'todos', retorna toda a equipe ativa do setor.",
+        },
+        date: {
+          type: "string",
+          description: "Data no formato AAAA-MM-DD (padrão: hoje em Brasília).",
+        },
+        setor: {
+          type: "string",
+          enum: ["todos", "matriz", "pev"],
+          description: "Filtro de setor: todos (padrão), matriz ou pev.",
         },
       },
     },
@@ -302,6 +348,354 @@ function cleanPauseName(raw: string): string {
 function safeDateArg(raw: unknown): string {
   const s = String(raw || "").trim();
   return /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : getSaoPauloTodayIso();
+}
+
+function hhmmToMinutes(hhmm: string | null | undefined): number | null {
+  if (!hhmm || !/^\d{2}:\d{2}$/.test(hhmm)) return null;
+  const [h, m] = hhmm.split(":").map(Number);
+  if (!Number.isFinite(h) || !Number.isFinite(m)) return null;
+  return h * 60 + m;
+}
+
+function minutesToHhmm(totalMin: number): string {
+  const wrapped = ((Math.round(totalMin) % 1440) + 1440) % 1440;
+  const h = Math.floor(wrapped / 60);
+  const m = wrapped % 60;
+  return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+}
+
+interface ParsedSchedule {
+  times: string[];
+  expectedStart: string | null;
+  expectedEnd: string | null;
+  expectedLunchMin: number | null;
+  expectedPunches: number;
+}
+
+function parseContractualSchedule(scheduleLabel: string | null | undefined): ParsedSchedule {
+  const matches = String(scheduleLabel || "").match(/\b\d{2}:\d{2}\b/g) || [];
+  const expectedStart = matches[0] || null;
+  const expectedEnd = matches.length >= 2 ? matches[matches.length - 1] : null;
+  let expectedLunchMin: number | null = null;
+  if (matches.length >= 4) {
+    const outM = hhmmToMinutes(matches[1]);
+    const inM = hhmmToMinutes(matches[2]);
+    if (outM !== null && inM !== null && inM > outM) {
+      const diff = inM - outM;
+      if (diff >= 10 && diff <= 180) {
+        expectedLunchMin = diff;
+      }
+    }
+  }
+  const expectedPunches = matches.length >= 4 ? matches.length : 4;
+  return {
+    times: matches,
+    expectedStart,
+    expectedEnd,
+    expectedLunchMin,
+    expectedPunches,
+  };
+}
+
+function inferPauseLimitMinutes(
+  pauseName: string | null | undefined,
+  isCallCenter: boolean,
+  expectedLunchMin: number | null,
+  alreadyDoneBreakDurations: number[]
+): { label: string; limitMin: number } {
+  const norm = String(pauseName || "")
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .trim();
+
+  if (norm.includes("almoc") || norm.includes("refeic")) {
+    return { label: "Almoço", limitMin: expectedLunchMin ?? 60 };
+  }
+  if (norm.includes("20") || norm.includes("lanche") || norm.includes("intervalo")) {
+    return { label: pauseName || "Pausa 20m", limitMin: 20 };
+  }
+  if (norm.includes("15") || norm.includes("estag")) {
+    return { label: pauseName || "Pausa 15m", limitMin: 15 };
+  }
+  if (norm.includes("10")) {
+    return { label: pauseName || "Pausa 10m", limitMin: 10 };
+  }
+  if (norm.includes("banheir") || norm.includes("pessoal") || norm.includes("agua")) {
+    return { label: pauseName || "Pausa Pessoal", limitMin: 7 };
+  }
+  if (isCallCenter) {
+    const took20 = alreadyDoneBreakDurations.some((d) => d >= 16 && d <= 30);
+    if (!took20) return { label: "Pausa (NR-17 20m)", limitMin: 20 };
+    return { label: "Pausa (NR-17 10m)", limitMin: 10 };
+  }
+  return { label: "Almoço", limitMin: expectedLunchMin ?? 60 };
+}
+
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T) => Promise<R>
+): Promise<R[]> {
+  const results: R[] = new Array(items.length);
+  let cursor = 0;
+  async function runNext() {
+    while (cursor < items.length) {
+      const idx = cursor++;
+      results[idx] = await worker(items[idx]);
+    }
+  }
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, items.length) }, () => runNext())
+  );
+  return results;
+}
+
+function buildPointStatusForPerson(params: {
+  displayName: string;
+  rhidName: string;
+  sectorLabel: "Call Center" | "Control Desk / Gestão" | "PEV" | "Matriz (Outro)";
+  isCallCenter: boolean;
+  dateIso: string;
+  todayIso: string;
+  nowMinBrt: number;
+  nowMs: number;
+  scheduleStartOverride: string | null;
+  scheduleEndOverride: string | null;
+  summary: ReturnType<typeof buildEmployeeSummary>;
+  tvOp: WorkdeskTvOperator | null;
+  tvPauseCountToday: number;
+}) {
+  const {
+    displayName,
+    rhidName,
+    sectorLabel,
+    isCallCenter,
+    dateIso,
+    todayIso,
+    nowMinBrt,
+    nowMs,
+    scheduleStartOverride,
+    scheduleEndOverride,
+    summary,
+    tvOp,
+  } = params;
+
+  const isToday = dateIso === todayIso;
+  const parsed = parseContractualSchedule(summary.scheduleLabel);
+  const expectedStart = scheduleStartOverride || parsed.expectedStart;
+  const expectedEnd = scheduleEndOverride || parsed.expectedEnd;
+  const punches = summary.realPunches || [];
+  const punchTimes = punches.map((p) => p.time);
+
+  // Calcula pares intermediários de pausas/almoço já realizados (2ª→3ª, 4ª→5ª, 6ª→7ª...)
+  const completedBreaks: Array<{
+    ordem: number;
+    saiu: string;
+    voltou: string;
+    duracaoMin: number;
+    tipo: string;
+  }> = [];
+  for (let i = 1; i + 1 < punches.length; i += 2) {
+    const outM = hhmmToMinutes(punches[i].time);
+    const inM = hhmmToMinutes(punches[i + 1].time);
+    const durMin = outM !== null && inM !== null && inM >= outM ? inM - outM : 0;
+    const tipo = isCallCenter
+      ? durMin >= 16
+        ? "Pausa 20m"
+        : durMin >= 8
+          ? "Pausa 10m"
+          : "Pausa rápida"
+      : durMin >= 30
+        ? "Almoço"
+        : "Intervalo";
+    completedBreaks.push({
+      ordem: completedBreaks.length + 1,
+      saiu: punches[i].time,
+      voltou: punches[i + 1].time,
+      duracaoMin: durMin,
+      tipo,
+    });
+  }
+
+  const lastPunch = punches.length > 0 ? punches[punches.length - 1].time : null;
+  const lastPunchMin = hhmmToMinutes(lastPunch);
+  const expectedEndMin = hhmmToMinutes(expectedEnd);
+
+  // Determina se já bateu o final do expediente
+  const hasEvenPunches = punches.length >= 2 && punches.length % 2 === 0;
+  const reachedExpectedCount =
+    punches.length >= parsed.expectedPunches && hasEvenPunches;
+  const nearOrAfterEnd =
+    hasEvenPunches &&
+    lastPunchMin !== null &&
+    expectedEndMin !== null &&
+    lastPunchMin >= expectedEndMin - 25;
+  const jaBateuFinalExpediente = Boolean(
+    hasEvenPunches && (!isToday || reachedExpectedCount || nearOrAfterEnd)
+  );
+
+  // Rótulo legível de cada batida
+  const todasBatidas = punches.map((p, idx) => {
+    let tipo = "Retorno";
+    if (idx === 0) tipo = "Entrada";
+    else if (jaBateuFinalExpediente && idx === punches.length - 1) {
+      tipo = "Saída Final";
+    } else if (idx % 2 === 1) {
+      tipo = isCallCenter ? "Saída Pausa" : "Saída Almoço/Pausa";
+    } else {
+      tipo = isCallCenter ? "Retorno Pausa" : "Retorno Almoço/Pausa";
+    }
+    return { ordem: idx + 1, hora: p.time, tipo };
+  });
+
+  // Status de pausa / almoço em andamento
+  const breakDurations = completedBreaks.map((b) => b.duracaoMin);
+  let emPausaOuAlmocoAgora: {
+    ativo: boolean;
+    fonte: "tv_ao_vivo" | "ponto_rhid" | null;
+    tipo: string | null;
+    inicio: string | null;
+    limiteMin: number | null;
+    decorridoMin: number | null;
+    tempoRestanteMin: number | null;
+    estouradoMin: number | null;
+    previsaoRetorno: string | null;
+  } = {
+    ativo: false,
+    fonte: null,
+    tipo: null,
+    inicio: null,
+    limiteMin: null,
+    decorridoMin: null,
+    tempoRestanteMin: null,
+    estouradoMin: null,
+    previsaoRetorno: null,
+  };
+
+  if (isToday && tvOp && tvOp.status === "paused" && tvOp.pauseStartedAt) {
+    const startMs = Date.parse(tvOp.pauseStartedAt);
+    if (Number.isFinite(startMs)) {
+      const elapsedMin = Math.max(0, Math.round((nowMs - startMs) / 60000));
+      const startBrt = new Intl.DateTimeFormat("pt-BR", {
+        timeZone: "America/Sao_Paulo",
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: false,
+      }).format(new Date(startMs));
+      const info = inferPauseLimitMinutes(
+        tvOp.pauseName,
+        isCallCenter,
+        parsed.expectedLunchMin,
+        breakDurations
+      );
+      const startMin = hhmmToMinutes(startBrt);
+      const remaining = Math.max(0, info.limitMin - elapsedMin);
+      const overrun = Math.max(0, elapsedMin - info.limitMin);
+      emPausaOuAlmocoAgora = {
+        ativo: true,
+        fonte: "tv_ao_vivo",
+        tipo: info.label,
+        inicio: startBrt,
+        limiteMin: info.limitMin,
+        decorridoMin: elapsedMin,
+        tempoRestanteMin: remaining,
+        estouradoMin: overrun,
+        previsaoRetorno: startMin !== null ? minutesToHhmm(startMin + info.limitMin) : null,
+      };
+    }
+  } else if (isToday && hasEvenPunches && !jaBateuFinalExpediente && lastPunchMin !== null) {
+    const elapsedMin = Math.max(0, nowMinBrt - lastPunchMin);
+    const info = inferPauseLimitMinutes(
+      null,
+      isCallCenter,
+      parsed.expectedLunchMin,
+      breakDurations
+    );
+    const remaining = Math.max(0, info.limitMin - elapsedMin);
+    const overrun = Math.max(0, elapsedMin - info.limitMin);
+    emPausaOuAlmocoAgora = {
+      ativo: true,
+      fonte: "ponto_rhid",
+      tipo: info.label,
+      inicio: lastPunch,
+      limiteMin: info.limitMin,
+      decorridoMin: elapsedMin,
+      tempoRestanteMin: remaining,
+      estouradoMin: overrun,
+      previsaoRetorno: minutesToHhmm(lastPunchMin + info.limitMin),
+    };
+  }
+
+  // Cálculo de pausas NR-17 restantes (Call Center) / almoço (outros setores)
+  const took20 = completedBreaks.filter((b) => b.duracaoMin >= 16 && b.duracaoMin <= 30).length;
+  const took10 = completedBreaks.filter((b) => b.duracaoMin >= 8 && b.duracaoMin < 16).length;
+  const jaAlmocou = completedBreaks.some((b) => b.duracaoMin >= 30);
+  const lunchContractMin = parsed.expectedLunchMin ?? (isCallCenter ? 20 : 60);
+
+  const faltaParaFimExpedienteMin =
+    isToday && !jaBateuFinalExpediente && expectedEndMin !== null
+      ? Math.max(0, expectedEndMin - nowMinBrt)
+      : null;
+
+  let statusAtualResumo = "Sem batida registrada";
+  if (summary.isDayOff) {
+    statusAtualResumo = "Folga no ponto";
+  } else if (summary.isFullAbsence) {
+    statusAtualResumo = "Falta registrada";
+  } else if (jaBateuFinalExpediente) {
+    statusAtualResumo = `Já bateu saída final às ${lastPunch}`;
+  } else if (emPausaOuAlmocoAgora.ativo) {
+    if ((emPausaOuAlmocoAgora.estouradoMin ?? 0) > 0) {
+      statusAtualResumo = `Em ${emPausaOuAlmocoAgora.tipo} desde ${emPausaOuAlmocoAgora.inicio} — ESTOURADA em +${emPausaOuAlmocoAgora.estouradoMin} min`;
+    } else {
+      statusAtualResumo = `Em ${emPausaOuAlmocoAgora.tipo} desde ${emPausaOuAlmocoAgora.inicio} — restam ${emPausaOuAlmocoAgora.tempoRestanteMin} min (retorno previsto ${emPausaOuAlmocoAgora.previsaoRetorno})`;
+    }
+  } else if (punches.length > 0) {
+    statusAtualResumo = `Trabalhando (entrada às ${summary.firstPunch}${expectedEnd ? `, saída prevista ${expectedEnd}` : ""})`;
+  }
+
+  return {
+    colaborador: displayName,
+    nomeNoRhid: rhidName,
+    setor: sectorLabel,
+    statusAtualResumo,
+    escalaContratualRhid: summary.scheduleLabel,
+    todasBatidas,
+    horariosBatidasSimples: punchTimes,
+    emPausaOuAlmocoAgora,
+    pausasEAlmocoRealizados: completedBreaks,
+    pausasRestantes: isCallCenter
+      ? {
+          modelo: "NR-17 (10 + 20 + 10)",
+          pausa10Restantes: Math.max(0, 2 - took10),
+          pausa20Restantes: Math.max(0, 1 - took20),
+          pausasNaTvHoje: tvOp?.pausesToday ?? params.tvPauseCountToday,
+        }
+      : {
+          modelo: `Almoço (${lunchContractMin} min)`,
+          jaAlmocou,
+          tempoAlmocoContratualMin: lunchContractMin,
+          aindaTemAlmoco: !jaAlmocou && !emPausaOuAlmocoAgora.ativo && !jaBateuFinalExpediente,
+        },
+    expediente: {
+      horarioPrevistoEntrada: expectedStart,
+      horarioPrevistoSaida: expectedEnd,
+      jaBateuFinalExpediente,
+      horarioSaidaFinal: jaBateuFinalExpediente ? lastPunch : null,
+      faltaParaFimExpedienteMin,
+      faltaParaFimExpedienteTexto:
+        faltaParaFimExpedienteMin !== null
+          ? formatUnsignedMinutes(faltaParaFimExpedienteMin)
+          : null,
+    },
+    bancoDeHoras: {
+      saldoConsolidado: formatSignedMinutes(summary.bhConsolidatedMinutes),
+      referenciaSaldo: summary.bhConsolidatedDate,
+      trabalhadoHoje: formatUnsignedMinutes(summary.workedMinutes),
+      atrasoEntradaMin: summary.lateEntryMinutes,
+    },
+  };
 }
 
 export async function executeMuseTool(
@@ -577,6 +971,335 @@ export async function executeMuseTool(
         difSaidaSeg: p.exit_gap_sec,
         difVoltaSeg: p.return_gap_sec,
       })),
+    };
+  }
+
+  if (toolName === "consultar_ponto_rhid") {
+    const dateIso = safeDateArg(rawArgs.date);
+    const todayIso = getSaoPauloTodayIso();
+    const clock = getBrtClockInfo();
+    const nowMinBrt = clock.hour * 60 + clock.minute;
+    const nowMs = Date.now();
+    const rangeStart = shiftIsoDate(dateIso, -2);
+    const setorRaw = String(rawArgs.setor || "todos").toLowerCase();
+    const setorFilter: "todos" | "matriz" | "pev" =
+      setorRaw === "matriz" || setorRaw === "pev" ? setorRaw : "todos";
+    const rawFilter = String(rawArgs.colaborador || "").trim();
+    const filterLow = rawFilter.toLowerCase();
+    const wantAll =
+      !rawFilter ||
+      filterLow === "todos" ||
+      filterLow === "todas" ||
+      filterLow === "equipe" ||
+      filterLow === "all";
+
+    const [ccAgentsRes, ccShiftsRes, cdMembersRes, pevMembersRes, pevCfg, tvLive] =
+      await Promise.all([
+        supabase
+          .from("cc_agents")
+          .select("id,name,default_start,default_end,saturday_start,saturday_end")
+          .eq("active", true)
+          .order("name", { ascending: true }),
+        supabase
+          .from("cc_shifts")
+          .select("agent_id,start_time,end_time,is_off")
+          .eq("shift_date", dateIso),
+        supabase
+          .from("cd_members")
+          .select("id,name,default_schedule")
+          .eq("active", true)
+          .order("name", { ascending: true }),
+        loadPevMembers(supabase, true).catch(() => []),
+        loadPevRhidConfig(supabase).catch(() => null),
+        dateIso === todayIso
+          ? fetchWorkdeskLiveSnapshot().catch(() => null)
+          : Promise.resolve(null),
+      ]);
+
+    const ccAgents = (ccAgentsRes.data || []) as Array<{
+      id: string;
+      name: string;
+      default_start: string | null;
+      default_end: string | null;
+      saturday_start: string | null;
+      saturday_end: string | null;
+    }>;
+    const ccShifts = (ccShiftsRes.data || []) as Array<{
+      agent_id: string;
+      start_time: string | null;
+      end_time: string | null;
+      is_off: boolean;
+    }>;
+    const cdMembers = (cdMembersRes.data || []) as Array<{
+      id: string;
+      name: string;
+      default_schedule: string | null;
+    }>;
+
+    const weekday = getWeekday(dateIso);
+    const shiftByAgent = new Map<string, (typeof ccShifts)[number]>();
+    for (const sh of ccShifts) shiftByAgent.set(sh.agent_id, sh);
+
+    const tvOpByKey = new Map<string, WorkdeskTvOperator>();
+    if (tvLive) {
+      for (const op of tvLive.telephony.operators) {
+        tvOpByKey.set(op.normalizedKey, op);
+      }
+    }
+
+    // Carrega pessoas do RHiD Matriz e (se dedicado e pronto) PEV
+    let matrizPersons: RawRhidPerson[] = [];
+    let matrizError: string | null = null;
+    if (setorFilter !== "pev" && isRhidConfigured()) {
+      try {
+        matrizPersons = await getRhidPersonsCached();
+      } catch (err) {
+        matrizError = err instanceof Error ? err.message : "Erro ao acessar RHiD Matriz.";
+      }
+    }
+
+    let pevPersons: RawRhidPerson[] = [];
+    let pevReady = false;
+    let pevNotice: string | null = null;
+    if (setorFilter !== "matriz" && pevCfg) {
+      const avail = getPevRhidAvailability(pevCfg);
+      pevReady = avail.ready;
+      if (avail.ready) {
+        try {
+          pevPersons =
+            pevCfg.rhidMode === "dedicated"
+              ? await fetchPevRhidPersons(pevCfg, false)
+              : matrizPersons.length > 0
+                ? matrizPersons
+                : await fetchPevRhidPersons(pevCfg, false);
+        } catch (err) {
+          pevReady = false;
+          pevNotice = err instanceof Error ? err.message : "Erro ao acessar RHiD PEV.";
+        }
+      } else {
+        pevNotice = avail.message;
+      }
+    }
+
+    interface TargetPerson {
+      source: "matriz" | "pev";
+      person: RawRhidPerson;
+      displayName: string;
+      sectorLabel: "Call Center" | "Control Desk / Gestão" | "PEV" | "Matriz (Outro)";
+      isCallCenter: boolean;
+      schedStart: string | null;
+      schedEnd: string | null;
+      tvOp: WorkdeskTvOperator | null;
+    }
+
+    const targets: TargetPerson[] = [];
+    const seenMatrizIds = new Set<number>();
+    const seenPevIds = new Set<number>();
+
+    // Mapeia equipes conhecidas
+    const ccMatch = matchOperatorsToRhidPersons(
+      ccAgents.map((a) => ({ key: a.id, name: a.name })),
+      matrizPersons
+    );
+    const cdMatch = matchOperatorsToRhidPersons(
+      cdMembers.map((m) => ({ key: m.id, name: m.name })),
+      matrizPersons
+    );
+    const pevMatch =
+      pevReady && pevMembersRes.length > 0
+        ? matchOperatorsToRhidPersons(
+            pevMembersRes.map((m) => ({
+              key: m.id,
+              name: m.rhidPersonName || m.name,
+            })),
+            pevPersons
+          )
+        : new Map<string, RawRhidPerson | null>();
+
+    const allKnownCandidates: TargetPerson[] = [];
+    if (setorFilter !== "pev") {
+      for (const ag of ccAgents) {
+        const p = ccMatch.get(ag.id);
+        if (!p || seenMatrizIds.has(p.id)) continue;
+        seenMatrizIds.add(p.id);
+        const sh = shiftByAgent.get(ag.id);
+        const st =
+          (sh?.start_time || "").trim() ||
+          (weekday === 6 ? ag.saturday_start : ag.default_start) ||
+          null;
+        const en =
+          (sh?.end_time || "").trim() ||
+          (weekday === 6 ? ag.saturday_end : ag.default_end) ||
+          (st ? computeEndTime(st, 432) : null);
+        allKnownCandidates.push({
+          source: "matriz",
+          person: p,
+          displayName: ag.name,
+          sectorLabel: "Call Center",
+          isCallCenter: true,
+          schedStart: st,
+          schedEnd: en,
+          tvOp: tvOpByKey.get(normalizeWorkdeskOperatorKey(ag.name)) || null,
+        });
+      }
+      for (const m of cdMembers) {
+        const p = cdMatch.get(m.id);
+        if (!p || seenMatrizIds.has(p.id)) continue;
+        seenMatrizIds.add(p.id);
+        const times = String(m.default_schedule || "").match(/\b\d{2}:\d{2}\b/g) || [];
+        allKnownCandidates.push({
+          source: "matriz",
+          person: p,
+          displayName: m.name,
+          sectorLabel: "Control Desk / Gestão",
+          isCallCenter: false,
+          schedStart: times[0] || "08:00",
+          schedEnd: times[1] || "18:00",
+          tvOp: null,
+        });
+      }
+    }
+
+    if (setorFilter !== "matriz" && pevReady) {
+      for (const pm of pevMembersRes) {
+        const p = pevMatch.get(pm.id);
+        if (!p || seenPevIds.has(p.id)) continue;
+        if (pevCfg?.rhidMode !== "dedicated" && seenMatrizIds.has(p.id)) continue;
+        seenPevIds.add(p.id);
+        allKnownCandidates.push({
+          source: "pev",
+          person: p,
+          displayName: `${pm.name} (${pm.region})`,
+          sectorLabel: "PEV",
+          isCallCenter: false,
+          schedStart: pm.scheduledStart || "08:00",
+          schedEnd: pm.scheduledEnd || "18:00",
+          tvOp: null,
+        });
+      }
+    }
+
+    if (wantAll) {
+      targets.push(...allKnownCandidates);
+    } else {
+      const queries = rawFilter
+        .split(/[,;/]+/)
+        .map((q) => normalizeWorkdeskOperatorKey(q))
+        .filter(Boolean);
+
+      const pickedKeys = new Set<string>();
+      for (const qk of queries) {
+        const matchedKnown = allKnownCandidates.filter((c) => {
+          const nk1 = normalizeWorkdeskOperatorKey(c.displayName);
+          const nk2 = normalizeWorkdeskOperatorKey(c.person.name);
+          return nk1.includes(qk) || nk2.includes(qk) || (qk.length >= 4 && qk.includes(nk1));
+        });
+        for (const mk of matchedKnown) {
+          const key = `${mk.source}:${mk.person.id}`;
+          if (!pickedKeys.has(key)) {
+            pickedKeys.add(key);
+            targets.push(mk);
+          }
+        }
+        // Fallback: procura qualquer pessoa ativa no RHiD (ex.: Yuri, gestores, outros setores)
+        if (matchedKnown.length === 0 && setorFilter !== "pev") {
+          const extra = matrizPersons.filter((p) => {
+            const pk = normalizeWorkdeskOperatorKey(p.name);
+            return pk.includes(qk) || (qk.length >= 4 && qk.includes(pk));
+          });
+          for (const ep of extra.slice(0, 5)) {
+            const key = `matriz:${ep.id}`;
+            if (!pickedKeys.has(key)) {
+              pickedKeys.add(key);
+              const isMgmt = normalizeWorkdeskOperatorKey(ep.name).includes("yuri");
+              targets.push({
+                source: "matriz",
+                person: ep,
+                displayName: ep.name,
+                sectorLabel: isMgmt ? "Control Desk / Gestão" : "Matriz (Outro)",
+                isCallCenter: false,
+                schedStart: null,
+                schedEnd: null,
+                tvOp: null,
+              });
+            }
+          }
+        }
+      }
+    }
+
+    if (!isRhidConfigured() && !pevReady) {
+      return {
+        data: dateIso,
+        erro: "Credenciais do RHiD não configuradas no servidor.",
+        avisoPev: pevNotice,
+      };
+    }
+
+    if (targets.length === 0) {
+      return {
+        data: dateIso,
+        horarioAtualBrt: clock.timeHHMM,
+        filtro: rawFilter || "todos",
+        erro: matrizError || `Nenhum colaborador encontrado no RHiD para "${rawFilter}".`,
+        avisoPev: pevNotice,
+        equipeDisponivel: allKnownCandidates.map((c) => c.displayName),
+      };
+    }
+
+    const results = await mapWithConcurrency(targets, 8, async (t) => {
+      try {
+        const days =
+          t.source === "pev" && pevCfg && pevCfg.rhidMode === "dedicated"
+            ? await fetchPevRhidApuracaoRange(pevCfg, t.person.id, rangeStart, dateIso)
+            : await fetchRhidApuracaoRange(t.person.id, rangeStart, dateIso);
+        const summary = buildEmployeeSummary(t.person, days, dateIso, todayIso);
+        return buildPointStatusForPerson({
+          displayName: t.displayName,
+          rhidName: t.person.name,
+          sectorLabel: t.sectorLabel,
+          isCallCenter: t.isCallCenter,
+          dateIso,
+          todayIso,
+          nowMinBrt,
+          nowMs,
+          scheduleStartOverride: t.schedStart,
+          scheduleEndOverride: t.schedEnd,
+          summary,
+          tvOp: t.tvOp,
+          tvPauseCountToday: t.tvOp?.pausesToday ?? 0,
+        });
+      } catch {
+        const emptySummary = buildEmployeeSummary(t.person, [], dateIso, todayIso);
+        return buildPointStatusForPerson({
+          displayName: t.displayName,
+          rhidName: t.person.name,
+          sectorLabel: t.sectorLabel,
+          isCallCenter: t.isCallCenter,
+          dateIso,
+          todayIso,
+          nowMinBrt,
+          nowMs,
+          scheduleStartOverride: t.schedStart,
+          scheduleEndOverride: t.schedEnd,
+          summary: emptySummary,
+          tvOp: t.tvOp,
+          tvPauseCountToday: t.tvOp?.pausesToday ?? 0,
+        });
+      }
+    });
+
+    return {
+      data: dateIso,
+      horarioAtualBrt: clock.timeHHMM,
+      filtroColaborador: wantAll ? "equipe ativa" : rawFilter,
+      setor: setorFilter,
+      totalEncontrados: results.length,
+      emPausaOuAlmocoAgora: results.filter((r) => r.emPausaOuAlmocoAgora.ativo).length,
+      jaEncerraramExpediente: results.filter((r) => r.expediente.jaBateuFinalExpediente).length,
+      avisoMatriz: matrizError,
+      avisoPev: pevNotice,
+      colaboradores: results,
     };
   }
 
