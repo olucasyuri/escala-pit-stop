@@ -271,6 +271,11 @@ function isStandbyQueueName(name: string): boolean {
   return nk.includes("stand by") || nk.includes("standby") || nk.includes("fila ");
 }
 
+function isIgnoredPevOwner(name: string): boolean {
+  const nk = normKey(name);
+  return nk === "desativado" || nk.startsWith("desativado");
+}
+
 function cleanMotivoTitle(raw: string | null | undefined): string {
   const lines = String(raw || "")
     .replace(/\r/g, "\n")
@@ -667,6 +672,7 @@ export async function buildPevAgendaDashboard(
     if (!ok || allCollabMap.has(ok) || memberByAgendaKey.has(ok)) continue;
     const displayName =
       periodByOwner.get(ok)?.display || openByOwner.get(ok)?.display || ok;
+    if (isIgnoredPevOwner(displayName)) continue;
     const pRows = periodByOwner.get(ok)?.rows || [];
     const oRows = openByOwner.get(ok)?.rows || [];
     const combinedCities = [...pRows, ...oRows].map((r) => ({
