@@ -213,7 +213,7 @@ export const MUSE_TOOLS: MuseToolDefinition[] = [
   {
     name: "rechamados_hoje",
     description:
-      "Lista clientes que entraram 2 ou mais vezes no mesmo dia (cruzando Telefone TV + Chat + PITSTOP + Especialista), quem está atendendo agora, motivo principal, resumo do problema e se cruzaram Chat + Telefone.",
+      "Consulta completa da tela de Rechamados & Control Desk (WhatsApp): clientes em Faltam Tratar, Retornos pendentes (clientes que voltaram no mesmo dia após tratativa), Em Acompanhamento, Tratados (com todas as rodadas: 1ª, 2ª retorno, 3ª...), quem está editando um card agora, produtividade do Control Desk (Fernanda, Zenaide, Jannekeli), detalhes de um cliente específico (todas as tratativas + linha do tempo das OCs do dia) e filtro de quantidade (padrão 3+, apenas_2 ou todos_2+).",
     inputSchema: {
       type: "object",
       properties: {
@@ -226,6 +226,35 @@ export const MUSE_TOOLS: MuseToolDefinition[] = [
           enum: ["pitstop_involved", "all"],
           description:
             "pitstop_involved = clientes da operação PITSTOP + cruzamentos (padrão); all = todos os setores.",
+        },
+        filtro_quantidade: {
+          type: "string",
+          enum: ["3+", "apenas_2", "todos_2+"],
+          description:
+            "Faixa mínima de contatos exibida: '3+' (padrão da tela), 'apenas_2' (somente 2×) ou 'todos_2+' (2× e 3+ juntos). Quando 'cliente' for informado, o padrão passa a ser 'todos_2+'.",
+        },
+        aba: {
+          type: "string",
+          enum: [
+            "todos",
+            "resumo",
+            "faltam_tratar",
+            "retornos",
+            "em_acompanhamento",
+            "tratados",
+          ],
+          description:
+            "Qual aba consultar: todos (padrão), resumo, faltam_tratar, retornos, em_acompanhamento ou tratados.",
+        },
+        cliente: {
+          type: "string",
+          description:
+            "Nome ou ID de um cliente específico para ver todas as tratativas/ciclos do dia e a linha do tempo completa de OCs.",
+        },
+        responsavel: {
+          type: "string",
+          description:
+            "Filtra Em Acompanhamento e Tratados por responsável do Control Desk (ex.: 'Fernanda', 'Zenaide', 'Jannekeli').",
         },
       },
     },
@@ -348,6 +377,93 @@ function cleanPauseName(raw: string): string {
 function safeDateArg(raw: unknown): string {
   const s = String(raw || "").trim();
   return /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : getSaoPauloTodayIso();
+}
+
+type MuseRechamadoQtyFilter = "3+" | "apenas_2" | "todos_2+";
+
+function baseRechamadoClientKey(raw: string | null | undefined): string {
+  return String(raw || "").replace(/#c\d+$/i, "").trim();
+}
+
+function normRechamadoKey(raw: string | null | undefined): string {
+  return String(raw || "")
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9]/g, "")
+    .trim();
+}
+
+function fmtBrtHHMM(iso: string | null | undefined): string | null {
+  if (!iso) return null;
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return null;
+  return new Intl.DateTimeFormat("pt-BR", {
+    timeZone: "America/Sao_Paulo",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).format(dt);
+}
+
+function normalizeRechamadoQtyFilter(
+  raw: unknown,
+  hasClientQuery: boolean
+): MuseRechamadoQtyFilter {
+  const s = String(raw || "")
+    .toLowerCase()
+    .trim()
+    .replace(/\s+/g, "_");
+  if (s === "3+" || s === "3" || s === "three_plus" || s === "3_ou_mais") {
+    return "3+";
+  }
+  if (
+    s === "apenas_2" ||
+    s === "so_2" ||
+    s === "so_2x" ||
+    s === "2" ||
+    s === "2x" ||
+    s === "only_2"
+  ) {
+    return "apenas_2";
+  }
+  if (
+    s === "todos_2+" ||
+    s === "todos" ||
+    s === "2+" ||
+    s === "all" ||
+    s === "all_2plus" ||
+    s === "ambos"
+  ) {
+    return "todos_2+";
+  }
+  return hasClientQuery ? "todos_2+" : "3+";
+}
+
+function matchesQtyFilter(
+  count: number,
+  filter: MuseRechamadoQtyFilter
+): boolean {
+  if (filter === "3+") return count >= 3;
+  if (filter === "apenas_2") return count <= 2;
+  return true;
+}
+
+function statusLabelPt(status: string | null | undefined): string {
+  switch (String(status || "").trim()) {
+    case "resolvido":
+      return "Resolvido";
+    case "em_acompanhamento":
+      return "Em Acompanhamento";
+    case "em_andamento":
+      return "Em Andamento";
+    case "escalonado":
+      return "Escalonado N2 / Dev";
+    case "aguardando_cliente":
+      return "Aguardando Cliente";
+    default:
+      return "Pendente";
+  }
 }
 
 function hhmmToMinutes(hhmm: string | null | undefined): number | null {
@@ -752,27 +868,610 @@ export async function executeMuseTool(
     const dateIso = safeDateArg(rawArgs.date);
     const scope: RechamadoScope =
       rawArgs.scope === "all" ? "all" : "pitstop_involved";
-    const rep = await buildSameDayRechamadosReport(supabase, { dateIso, scope });
-    return {
-      data: rep.dateIso,
-      escopo: rep.scope,
-      resumo: rep.kpis,
-      aviso: rep.warning || null,
-      clientes: rep.clients.slice(0, 25).map((c) => ({
+    const clientQueryRaw = String(rawArgs.cliente || "").trim();
+    const clientQueryNorm = normRechamadoKey(clientQueryRaw);
+    const ownerQueryRaw = String(rawArgs.responsavel || "").trim();
+    const ownerQueryNorm = normRechamadoKey(ownerQueryRaw);
+    const qtyFilter = normalizeRechamadoQtyFilter(
+      rawArgs.filtro_quantidade,
+      Boolean(clientQueryRaw)
+    );
+    const rawAba = String(rawArgs.aba || "todos").toLowerCase().trim();
+    const aba =
+      rawAba === "resumo" ||
+      rawAba === "faltam_tratar" ||
+      rawAba === "retornos" ||
+      rawAba === "em_acompanhamento" ||
+      rawAba === "tratados"
+        ? rawAba
+        : "todos";
+    const nowIso = new Date().toISOString();
+
+    interface RawMuseTratativaRow {
+      id: string;
+      snapshot_date: string;
+      client_key: string;
+      client_id: string | null;
+      client_name: string;
+      city_uf: string | null;
+      entries_count: number;
+      tv_calls_today: number;
+      tv_tickets_today: number;
+      channels: unknown;
+      current_handler: string | null;
+      primary_reason: string | null;
+      problem_summary: string | null;
+      status: string;
+      responsible_name: string;
+      action_taken: string;
+      resolution_note: string | null;
+      baseline_entries_count?: number | null;
+      returned_after_resolved?: boolean | null;
+      returned_detected_at?: string | null;
+      returned_entries_count?: number | null;
+      return_handled_at?: string | null;
+      cycle_number?: number | null;
+      created_at: string;
+      updated_at: string;
+    }
+
+    interface RawMuseLockRow {
+      client_key: string;
+      client_name: string | null;
+      locked_by_name: string;
+      locked_at: string;
+      expires_at: string;
+    }
+
+    let radarError: string | null = null;
+    const [rep, trRes, lockRes] = await Promise.all([
+      buildSameDayRechamadosReport(supabase, { dateIso, scope }).catch((err) => {
+        radarError =
+          err instanceof Error
+            ? err.message
+            : "Radar TV/Agenda indisponível no momento.";
+        return null;
+      }),
+      supabase
+        .from("rechamado_tratativas")
+        .select("*")
+        .eq("snapshot_date", dateIso)
+        .order("updated_at", { ascending: false }),
+      supabase
+        .from("rechamado_locks")
+        .select("*")
+        .eq("snapshot_date", dateIso)
+        .gt("expires_at", nowIso),
+    ]);
+
+    const radarClients = rep?.clients || [];
+    const tratativas = (trRes.data || []) as RawMuseTratativaRow[];
+    const locks = (lockRes.data || []) as RawMuseLockRow[];
+
+    const radarByKey = new Map<string, (typeof radarClients)[number]>();
+    const radarByName = new Map<string, (typeof radarClients)[number]>();
+    for (const c of radarClients) {
+      radarByKey.set(baseRechamadoClientKey(c.clientKey), c);
+      const nk = normRechamadoKey(c.clientName);
+      if (nk && !radarByName.has(nk)) radarByName.set(nk, c);
+    }
+
+    const lockByKey = new Map<string, RawMuseLockRow>();
+    const lockByName = new Map<string, RawMuseLockRow>();
+    for (const lk of locks) {
+      lockByKey.set(baseRechamadoClientKey(lk.client_key), lk);
+      const nk = normRechamadoKey(lk.client_name);
+      if (nk && !lockByName.has(nk)) lockByName.set(nk, lk);
+    }
+
+    const findLockName = (clientKey: string, clientName: string): string | null => {
+      const bk = baseRechamadoClientKey(clientKey);
+      const exact = lockByKey.get(bk);
+      if (exact) return exact.locked_by_name;
+      const nk = normRechamadoKey(clientName);
+      return nk ? lockByName.get(nk)?.locked_by_name || null : null;
+    };
+
+    const isNewerCycle = (
+      cand: RawMuseTratativaRow,
+      curr: RawMuseTratativaRow
+    ): boolean => {
+      const cc = Number(cand.cycle_number ?? 1);
+      const curC = Number(curr.cycle_number ?? 1);
+      if (cc !== curC) return cc > curC;
+      return (cand.updated_at || "") > (curr.updated_at || "");
+    };
+
+    const latestByKey = new Map<string, RawMuseTratativaRow>();
+    const latestByName = new Map<string, RawMuseTratativaRow>();
+    const cyclesByClient = new Map<string, RawMuseTratativaRow[]>();
+    for (const t of tratativas) {
+      const bk = baseRechamadoClientKey(t.client_key);
+      const nk = normRechamadoKey(t.client_name);
+      const groupId = nk || bk;
+      const list = cyclesByClient.get(groupId) || [];
+      list.push(t);
+      cyclesByClient.set(groupId, list);
+
+      const prevK = latestByKey.get(bk);
+      if (!prevK || isNewerCycle(t, prevK)) latestByKey.set(bk, t);
+      if (nk) {
+        const prevN = latestByName.get(nk);
+        if (!prevN || isNewerCycle(t, prevN)) latestByName.set(nk, t);
+      }
+    }
+
+    const getEffectiveEntries = (
+      radar: (typeof radarClients)[number] | null,
+      tr: RawMuseTratativaRow | null
+    ): number =>
+      Math.max(
+        radar?.entriesCount ?? 0,
+        Number(tr?.returned_entries_count ?? 0),
+        Number(tr?.entries_count ?? 0)
+      );
+
+    // Totais por faixa antes do filtro (igual à barra branca da tela)
+    const bucketByClient = new Map<string, number>();
+    for (const c of radarClients) {
+      const bk = baseRechamadoClientKey(c.clientKey);
+      const nk = normRechamadoKey(c.clientName);
+      const id = nk || bk;
+      const latest =
+        latestByKey.get(bk) || (nk ? latestByName.get(nk) || null : null);
+      bucketByClient.set(
+        id,
+        Math.max(bucketByClient.get(id) ?? 0, getEffectiveEntries(c, latest))
+      );
+    }
+    for (const t of tratativas) {
+      const bk = baseRechamadoClientKey(t.client_key);
+      const nk = normRechamadoKey(t.client_name);
+      const id = nk || bk;
+      const radar = radarByKey.get(bk) || (nk ? radarByName.get(nk) || null : null);
+      bucketByClient.set(
+        id,
+        Math.max(bucketByClient.get(id) ?? 0, getEffectiveEntries(radar, t))
+      );
+    }
+    let tresOuMais = 0;
+    let apenasDois = 0;
+    for (const cnt of Array.from(bucketByClient.values())) {
+      if (cnt >= 3) tresOuMais += 1;
+      else apenasDois += 1;
+    }
+
+    // 1) Retornos pendentes (nova rodada aguardando o Control Desk)
+    const uniqueLatest = Array.from(
+      new Map(
+        Array.from(latestByKey.values()).map((t) => [
+          normRechamadoKey(t.client_name) || baseRechamadoClientKey(t.client_key),
+          t,
+        ])
+      ).values()
+    );
+
+    const retornosPendentes: Array<{
+      cliente: string;
+      id: string | null;
+      tipo: string;
+      rodadaPendente: string;
+      entradasAntes: number;
+      entradasAgora: number;
+      emAtendimentoAgora: boolean;
+      atendendoAgora: string;
+      motivoPrincipal: string;
+      tratativaAnterior: {
+        responsavel: string;
+        status: string;
+        horario: string | null;
+        acaoTomada: string;
+      };
+      emEdicaoPor: string | null;
+    }> = [];
+
+    const seenPendingIds = new Set<string>();
+    for (const latest of uniqueLatest) {
+      if (
+        !latest.returned_after_resolved ||
+        latest.return_handled_at ||
+        latest.status === "em_acompanhamento"
+      ) {
+        continue;
+      }
+      const bk = baseRechamadoClientKey(latest.client_key);
+      const nk = normRechamadoKey(latest.client_name);
+      const id = nk || bk;
+      const radar = radarByKey.get(bk) || (nk ? radarByName.get(nk) || null : null);
+      const eff = getEffectiveEntries(radar, latest);
+      if (!matchesQtyFilter(eff, qtyFilter)) continue;
+      if (seenPendingIds.has(id)) continue;
+      seenPendingIds.add(id);
+
+      const nextCycle = Number(latest.cycle_number ?? 1) + 1;
+      const prevCnt = Math.max(
+        Number(latest.baseline_entries_count ?? 0),
+        Number(latest.entries_count ?? 0)
+      );
+      retornosPendentes.push({
+        cliente: radar?.clientName || latest.client_name,
+        id: radar?.clientId ?? latest.client_id,
+        tipo: "RETORNO PENDENTE",
+        rodadaPendente: `${nextCycle}ª tratativa`,
+        entradasAntes: prevCnt,
+        entradasAgora: eff,
+        emAtendimentoAgora: Boolean(radar?.inLiveCallNow || radar?.inLiveChatNow),
+        atendendoAgora: radar?.currentHandler || latest.current_handler || "—",
+        motivoPrincipal:
+          radar?.primaryReason ||
+          latest.primary_reason ||
+          "Retornou após tratativa anterior",
+        tratativaAnterior: {
+          responsavel: latest.responsible_name,
+          status: statusLabelPt(latest.status),
+          horario: fmtBrtHHMM(latest.updated_at),
+          acaoTomada: latest.action_taken,
+        },
+        emEdicaoPor: findLockName(bk, latest.client_name),
+      });
+    }
+
+    // 2) Clientes sem nenhuma tratativa ainda + retornos pendentes no topo
+    const rawUntreated: Array<{
+      cliente: string;
+      id: string | null;
+      tipo: string;
+      entradasHoje: number;
+      emAtendimentoAgora: boolean;
+      emLinhaAgora: boolean;
+      emChatAgora: boolean;
+      cruzouChatETelefone: boolean;
+      ocsAbertas: number;
+      atendendoAgora: string;
+      canais: string[];
+      motivoPrincipal: string;
+      resumoProblema: string;
+      emEdicaoPor: string | null;
+    }> = [];
+
+    for (const c of radarClients) {
+      if (!matchesQtyFilter(c.entriesCount, qtyFilter)) continue;
+      const bk = baseRechamadoClientKey(c.clientKey);
+      const nk = normRechamadoKey(c.clientName);
+      const id = nk || bk;
+      if (
+        latestByKey.has(bk) ||
+        (nk && latestByName.has(nk)) ||
+        seenPendingIds.has(id)
+      ) {
+        continue;
+      }
+      seenPendingIds.add(id);
+      rawUntreated.push({
         cliente: c.clientName,
         id: c.clientId,
+        tipo: "SEM TRATATIVA",
         entradasHoje: c.entriesCount,
+        emAtendimentoAgora: Boolean(c.inLiveCallNow || c.inLiveChatNow),
         emLinhaAgora: c.inLiveCallNow,
         emChatAgora: c.inLiveChatNow,
         cruzouChatETelefone: c.crossedChatAndPhone,
         ocsAbertas: c.openOcsCount,
         atendendoAgora: c.currentHandler,
-        todosAtendentesHoje: c.allHandlers,
         canais: c.channels,
         motivoPrincipal: c.primaryReason,
         resumoProblema: c.problemSummary,
-        alertas: c.signals,
+        emEdicaoPor: findLockName(bk, c.clientName),
+      });
+    }
+
+    rawUntreated.sort((a, b) => {
+      const al = a.emAtendimentoAgora ? 1 : 0;
+      const bl = b.emAtendimentoAgora ? 1 : 0;
+      if (al !== bl) return bl - al;
+      return b.entradasHoje - a.entradasHoje;
+    });
+
+    const faltamTratarTodos = [
+      ...retornosPendentes.map((r) => ({
+        cliente: r.cliente,
+        id: r.id,
+        tipo: r.tipo,
+        rodadaPendente: r.rodadaPendente,
+        entradasHoje: r.entradasAgora,
+        emAtendimentoAgora: r.emAtendimentoAgora,
+        atendendoAgora: r.atendendoAgora,
+        motivoPrincipal: r.motivoPrincipal,
+        tratativaAnterior: `${r.tratativaAnterior.responsavel} (${r.tratativaAnterior.status} às ${r.tratativaAnterior.horario || "--:--"}): ${r.tratativaAnterior.acaoTomada}`,
+        emEdicaoPor: r.emEdicaoPor,
       })),
+      ...rawUntreated,
+    ];
+
+    // 3) Em Acompanhamento e Tratados (respeitando filtro_quantidade e responsavel)
+    const matchesOwner = (resp: string | null | undefined): boolean => {
+      if (!ownerQueryNorm) return true;
+      return normRechamadoKey(resp).includes(ownerQueryNorm);
+    };
+
+    const mapTrSummary = (t: RawMuseTratativaRow) => {
+      const bk = baseRechamadoClientKey(t.client_key);
+      const nk = normRechamadoKey(t.client_name);
+      const radar = radarByKey.get(bk) || (nk ? radarByName.get(nk) || null : null);
+      const cycleNum = Number(t.cycle_number ?? 1);
+      return {
+        cliente: t.client_name,
+        id: radar?.clientId ?? t.client_id,
+        ciclo: `${cycleNum}ª tratativa`,
+        entradasHoje: getEffectiveEntries(radar, t),
+        status: statusLabelPt(t.status),
+        responsavel: t.responsible_name,
+        horario: fmtBrtHHMM(t.updated_at),
+        acaoTomada: t.action_taken,
+        resultadoProximoPasso: t.resolution_note || null,
+        retornouNoDia: Boolean(t.returned_after_resolved),
+        retornoJaRetratado: Boolean(
+          t.returned_after_resolved && t.return_handled_at
+        ),
+        emAtendimentoAgora: Boolean(radar?.inLiveCallNow || radar?.inLiveChatNow),
+        ocsAbertas: radar?.openOcsCount ?? 0,
+        emEdicaoPor: findLockName(bk, t.client_name),
+      };
+    };
+
+    const filteredTratativasForQty = tratativas.filter((t) => {
+      const bk = baseRechamadoClientKey(t.client_key);
+      const nk = normRechamadoKey(t.client_name);
+      const radar = radarByKey.get(bk) || (nk ? radarByName.get(nk) || null : null);
+      return matchesQtyFilter(getEffectiveEntries(radar, t), qtyFilter);
+    });
+
+    const emAcompanhamento = filteredTratativasForQty
+      .filter((t) => t.status === "em_acompanhamento" && matchesOwner(t.responsible_name))
+      .map(mapTrSummary);
+
+    const tratados = filteredTratativasForQty
+      .filter((t) => t.status !== "em_acompanhamento" && matchesOwner(t.responsible_name))
+      .sort((a, b) => {
+        const ar = a.returned_after_resolved && !a.return_handled_at ? 1 : 0;
+        const br = b.returned_after_resolved && !b.return_handled_at ? 1 : 0;
+        if (ar !== br) return br - ar;
+        return (b.updated_at || "").localeCompare(a.updated_at || "");
+      })
+      .map(mapTrSummary);
+
+    // Ranking de produtividade Control Desk (sobre a faixa filtrada)
+    const prodMap = new Map<
+      string,
+      {
+        responsavel: string;
+        totalTratativas: number;
+        resolvidos: number;
+        emAcompanhamento: number;
+        emAndamento: number;
+        escalonados: number;
+        aguardandoCliente: number;
+        pendentes: number;
+      }
+    >();
+    for (const t of filteredTratativasForQty) {
+      const name = String(t.responsible_name || "Não informado").trim();
+      const k = normRechamadoKey(name) || name.toLowerCase();
+      const cur = prodMap.get(k) || {
+        responsavel: name,
+        totalTratativas: 0,
+        resolvidos: 0,
+        emAcompanhamento: 0,
+        emAndamento: 0,
+        escalonados: 0,
+        aguardandoCliente: 0,
+        pendentes: 0,
+      };
+      cur.totalTratativas += 1;
+      if (t.status === "resolvido") cur.resolvidos += 1;
+      else if (t.status === "em_acompanhamento") cur.emAcompanhamento += 1;
+      else if (t.status === "em_andamento") cur.emAndamento += 1;
+      else if (t.status === "escalonado") cur.escalonados += 1;
+      else if (t.status === "aguardando_cliente") cur.aguardandoCliente += 1;
+      else cur.pendentes += 1;
+      prodMap.set(k, cur);
+    }
+    const produtividadeControlDesk = Array.from(prodMap.values()).sort(
+      (a, b) => b.totalTratativas - a.totalTratativas
+    );
+
+    const emEdicaoAgora = locks.map((lk) => ({
+      cliente: lk.client_name || baseRechamadoClientKey(lk.client_key),
+      editandoPor: lk.locked_by_name,
+      desde: fmtBrtHHMM(lk.locked_at),
+    }));
+
+    // Total de clientes únicos na faixa ativa
+    const uniqueClientsActive = new Set<string>();
+    const treatedUniqueActive = new Set<string>();
+    for (const c of radarClients) {
+      const bk = baseRechamadoClientKey(c.clientKey);
+      const nk = normRechamadoKey(c.clientName);
+      const latest =
+        latestByKey.get(bk) || (nk ? latestByName.get(nk) || null : null);
+      if (matchesQtyFilter(getEffectiveEntries(c, latest), qtyFilter)) {
+        uniqueClientsActive.add(nk || bk);
+      }
+    }
+    for (const t of filteredTratativasForQty) {
+      const id = normRechamadoKey(t.client_name) || baseRechamadoClientKey(t.client_key);
+      uniqueClientsActive.add(id);
+      if (t.status !== "em_acompanhamento") treatedUniqueActive.add(id);
+    }
+
+    const resumoControlDesk = {
+      clientesUnicosNaFaixa: uniqueClientsActive.size,
+      faltamTratar: faltamTratarTodos.length,
+      retornosPendentes: retornosPendentes.length,
+      emAcompanhamento: emAcompanhamento.length,
+      tratadosRegistros: tratados.length,
+      clientesComTratativa: treatedUniqueActive.size,
+      coberturaPct:
+        uniqueClientsActive.size > 0
+          ? Math.min(
+              100,
+              Math.round((treatedUniqueActive.size / uniqueClientsActive.size) * 100)
+            )
+          : 0,
+      emAtendimentoAgora: radarClients.filter(
+        (c) =>
+          matchesQtyFilter(c.entriesCount, qtyFilter) &&
+          (c.inLiveCallNow || c.inLiveChatNow)
+      ).length,
+      emEdicaoAgoraCount: emEdicaoAgora.length,
+    };
+
+    // 4) Consulta detalhada por cliente específico (se 'cliente' foi informado)
+    if (clientQueryRaw) {
+      const matchedIds = new Set<string>();
+      for (const c of radarClients) {
+        const nk = normRechamadoKey(c.clientName);
+        if (
+          (clientQueryNorm && nk.includes(clientQueryNorm)) ||
+          (c.clientId && c.clientId === clientQueryRaw)
+        ) {
+          matchedIds.add(nk || baseRechamadoClientKey(c.clientKey));
+        }
+      }
+      for (const t of tratativas) {
+        const nk = normRechamadoKey(t.client_name);
+        if (
+          (clientQueryNorm && nk.includes(clientQueryNorm)) ||
+          (t.client_id && t.client_id === clientQueryRaw)
+        ) {
+          matchedIds.add(nk || baseRechamadoClientKey(t.client_key));
+        }
+      }
+
+      const detalheClientes = Array.from(matchedIds)
+        .slice(0, 5)
+        .map((id) => {
+          const cycles = (cyclesByClient.get(id) || []).sort((a, b) => {
+            const ac = Number(a.cycle_number ?? 1);
+            const bc = Number(b.cycle_number ?? 1);
+            return ac !== bc
+              ? ac - bc
+              : (a.created_at || "").localeCompare(b.created_at || "");
+          });
+          const latest = cycles.length > 0 ? cycles[cycles.length - 1] : null;
+          const radar =
+            radarByName.get(id) ||
+            (latest ? radarByKey.get(baseRechamadoClientKey(latest.client_key)) || null : null) ||
+            radarByKey.get(id) ||
+            null;
+          const clientName = radar?.clientName || latest?.client_name || id;
+          const bk = radar
+            ? baseRechamadoClientKey(radar.clientKey)
+            : latest
+              ? baseRechamadoClientKey(latest.client_key)
+              : id;
+
+          let situacaoNoControlDesk = "FALTA TRATAR";
+          if (latest) {
+            if (
+              latest.returned_after_resolved &&
+              !latest.return_handled_at &&
+              latest.status !== "em_acompanhamento"
+            ) {
+              situacaoNoControlDesk = `RETORNO PENDENTE (${Number(latest.cycle_number ?? 1) + 1}ª tratativa)`;
+            } else if (latest.status === "em_acompanhamento") {
+              situacaoNoControlDesk = "EM ACOMPANHAMENTO";
+            } else {
+              situacaoNoControlDesk = `TRATADO (${statusLabelPt(latest.status)})`;
+            }
+          }
+
+          return {
+            cliente: clientName,
+            id: radar?.clientId ?? latest?.client_id ?? null,
+            cidadeUf: radar?.cityUf ?? latest?.city_uf ?? "",
+            entradasHoje: getEffectiveEntries(radar, latest),
+            emAtendimentoAgora: Boolean(radar?.inLiveCallNow || radar?.inLiveChatNow),
+            atendendoAgora: radar?.currentHandler || latest?.current_handler || "—",
+            cruzouChatETelefone: radar?.crossedChatAndPhone ?? false,
+            ocsAbertas: radar?.openOcsCount ?? 0,
+            situacaoNoControlDesk,
+            emEdicaoPor: findLockName(bk, clientName),
+            tratativasDoDia: cycles.map((c) => ({
+              ciclo: `${Number(c.cycle_number ?? 1)}ª tratativa`,
+              status: statusLabelPt(c.status),
+              responsavel: c.responsible_name,
+              horario: fmtBrtHHMM(c.updated_at),
+              acaoTomada: c.action_taken,
+              resultado: c.resolution_note || null,
+              retornouNoDia: Boolean(c.returned_after_resolved),
+              retornoJaRetratado: Boolean(
+                c.returned_after_resolved && c.return_handled_at
+              ),
+            })),
+            linhaDoTempoOcs: (radar?.entries || []).map((e) => ({
+              horario: e.timeHHMM,
+              canal: e.channel,
+              setor: e.sectorName || e.channel,
+              ocId: e.ocId,
+              aberta: e.isOpen,
+              atendente: e.owner,
+              motivo: e.reasonFull || e.reasonTitle,
+              solucao: e.solutionFull || e.solutionSummary || null,
+            })),
+          };
+        });
+
+      return {
+        data: dateIso,
+        escopo: scope,
+        filtroQuantidade: qtyFilter,
+        buscaCliente: clientQueryRaw,
+        aviso: rep?.warning || radarError || null,
+        totalEncontrados: matchedIds.size,
+        detalheClientes,
+      };
+    }
+
+    const basePayload = {
+      data: dateIso,
+      escopo: scope,
+      filtroQuantidade: qtyFilter,
+      filtroResponsavel: ownerQueryRaw || null,
+      aba,
+      aviso: rep?.warning || radarError || null,
+      totaisPorFaixa: {
+        tresOuMais,
+        apenasDois,
+        todosDoisMais: tresOuMais + apenasDois,
+      },
+      resumoControlDesk,
+      emEdicaoAgora,
+      produtividadeControlDesk,
+    };
+
+    if (aba === "resumo") {
+      return basePayload;
+    }
+    if (aba === "retornos") {
+      return { ...basePayload, retornosPendentes };
+    }
+    if (aba === "faltam_tratar") {
+      return { ...basePayload, faltamTratar: faltamTratarTodos.slice(0, 30) };
+    }
+    if (aba === "em_acompanhamento") {
+      return { ...basePayload, emAcompanhamento: emAcompanhamento.slice(0, 30) };
+    }
+    if (aba === "tratados") {
+      return { ...basePayload, tratados: tratados.slice(0, 30) };
+    }
+
+    return {
+      ...basePayload,
+      retornosPendentes,
+      faltamTratar: faltamTratarTodos.slice(0, 20),
+      emAcompanhamento: emAcompanhamento.slice(0, 20),
+      tratados: tratados.slice(0, 20),
     };
   }
 
