@@ -44,7 +44,7 @@ import type {
 } from "@/types/rechamados";
 
 type QueueTab = "pending" | "watching" | "treated";
-type PendingFilter = "all" | "live" | "crossed" | "three_plus";
+type PendingFilter = "all" | "returned" | "live" | "crossed" | "three_plus";
 type TreatedStatusFilter = "all" | "returned" | RechamadoTratativaStatus;
 
 interface RechamadosMonitorTabProps {
@@ -55,6 +55,7 @@ interface RechamadosMonitorTabProps {
 }
 
 interface MergedSheetRow {
+  rowId: string;
   clientKey: string;
   clientId: string | null;
   clientName: string;
@@ -78,10 +79,17 @@ interface MergedSheetRow {
   radarClient: SameDayRechamadoClient | null;
   tratativa: RechamadoTratativa | null;
   isManualOnly: boolean;
+  isReturnRound: boolean;
+  nextCycleNumber: number;
+  previousTratativa: RechamadoTratativa | null;
 }
 
 interface TratativaDraft {
   isManual: boolean;
+  tratativaId: string | null;
+  createNewCycle: boolean;
+  cycleNumber: number;
+  previousTratativa: RechamadoTratativa | null;
   clientKey: string;
   clientId: string | null;
   clientName: string;
@@ -221,6 +229,10 @@ function isValidSnowflake(id: string): boolean {
   return /^\d{15,22}$/.test((id || "").trim());
 }
 
+function baseClientKey(raw: string | null | undefined): string {
+  return String(raw || "").replace(/#c\d+$/i, "").trim();
+}
+
 function normalizeClientMatchKey(raw: string | null | undefined): string {
   return String(raw || "")
     .toLowerCase()
@@ -287,7 +299,10 @@ export function RechamadosMonitorTab({
   const openDrawerSessionKey = draft
     ? draft.isManual
       ? "manual"
-      : draft.clientKey
+      : `${draft.clientKey}:${
+          draft.tratativaId ||
+          (draft.createNewCycle ? `ret${draft.cycleNumber}` : "new")
+        }`
     : null;
   const isDrawerOpen = Boolean(draft);
   const draftLockKey = draft && !draft.isManual ? draft.clientKey : null;
@@ -356,7 +371,8 @@ export function RechamadosMonitorTab({
         prev.filter((l) => {
           if (l.snapshotDate !== held.snapshotDate) return true;
           if (l.lockedByUserId !== currentUser.id) return true;
-          const sameKey = l.clientKey === held.clientKey;
+          const sameKey =
+            baseClientKey(l.clientKey) === baseClientKey(held.clientKey);
           const sameName =
             Boolean(heldNameKey) &&
             normalizeClientMatchKey(l.clientName) === heldNameKey;
@@ -702,15 +718,26 @@ export function RechamadosMonitorTab({
     return () => window.clearInterval(id);
   }, [selectedDate, scope, todayIso, isDrawerOpen, loadProgressive]);
 
-  const { tratativaByKey, tratativaByName } = useMemo(() => {
+  const { latestTratativaByKey, latestTratativaByName } = useMemo(() => {
     const byKey = new Map<string, RechamadoTratativa>();
     const byName = new Map<string, RechamadoTratativa>();
+    const isNewer = (cand: RechamadoTratativa, curr: RechamadoTratativa): boolean => {
+      const cc = cand.cycleNumber || 1;
+      const curC = curr.cycleNumber || 1;
+      if (cc !== curC) return cc > curC;
+      return (cand.updatedAt || "") > (curr.updatedAt || "");
+    };
     for (const t of tratativas) {
-      byKey.set(t.clientKey, t);
+      const bk = baseClientKey(t.clientKey);
+      const prevK = byKey.get(bk);
+      if (!prevK || isNewer(t, prevK)) byKey.set(bk, t);
       const nk = normalizeClientMatchKey(t.clientName);
-      if (nk && !byName.has(nk)) byName.set(nk, t);
+      if (nk) {
+        const prevN = byName.get(nk);
+        if (!prevN || isNewer(t, prevN)) byName.set(nk, t);
+      }
     }
-    return { tratativaByKey: byKey, tratativaByName: byName };
+    return { latestTratativaByKey: byKey, latestTratativaByName: byName };
   }, [tratativas]);
 
   const { lockByKey, lockByName } = useMemo(() => {
@@ -720,7 +747,7 @@ export function RechamadosMonitorTab({
     for (const l of locks) {
       if (l.snapshotDate !== selectedDate) continue;
       if (Date.parse(l.expiresAt) <= nowMs) continue;
-      byKey.set(l.clientKey, l);
+      byKey.set(baseClientKey(l.clientKey), l);
       const nk = normalizeClientMatchKey(l.clientName);
       if (nk && !byName.has(nk)) byName.set(nk, l);
     }
@@ -729,7 +756,7 @@ export function RechamadosMonitorTab({
 
   const findLockForRow = useCallback(
     (clientKey: string, clientName: string): RechamadoEditLock | null => {
-      const exact = lockByKey.get(clientKey);
+      const exact = lockByKey.get(baseClientKey(clientKey));
       if (exact) return exact;
       const nk = normalizeClientMatchKey(clientName);
       return nk ? lockByName.get(nk) || null : null;
@@ -745,20 +772,127 @@ export function RechamadosMonitorTab({
     [lockByKey, currentUser.id]
   );
 
-  const mergedRows = useMemo<MergedSheetRow[]>(() => {
-    const rows: MergedSheetRow[] = [];
-    const seenKeys = new Set<string>();
-    const seenTratativaIds = new Set<string>();
-
+  const { radarByKey, radarByName } = useMemo(() => {
+    const byKey = new Map<string, SameDayRechamadoClient>();
+    const byName = new Map<string, SameDayRechamadoClient>();
     for (const c of data?.clients ?? []) {
-      seenKeys.add(c.clientKey);
+      byKey.set(baseClientKey(c.clientKey), c);
       const nk = normalizeClientMatchKey(c.clientName);
-      const t =
-        tratativaByKey.get(c.clientKey) ||
-        (nk ? tratativaByName.get(nk) || null : null);
-      if (t) seenTratativaIds.add(t.id);
+      if (nk && !byName.has(nk)) byName.set(nk, c);
+    }
+    return { radarByKey: byKey, radarByName: byName };
+  }, [data]);
+
+  const pendingRows = useMemo<MergedSheetRow[]>(() => {
+    const rows: MergedSheetRow[] = [];
+    const seenBaseKeys = new Set<string>();
+    const seenNames = new Set<string>();
+
+    // 1) Retornos pendentes (nova rodada criada automaticamente no topo de "Faltam Tratar")
+    const uniqueLatest = Array.from(
+      new Map(
+        Array.from(latestTratativaByKey.values()).map((t) => [
+          normalizeClientMatchKey(t.clientName) || baseClientKey(t.clientKey),
+          t,
+        ])
+      ).values()
+    );
+
+    const returnCandidates: MergedSheetRow[] = [];
+    for (const latest of uniqueLatest) {
+      if (
+        !latest.returnedAfterResolved ||
+        latest.returnHandledAt ||
+        latest.status === "em_acompanhamento"
+      ) {
+        continue;
+      }
+      const bk = baseClientKey(latest.clientKey);
+      const nk = normalizeClientMatchKey(latest.clientName);
+      if (seenBaseKeys.has(bk) || (nk && seenNames.has(nk))) continue;
+      seenBaseKeys.add(bk);
+      if (nk) seenNames.add(nk);
+
+      const radar =
+        radarByKey.get(bk) || (nk ? radarByName.get(nk) || null : null);
+      const nextCycle = (latest.cycleNumber || 1) + 1;
+      const effectiveEntries = Math.max(
+        radar?.entriesCount ?? 0,
+        latest.returnedEntriesCount ?? 0,
+        latest.entriesCount
+      );
+      returnCandidates.push({
+        rowId: `return:${bk}:c${nextCycle}`,
+        clientKey: bk,
+        clientId: radar?.clientId ?? latest.clientId,
+        clientName: radar?.clientName || latest.clientName,
+        cityUf: radar?.cityUf ?? latest.cityUf ?? "",
+        entriesCount: effectiveEntries,
+        tvCallsToday: radar?.tvCallsToday ?? latest.tvCallsToday,
+        tvTicketsToday: radar?.tvTicketsToday ?? latest.tvTicketsToday,
+        openOcsCount: radar?.openOcsCount ?? 0,
+        inLiveCallNow: radar?.inLiveCallNow ?? false,
+        inLiveChatNow: radar?.inLiveChatNow ?? false,
+        liveTalkSeconds: radar?.liveOperators[0]?.liveTalkSeconds ?? null,
+        crossedChatAndPhone:
+          radar?.crossedChatAndPhone ??
+          (latest.channels.includes("CHAT") &&
+            (latest.channels.includes("PITSTOP") ||
+              latest.channels.includes("TV_LIVE"))),
+        hasUrgent: true,
+        channels: radar?.channels ?? latest.channels,
+        currentHandler: radar?.currentHandler || latest.currentHandler || "—",
+        allHandlers:
+          radar?.allHandlers ??
+          (latest.currentHandler ? [latest.currentHandler] : []),
+        primaryReason:
+          radar?.primaryReason ||
+          latest.primaryReason ||
+          "Cliente retornou após tratativa anterior",
+        problemSummary:
+          radar?.problemSummary ||
+          latest.problemSummary ||
+          `Retorno detectado após tratativa de ${latest.responsibleName}.`,
+        firstTime: radar?.firstTime || fmtShortTimeBrt(latest.createdAt) || "--:--",
+        lastTime:
+          radar?.lastTime ||
+          fmtShortTimeBrt(latest.returnedDetectedAt || latest.updatedAt) ||
+          "--:--",
+        radarClient: radar,
+        tratativa: null,
+        isManualOnly: !radar,
+        isReturnRound: true,
+        nextCycleNumber: nextCycle,
+        previousTratativa: latest,
+      });
+    }
+
+    returnCandidates.sort((a, b) => {
+      const aLive = a.inLiveCallNow || a.inLiveChatNow ? 1 : 0;
+      const bLive = b.inLiveCallNow || b.inLiveChatNow ? 1 : 0;
+      if (aLive !== bLive) return bLive - aLive;
+      if (b.entriesCount !== a.entriesCount) return b.entriesCount - a.entriesCount;
+      return a.clientName.localeCompare(b.clientName, "pt-BR");
+    });
+    rows.push(...returnCandidates);
+
+    // 2) Clientes reincidentes sem nenhuma tratativa ainda
+    for (const c of data?.clients ?? []) {
+      const bk = baseClientKey(c.clientKey);
+      const nk = normalizeClientMatchKey(c.clientName);
+      if (
+        latestTratativaByKey.has(bk) ||
+        (nk && latestTratativaByName.has(nk)) ||
+        seenBaseKeys.has(bk) ||
+        (nk && seenNames.has(nk))
+      ) {
+        continue;
+      }
+      seenBaseKeys.add(bk);
+      if (nk) seenNames.add(nk);
       rows.push({
-        clientKey: c.clientKey,
+        rowId: `pending:${bk}`,
+        clientKey: bk,
         clientId: c.clientId,
         clientName: c.clientName,
         cityUf: c.cityUf,
@@ -779,98 +913,195 @@ export function RechamadosMonitorTab({
         firstTime: c.firstTime,
         lastTime: c.lastTime,
         radarClient: c,
-        tratativa: t,
+        tratativa: null,
         isManualOnly: false,
-      });
-    }
-
-    for (const t of tratativas) {
-      if (seenTratativaIds.has(t.id) || seenKeys.has(t.clientKey)) continue;
-      rows.push({
-        clientKey: t.clientKey,
-        clientId: t.clientId,
-        clientName: t.clientName,
-        cityUf: t.cityUf || "",
-        entriesCount: t.entriesCount,
-        tvCallsToday: t.tvCallsToday,
-        tvTicketsToday: t.tvTicketsToday,
-        openOcsCount: 0,
-        inLiveCallNow: false,
-        inLiveChatNow: false,
-        liveTalkSeconds: null,
-        crossedChatAndPhone:
-          t.channels.includes("CHAT") &&
-          (t.channels.includes("PITSTOP") || t.channels.includes("TV_LIVE")),
-        hasUrgent: false,
-        channels: t.channels,
-        currentHandler: t.currentHandler || "—",
-        allHandlers: t.currentHandler ? [t.currentHandler] : [],
-        primaryReason: t.primaryReason || "Lançamento manual Control Desk",
-        problemSummary: t.problemSummary || t.actionTaken,
-        firstTime: fmtShortTimeBrt(t.createdAt) || "--:--",
-        lastTime: fmtShortTimeBrt(t.updatedAt) || "--:--",
-        radarClient: null,
-        tratativa: t,
-        isManualOnly: true,
+        isReturnRound: false,
+        nextCycleNumber: 1,
+        previousTratativa: null,
       });
     }
 
     return rows;
-  }, [data, tratativas, tratativaByKey, tratativaByName]);
+  }, [
+    data,
+    latestTratativaByKey,
+    latestTratativaByName,
+    radarByKey,
+    radarByName,
+  ]);
 
-  const pendingRows = useMemo(
-    () => mergedRows.filter((r) => r.tratativa === null),
-    [mergedRows]
+  const mapTratativaToRow = useCallback(
+    (t: RechamadoTratativa): MergedSheetRow => {
+      const bk = baseClientKey(t.clientKey);
+      const nk = normalizeClientMatchKey(t.clientName);
+      const radar =
+        radarByKey.get(bk) || (nk ? radarByName.get(nk) || null : null);
+      return {
+        rowId: `t:${t.id}`,
+        clientKey: bk,
+        clientId: radar?.clientId ?? t.clientId,
+        clientName: t.clientName,
+        cityUf: radar?.cityUf ?? t.cityUf ?? "",
+        entriesCount: radar?.entriesCount ?? t.entriesCount,
+        tvCallsToday: radar?.tvCallsToday ?? t.tvCallsToday,
+        tvTicketsToday: radar?.tvTicketsToday ?? t.tvTicketsToday,
+        openOcsCount: radar?.openOcsCount ?? 0,
+        inLiveCallNow: radar?.inLiveCallNow ?? false,
+        inLiveChatNow: radar?.inLiveChatNow ?? false,
+        liveTalkSeconds: radar?.liveOperators[0]?.liveTalkSeconds ?? null,
+        crossedChatAndPhone:
+          radar?.crossedChatAndPhone ??
+          (t.channels.includes("CHAT") &&
+            (t.channels.includes("PITSTOP") || t.channels.includes("TV_LIVE"))),
+        hasUrgent: radar?.hasUrgent ?? false,
+        channels: radar?.channels ?? t.channels,
+        currentHandler: radar?.currentHandler || t.currentHandler || "—",
+        allHandlers:
+          radar?.allHandlers ?? (t.currentHandler ? [t.currentHandler] : []),
+        primaryReason:
+          t.primaryReason ||
+          radar?.primaryReason ||
+          "Lançamento manual Control Desk",
+        problemSummary: t.problemSummary || radar?.problemSummary || t.actionTaken,
+        firstTime: radar?.firstTime || fmtShortTimeBrt(t.createdAt) || "--:--",
+        lastTime: radar?.lastTime || fmtShortTimeBrt(t.updatedAt) || "--:--",
+        radarClient: radar,
+        tratativa: t,
+        isManualOnly: !radar,
+        isReturnRound: false,
+        nextCycleNumber: t.cycleNumber || 1,
+        previousTratativa: null,
+      };
+    },
+    [radarByKey, radarByName]
   );
 
   const watchingRows = useMemo(
     () =>
-      mergedRows.filter(
-        (r) => r.tratativa?.status === "em_acompanhamento"
-      ),
-    [mergedRows]
+      tratativas
+        .filter((t) => t.status === "em_acompanhamento")
+        .map(mapTratativaToRow),
+    [tratativas, mapTratativaToRow]
   );
 
   const treatedRows = useMemo(() => {
-    const list = mergedRows.filter(
-      (r) =>
-        r.tratativa !== null && r.tratativa.status !== "em_acompanhamento"
-    );
-    // Clientes que retornaram após tratativa sobem direto para o topo!
+    const list = tratativas
+      .filter((t) => t.status !== "em_acompanhamento")
+      .map(mapTratativaToRow);
+    // Retornos ainda pendentes de nova rodada sobem primeiro; depois mais recentes
     return [...list].sort((a, b) => {
-      const ar = a.tratativa?.returnedAfterResolved ? 1 : 0;
-      const br = b.tratativa?.returnedAfterResolved ? 1 : 0;
+      const ar =
+        a.tratativa?.returnedAfterResolved && !a.tratativa?.returnHandledAt
+          ? 1
+          : 0;
+      const br =
+        b.tratativa?.returnedAfterResolved && !b.tratativa?.returnHandledAt
+          ? 1
+          : 0;
       if (ar !== br) return br - ar;
       return (b.tratativa?.updatedAt || "").localeCompare(
         a.tratativa?.updatedAt || ""
       );
     });
-  }, [mergedRows]);
+  }, [tratativas, mapTratativaToRow]);
 
-  const returnedAlerts = useMemo(
-    () => treatedRows.filter((r) => Boolean(r.tratativa?.returnedAfterResolved)),
-    [treatedRows]
+  const returnedPendingRows = useMemo(
+    () => pendingRows.filter((r) => r.isReturnRound),
+    [pendingRows]
   );
 
+  const exportableRows = useMemo<MergedSheetRow[]>(() => {
+    const out: MergedSheetRow[] = [];
+    const seen = new Set<string>();
+    for (const c of data?.clients ?? []) {
+      const bk = baseClientKey(c.clientKey);
+      const nk = normalizeClientMatchKey(c.clientName);
+      const id = nk || bk;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      out.push({
+        rowId: `exp:${bk}`,
+        clientKey: bk,
+        clientId: c.clientId,
+        clientName: c.clientName,
+        cityUf: c.cityUf,
+        entriesCount: c.entriesCount,
+        tvCallsToday: c.tvCallsToday,
+        tvTicketsToday: c.tvTicketsToday ?? 0,
+        openOcsCount: c.openOcsCount,
+        inLiveCallNow: c.inLiveCallNow,
+        inLiveChatNow: c.inLiveChatNow,
+        liveTalkSeconds: c.liveOperators[0]?.liveTalkSeconds ?? null,
+        crossedChatAndPhone: c.crossedChatAndPhone,
+        hasUrgent: c.hasUrgent,
+        channels: c.channels,
+        currentHandler: c.currentHandler,
+        allHandlers: c.allHandlers,
+        primaryReason: c.primaryReason,
+        problemSummary: c.problemSummary,
+        firstTime: c.firstTime,
+        lastTime: c.lastTime,
+        radarClient: c,
+        tratativa: null,
+        isManualOnly: false,
+        isReturnRound: false,
+        nextCycleNumber: 1,
+        previousTratativa: null,
+      });
+    }
+    for (const t of tratativas) {
+      const bk = baseClientKey(t.clientKey);
+      const nk = normalizeClientMatchKey(t.clientName);
+      const id = nk || bk;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      out.push(mapTratativaToRow(t));
+    }
+    return out;
+  }, [data, tratativas, mapTratativaToRow]);
+
   const counts = useMemo(() => {
+    const uniqueClientIds = new Set<string>();
+    const treatedUniqueIds = new Set<string>();
+    let totalEntries = 0;
+
+    for (const r of exportableRows) {
+      const id = normalizeClientMatchKey(r.clientName) || baseClientKey(r.clientKey);
+      if (!uniqueClientIds.has(id)) {
+        uniqueClientIds.add(id);
+        totalEntries += r.entriesCount;
+      }
+    }
+    for (const t of tratativas) {
+      if (t.status !== "em_acompanhamento") {
+        treatedUniqueIds.add(
+          normalizeClientMatchKey(t.clientName) || baseClientKey(t.clientKey)
+        );
+      }
+    }
+
     const resolved = treatedRows.filter(
       (r) => r.tratativa?.status === "resolvido"
     ).length;
     const livePending = pendingRows.filter(
       (r) => r.inLiveCallNow || r.inLiveChatNow
     ).length;
-    const liveTotal = mergedRows.filter(
+    const liveTotal = exportableRows.filter(
       (r) => r.inLiveCallNow || r.inLiveChatNow
     ).length;
     const crossedPending = pendingRows.filter((r) => r.crossedChatAndPhone).length;
     const threePlusPending = pendingRows.filter((r) => r.entriesCount >= 3).length;
-    const totalEntries = mergedRows.reduce((acc, r) => acc + r.entriesCount, 0);
     return {
-      total: mergedRows.length,
+      total: uniqueClientIds.size,
       pending: pendingRows.length,
+      returnedPending: returnedPendingRows.length,
       watching: watchingRows.length,
       treated: treatedRows.length,
-      returned: returnedAlerts.length,
+      treatedUnique: treatedUniqueIds.size,
+      returned: returnedPendingRows.length,
+      returnedAnyHistory: treatedRows.filter((r) =>
+        Boolean(r.tratativa?.returnedAfterResolved)
+      ).length,
       resolved,
       livePending,
       liveTotal,
@@ -878,7 +1109,7 @@ export function RechamadosMonitorTab({
       threePlusPending,
       totalEntries,
     };
-  }, [mergedRows, pendingRows, watchingRows, treatedRows, returnedAlerts]);
+  }, [exportableRows, tratativas, pendingRows, watchingRows, treatedRows, returnedPendingRows]);
 
   const watchingOwnerChips = useMemo(() => {
     const map = new Map<string, number>();
@@ -914,6 +1145,9 @@ export function RechamadosMonitorTab({
 
     return base.filter((r) => {
       if (queueTab === "pending") {
+        if (pendingFilter === "returned" && !r.isReturnRound) {
+          return false;
+        }
         if (pendingFilter === "live" && !r.inLiveCallNow && !r.inLiveChatNow) {
           return false;
         }
@@ -998,7 +1232,8 @@ export function RechamadosMonitorTab({
   const openDrawerForRow = async (
     row: MergedSheetRow,
     presetStatus?: RechamadoTratativaStatus,
-    presetNotify?: boolean
+    presetNotify?: boolean,
+    opts?: { forceNewCycle?: boolean }
   ) => {
     if (acquiringKey) return;
     const existingLock = findLockForRow(row.clientKey, row.clientName);
@@ -1045,7 +1280,7 @@ export function RechamadosMonitorTab({
             (l) =>
               !(
                 l.snapshotDate === json.lock!.snapshotDate &&
-                l.clientKey === json.lock!.clientKey
+                baseClientKey(l.clientKey) === baseClientKey(json.lock!.clientKey)
               )
           );
           return [...next, json.lock!];
@@ -1067,22 +1302,39 @@ export function RechamadosMonitorTab({
             (l) =>
               !(
                 l.snapshotDate === json.lock!.snapshotDate &&
-                l.clientKey === json.lock!.clientKey
+                baseClientKey(l.clientKey) === baseClientKey(json.lock!.clientKey)
               )
           );
           return [...next, json.lock!];
         });
       }
 
-      const t = row.tratativa;
+      const isNewCycle = Boolean(row.isReturnRound || opts?.forceNewCycle);
+      const prevTr = row.isReturnRound
+        ? row.previousTratativa
+        : opts?.forceNewCycle
+          ? row.tratativa
+          : null;
+      const editingTr = isNewCycle ? null : row.tratativa;
+      const nextStatus =
+        presetStatus || editingTr?.status || "em_andamento";
+
       initialDraftTextRef.current = {
-        actionTaken: t?.actionTaken || "",
-        resolutionNote: t?.resolutionNote || "",
+        actionTaken: editingTr?.actionTaken || "",
+        resolutionNote: editingTr?.resolutionNote || "",
       };
       draftDirtyRef.current = false;
       setDraftError(null);
       setDraft({
         isManual: false,
+        tratativaId: editingTr?.id ?? null,
+        createNewCycle: isNewCycle,
+        cycleNumber: isNewCycle
+          ? prevTr
+            ? (prevTr.cycleNumber || 1) + 1
+            : Math.max(2, row.nextCycleNumber || 2)
+          : editingTr?.cycleNumber || 1,
+        previousTratativa: prevTr,
         clientKey: row.clientKey,
         clientId: row.clientId,
         clientName: row.clientName,
@@ -1094,15 +1346,15 @@ export function RechamadosMonitorTab({
         currentHandler: row.currentHandler,
         primaryReason: row.primaryReason,
         problemSummary: row.problemSummary,
-        status: presetStatus || t?.status || "em_andamento",
-        responsibleName: t?.responsibleName || currentUser.displayName,
-        actionTags: t?.actionTags || [],
-        actionTaken: t?.actionTaken || "",
-        resolutionNote: t?.resolutionNote || "",
+        status: nextStatus,
+        responsibleName: editingTr?.responsibleName || currentUser.displayName,
+        actionTags: editingTr?.actionTags || [],
+        actionTaken: editingTr?.actionTaken || "",
+        resolutionNote: editingTr?.resolutionNote || "",
         notifyDiscord:
           presetNotify !== undefined
             ? presetNotify
-            : (presetStatus || t?.status) !== "em_acompanhamento",
+            : nextStatus !== "em_acompanhamento",
       });
     } catch (err) {
       notify(
@@ -1124,6 +1376,10 @@ export function RechamadosMonitorTab({
     setDraftError(null);
     setDraft({
       isManual: true,
+      tratativaId: null,
+      createNewCycle: false,
+      cycleNumber: 1,
+      previousTratativa: null,
       clientKey: "",
       clientId: null,
       clientName: "",
@@ -1175,6 +1431,8 @@ export function RechamadosMonitorTab({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           action: "save",
+          tratativaId: draft.tratativaId,
+          createNewCycle: draft.createNewCycle,
           snapshotDate: selectedDate,
           clientKey: draft.isManual ? undefined : draft.clientKey,
           clientId: draft.clientId,
@@ -1209,11 +1467,14 @@ export function RechamadosMonitorTab({
       const saved = json.tratativa;
       heldLockRef.current = null;
       draftDirtyRef.current = false;
+      const savedBaseKey = baseClientKey(saved.clientKey);
+      const draftBaseKey = baseClientKey(draft.clientKey);
       const savedNameKey = normalizeClientMatchKey(saved.clientName);
       setLocks((prev) =>
         prev.filter((l) => {
           if (l.snapshotDate !== selectedDate) return true;
-          const sameKey = l.clientKey === saved.clientKey || l.clientKey === draft.clientKey;
+          const lkBase = baseClientKey(l.clientKey);
+          const sameKey = lkBase === savedBaseKey || lkBase === draftBaseKey;
           const sameName =
             Boolean(savedNameKey) &&
             normalizeClientMatchKey(l.clientName) === savedNameKey;
@@ -1221,8 +1482,27 @@ export function RechamadosMonitorTab({
         })
       );
       setTratativas((prev) => {
-        const next = prev.filter((item) => item.id !== saved.id);
-        return [saved, ...next];
+        const markPriorHandled = Boolean(
+          draft.createNewCycle || saved.parentTratativaId
+        );
+        const updated = prev
+          .filter((item) => item.id !== saved.id)
+          .map((item) => {
+            if (!markPriorHandled) return item;
+            const sameClient =
+              baseClientKey(item.clientKey) === savedBaseKey ||
+              (Boolean(savedNameKey) &&
+                normalizeClientMatchKey(item.clientName) === savedNameKey);
+            if (
+              sameClient &&
+              item.returnedAfterResolved &&
+              !item.returnHandledAt
+            ) {
+              return { ...item, returnHandledAt: saved.createdAt };
+            }
+            return item;
+          });
+        return [saved, ...updated];
       });
       setDraft(null);
 
@@ -1344,7 +1624,7 @@ export function RechamadosMonitorTab({
           controlDeskNames: controlDeskMembers
             .filter((m) => m.active)
             .map((m) => m.name),
-          rows: mergedRows.map((r) => ({
+          rows: exportableRows.map((r) => ({
             clientKey: r.clientKey,
             clientId: r.clientId,
             clientName: r.clientName,
@@ -1390,7 +1670,9 @@ export function RechamadosMonitorTab({
 
   const isToday = selectedDate === todayIso;
   const treatedPct =
-    counts.total > 0 ? Math.round((counts.treated / counts.total) * 100) : 0;
+    counts.total > 0
+      ? Math.min(100, Math.round((counts.treatedUnique / counts.total) * 100))
+      : 0;
 
   return (
     <div className="w-full min-w-0 space-y-3.5">
@@ -1603,32 +1885,32 @@ export function RechamadosMonitorTab({
         </div>
       )}
 
-      {returnedAlerts.length > 0 && (
+      {returnedPendingRows.length > 0 && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-300 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-950 shadow-sm">
           <div className="flex flex-wrap items-center gap-2">
             <span className="font-extrabold text-rose-700">
-              🚨 {returnedAlerts.length} cliente(s) retornaram após tratativa hoje:
+              🚨 {returnedPendingRows.length} cliente(s) retornaram após tratativa — novo card aberto em &quot;Faltam Tratar&quot;:
             </span>
-            {returnedAlerts.slice(0, 5).map((r) => (
+            {returnedPendingRows.slice(0, 5).map((r) => (
               <button
-                key={r.clientKey}
+                key={r.rowId}
                 type="button"
                 onClick={() => {
-                  setQueueTab("treated");
-                  setTreatedStatusFilter("returned");
+                  setQueueTab("pending");
+                  setPendingFilter("returned");
                   void openDrawerForRow(r);
                 }}
                 className="rounded-full bg-rose-600 px-2.5 py-0.5 text-[11px] font-bold text-white hover:bg-rose-500"
               >
-                {r.clientName} ({r.tratativa?.responsibleName})
+                {r.clientName} ({r.nextCycleNumber}ª)
               </button>
             ))}
           </div>
           <button
             type="button"
             onClick={() => {
-              setQueueTab("treated");
-              setTreatedStatusFilter("returned");
+              setQueueTab("pending");
+              setPendingFilter("returned");
             }}
             className="text-[11px] font-bold text-rose-800 underline hover:text-rose-950"
           >
@@ -1714,7 +1996,7 @@ export function RechamadosMonitorTab({
               Tratados / Resolvidos
             </p>
             <p className="mt-0.5 text-xl font-black text-emerald-700">
-              {counts.treated}/{counts.total}
+              {counts.treatedUnique}/{counts.total}
               <span className="ml-1.5 text-[11px] font-semibold text-emerald-600">
                 ({treatedPct}% · {counts.resolved} res.)
               </span>
@@ -1748,6 +2030,11 @@ export function RechamadosMonitorTab({
               >
                 {counts.pending}
               </span>
+              {counts.returnedPending > 0 && (
+                <span className="rounded-full bg-rose-600 px-1.5 py-0.5 font-mono text-[10px] text-white">
+                  {counts.returnedPending}!
+                </span>
+              )}
             </button>
             <button
               type="button"
@@ -1790,11 +2077,6 @@ export function RechamadosMonitorTab({
               >
                 {counts.treated}
               </span>
-              {counts.returned > 0 && (
-                <span className="rounded-full bg-rose-600 px-1.5 py-0.5 font-mono text-[10px] text-white">
-                  {counts.returned}!
-                </span>
-              )}
             </button>
           </div>
 
@@ -1816,6 +2098,11 @@ export function RechamadosMonitorTab({
             {(
               [
                 ["all", `Todos (${counts.pending})`],
+                ...(counts.returnedPending > 0
+                  ? ([["returned", `🚨 Retornos (${counts.returnedPending})`]] as Array<
+                      [PendingFilter, string]
+                    >)
+                  : []),
                 ["live", `🔴 Ao vivo (${counts.livePending})`],
                 ["crossed", `🔀 Chat+Tel (${counts.crossedPending})`],
                 ["three_plus", `🔥 3+ vezes (${counts.threePlusPending})`],
@@ -1827,8 +2114,12 @@ export function RechamadosMonitorTab({
                 onClick={() => setPendingFilter(id)}
                 className={`rounded-full px-2.5 py-1 text-[11px] font-bold transition ${
                   pendingFilter === id
-                    ? "bg-navy-900 text-white shadow-sm"
-                    : "border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100"
+                    ? id === "returned"
+                      ? "bg-rose-600 text-white shadow-sm"
+                      : "bg-navy-900 text-white shadow-sm"
+                    : id === "returned"
+                      ? "border border-rose-300 bg-rose-50 text-rose-800 hover:bg-rose-100"
+                      : "border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100"
                 }`}
               >
                 {label}
@@ -1869,7 +2160,7 @@ export function RechamadosMonitorTab({
         ) : (
           <div className="flex flex-col gap-2 border-t border-slate-100 pt-2 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
             <div className="flex flex-wrap items-center gap-1.5">
-              {counts.returned > 0 && (
+              {counts.returnedAnyHistory > 0 && (
                 <button
                   type="button"
                   onClick={() => setTreatedStatusFilter("returned")}
@@ -1879,7 +2170,7 @@ export function RechamadosMonitorTab({
                       : "border border-rose-300 bg-rose-50 text-rose-800 hover:bg-rose-100"
                   }`}
                 >
-                  🚨 Retornaram ({counts.returned})
+                  🚨 Retornaram ({counts.returnedAnyHistory})
                 </button>
               )}
               {(
@@ -1944,7 +2235,7 @@ export function RechamadosMonitorTab({
       </div>
 
       {/* Lista Fluida Sem Scroll Horizontal (Botão Ação SEMPRE VISÍVEL!) */}
-      {loading && tratativasLoading && mergedRows.length === 0 ? (
+      {loading && tratativasLoading && exportableRows.length === 0 ? (
         <div className="flex flex-col items-center justify-center rounded-2xl border border-slate-200 bg-white py-14 text-slate-500">
           <Loader2 className="h-6 w-6 animate-spin text-rose-600" />
           <p className="mt-2.5 text-xs font-semibold">
@@ -1989,7 +2280,7 @@ export function RechamadosMonitorTab({
               const t = row.tratativa;
               const sMeta = t ? STATUS_META[t.status] : null;
               const isLive = row.inLiveCallNow || row.inLiveChatNow;
-              const isExp = expandedKey === row.clientKey;
+              const isExp = expandedKey === row.rowId;
               const hasEntries = (row.radarClient?.entries.length ?? 0) > 0;
               const lock = findLockForRow(row.clientKey, row.clientName);
               const lockedByOther =
@@ -1997,6 +2288,10 @@ export function RechamadosMonitorTab({
               const lockedByMe =
                 lock && lock.lockedByUserId === currentUser.id ? lock : null;
               const isAcquiring = acquiringKey === row.clientKey;
+              const isReturnUnhandledOnTreated = Boolean(
+                t?.returnedAfterResolved && !t?.returnHandledAt
+              );
+              const prevTr = row.previousTratativa;
 
               const canDelete =
                 t &&
@@ -2008,9 +2303,9 @@ export function RechamadosMonitorTab({
 
               return (
                 <div
-                  key={row.clientKey}
+                  key={row.rowId}
                   className={`transition ${
-                    t?.returnedAfterResolved
+                    row.isReturnRound || isReturnUnhandledOnTreated
                       ? "bg-rose-50/80 ring-1 ring-inset ring-rose-300"
                       : lockedByOther
                         ? "bg-indigo-50/75 ring-1 ring-inset ring-indigo-300"
@@ -2027,9 +2322,29 @@ export function RechamadosMonitorTab({
                     {/* Coluna 1: Cliente & Contatos */}
                     <div className="min-w-0 space-y-1">
                       <div className="flex flex-wrap items-center gap-1">
-                        {t?.returnedAfterResolved && (
+                        {row.isReturnRound && prevTr && (
                           <span className="inline-flex items-center gap-1 rounded-full bg-rose-600 px-2 py-0.5 text-[9px] font-extrabold text-white">
-                            🚨 RETORNOU! ({Math.max(t.baselineEntriesCount || 0, t.entriesCount)}× → {t.returnedEntriesCount ?? row.entriesCount}×)
+                            🚨 RETORNO · {row.nextCycleNumber}ª tratativa (
+                            {Math.max(
+                              prevTr.baselineEntriesCount || 0,
+                              prevTr.entriesCount
+                            )}
+                            × → {row.entriesCount}×)
+                          </span>
+                        )}
+                        {t && (t.cycleNumber || 1) > 1 && (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-indigo-100 px-2 py-0.5 text-[9px] font-extrabold text-indigo-900">
+                            🔁 {t.cycleNumber}ª tratativa
+                          </span>
+                        )}
+                        {isReturnUnhandledOnTreated && t && (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-rose-600 px-2 py-0.5 text-[9px] font-extrabold text-white">
+                            🚨 RETORNOU! (novo card em Faltam Tratar)
+                          </span>
+                        )}
+                        {t?.returnedAfterResolved && t.returnHandledAt && (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-slate-200 px-2 py-0.5 text-[9px] font-bold text-slate-700">
+                            ✓ Retorno re-tratado
                           </span>
                         )}
                         {t?.status === "em_acompanhamento" && !isLive && row.openOcsCount === 0 && (
@@ -2154,7 +2469,7 @@ export function RechamadosMonitorTab({
                           <button
                             type="button"
                             onClick={() =>
-                              setExpandedKey(isExp ? null : row.clientKey)
+                              setExpandedKey(isExp ? null : row.rowId)
                             }
                             className="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2 py-0.5 font-bold text-slate-700 hover:bg-slate-200"
                           >
@@ -2225,6 +2540,22 @@ export function RechamadosMonitorTab({
                             </span>
                           ) : null}
                         </>
+                      ) : row.isReturnRound && prevTr ? (
+                        <div className="space-y-1 rounded-xl border border-rose-200 bg-white/90 px-2.5 py-2 text-[11px]">
+                          <p className="font-extrabold text-rose-800">
+                            Tratativa anterior ({prevTr.cycleNumber || 1}ª) ·{" "}
+                            {prevTr.responsibleName}{" "}
+                            <span className="font-mono font-semibold text-rose-600">
+                              ({fmtShortTimeBrt(prevTr.updatedAt)})
+                            </span>
+                          </p>
+                          <p
+                            title={prevTr.actionTaken}
+                            className="line-clamp-2 break-words text-[10px] leading-snug text-slate-700"
+                          >
+                            {prevTr.actionTaken}
+                          </p>
+                        </div>
                       ) : (
                         <div className="space-y-0.5">
                           <span className="inline-flex rounded-full border border-dashed border-amber-300 bg-amber-50 px-2 py-0.5 text-[10px] font-bold text-amber-800">
@@ -2248,7 +2579,10 @@ export function RechamadosMonitorTab({
                             t?.status === "em_acompanhamento"
                               ? "resolvido"
                               : undefined,
-                            t?.status === "em_acompanhamento" ? true : undefined
+                            t?.status === "em_acompanhamento" ? true : undefined,
+                            isReturnUnhandledOnTreated
+                              ? { forceNewCycle: true }
+                              : undefined
                           )
                         }
                         className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl px-3 py-2 text-xs font-extrabold transition disabled:opacity-60 lg:w-full ${
@@ -2256,7 +2590,7 @@ export function RechamadosMonitorTab({
                             ? "border border-indigo-300 bg-indigo-100 text-indigo-900 hover:bg-indigo-200"
                             : t?.status === "em_acompanhamento"
                               ? "bg-emerald-700 text-white shadow-sm hover:bg-emerald-600"
-                              : t?.returnedAfterResolved
+                              : row.isReturnRound || isReturnUnhandledOnTreated
                                 ? "bg-rose-600 text-white shadow-sm hover:bg-rose-500"
                                 : t
                                   ? "border border-slate-300 bg-white text-slate-800 hover:bg-slate-100"
@@ -2273,15 +2607,29 @@ export function RechamadosMonitorTab({
                         <span className="truncate">
                           {lockedByOther
                             ? `Com ${lockedByOther.lockedByName.split(" ")[0]}`
-                            : t?.status === "em_acompanhamento"
-                              ? "Finalizar / Resolver"
-                              : t?.returnedAfterResolved
-                                ? "Re-tratar Retorno"
-                                : t
-                                  ? "Editar Ação"
-                                  : "Registrar Ação"}
+                            : row.isReturnRound
+                              ? `Tratar Retorno (${row.nextCycleNumber}ª)`
+                              : t?.status === "em_acompanhamento"
+                                ? "Finalizar / Resolver"
+                                : isReturnUnhandledOnTreated && t
+                                  ? `Nova Tratativa (${(t.cycleNumber || 1) + 1}ª)`
+                                  : t
+                                    ? "Editar Ação"
+                                    : "Registrar Ação"}
                         </span>
                       </button>
+
+                      {isReturnUnhandledOnTreated && t && !lockedByOther && (
+                        <button
+                          type="button"
+                          disabled={isAcquiring}
+                          onClick={() => void openDrawerForRow(row)}
+                          className="inline-flex items-center justify-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[10px] font-bold text-slate-700 hover:bg-slate-100 disabled:opacity-50 lg:w-full"
+                        >
+                          <Edit3 className="h-3 w-3" />
+                          <span>Editar ({t.cycleNumber || 1}ª)</span>
+                        </button>
+                      )}
 
                       {!t && !lockedByOther && (
                         <button
@@ -2425,10 +2773,20 @@ export function RechamadosMonitorTab({
             <div className="flex shrink-0 items-start justify-between gap-3 border-b border-slate-200 bg-gradient-to-r from-[#0b231b] to-[#112038] px-5 py-4 text-white">
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="inline-block rounded bg-emerald-500/25 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-emerald-200">
+                  <span
+                    className={`inline-block rounded px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider ${
+                      draft.createNewCycle
+                        ? "bg-rose-500/35 text-rose-100"
+                        : "bg-emerald-500/25 text-emerald-200"
+                    }`}
+                  >
                     {draft.isManual
                       ? "Lançamento Manual"
-                      : "Tratativa Control Desk"}
+                      : draft.createNewCycle
+                        ? `🚨 Retorno · ${draft.cycleNumber}ª Tratativa`
+                        : draft.cycleNumber > 1
+                          ? `Tratativa Control Desk · ${draft.cycleNumber}ª`
+                          : "Tratativa Control Desk"}
                   </span>
                   {!draft.isManual && (
                     <span className="inline-flex items-center gap-1 rounded bg-indigo-500/30 px-2 py-0.5 text-[10px] font-bold text-indigo-100">
@@ -2529,14 +2887,43 @@ export function RechamadosMonitorTab({
                   </div>
                 </div>
               ) : (
-                <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
-                  <span className="text-[10px] font-bold uppercase text-slate-400">
-                    Motivo identificado
-                  </span>
-                  <p className="mt-0.5 font-bold leading-snug text-slate-900">
-                    {draft.primaryReason || "Motivo não informado"}
-                  </p>
-                </div>
+                <>
+                  <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+                    <span className="text-[10px] font-bold uppercase text-slate-400">
+                      Motivo identificado
+                    </span>
+                    <p className="mt-0.5 font-bold leading-snug text-slate-900">
+                      {draft.primaryReason || "Motivo não informado"}
+                    </p>
+                  </div>
+
+                  {draft.previousTratativa && (
+                    <div className="space-y-1 rounded-xl border border-rose-200 bg-rose-50/80 p-3">
+                      <div className="flex flex-wrap items-center justify-between gap-1.5">
+                        <span className="text-[10px] font-extrabold uppercase tracking-wider text-rose-800">
+                          Tratativa anterior ({draft.previousTratativa.cycleNumber || 1}ª) —{" "}
+                          {draft.previousTratativa.responsibleName} às{" "}
+                          {fmtShortTimeBrt(draft.previousTratativa.updatedAt)}
+                        </span>
+                        <span
+                          className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[9px] font-bold ${STATUS_META[draft.previousTratativa.status].badgeCls}`}
+                        >
+                          {STATUS_META[draft.previousTratativa.status].emoji}{" "}
+                          {STATUS_META[draft.previousTratativa.status].shortLabel}
+                        </span>
+                      </div>
+                      <p className="whitespace-pre-wrap text-[11px] leading-snug text-rose-950">
+                        {draft.previousTratativa.actionTaken}
+                      </p>
+                      {draft.previousTratativa.resolutionNote && (
+                        <p className="text-[10px] text-rose-800/90">
+                          <strong>Resultado/Próx. passo:</strong>{" "}
+                          {draft.previousTratativa.resolutionNote}
+                        </p>
+                      )}
+                    </div>
+                  )}
+                </>
               )}
 
               <div>

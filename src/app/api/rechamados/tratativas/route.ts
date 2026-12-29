@@ -58,6 +58,9 @@ interface RawTratativaRow {
   returned_entries_count?: number | null;
   return_alert_notified_at?: string | null;
   return_alert_last_count?: number | null;
+  cycle_number?: number | null;
+  parent_tratativa_id?: string | null;
+  return_handled_at?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -104,6 +107,10 @@ function normalizeStringArray(raw: unknown): string[] {
         .filter(Boolean)
     )
   );
+}
+
+function baseClientKey(raw: string | null | undefined): string {
+  return String(raw || "").replace(/#c\d+$/i, "").trim();
 }
 
 function normalizeClientMatchKey(raw: string | null | undefined): string {
@@ -168,6 +175,9 @@ function mapRow(row: RawTratativaRow): RechamadoTratativa {
     returnAlertLastCount: Number(
       row.return_alert_last_count ?? row.entries_count ?? 0
     ),
+    cycleNumber: Number(row.cycle_number ?? 1),
+    parentTratativaId: row.parent_tratativa_id ?? null,
+    returnHandledAt: row.return_handled_at ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -277,6 +287,8 @@ export async function POST(request: NextRequest) {
     const body = (await request.json()) as {
       action?: "save" | "resend_discord" | "test_recipients";
       id?: string;
+      tratativaId?: string | null;
+      createNewCycle?: boolean;
       snapshotDate?: string;
       clientKey?: string;
       clientId?: string | null;
@@ -395,12 +407,13 @@ export async function POST(request: NextRequest) {
       body.clientKey && body.clientKey.trim()
         ? body.clientKey.trim()
         : slugClientKey(clientName);
+    const reqBaseKey = baseClientKey(clientKey);
     const nameKey = normalizeClientMatchKey(clientName);
 
     const dayTratativasRes = await supabase
       .from("rechamado_tratativas")
       .select(
-        "id, client_key, client_name, created_by, baseline_last_oc_id, discord_notified_at, discord_notified_targets"
+        "id, client_key, client_name, created_by, baseline_last_oc_id, discord_notified_at, discord_notified_targets, cycle_number, returned_after_resolved, return_handled_at"
       )
       .eq("snapshot_date", snapshotDate);
 
@@ -412,27 +425,51 @@ export async function POST(request: NextRequest) {
       baseline_last_oc_id: number | null;
       discord_notified_at: string | null;
       discord_notified_targets: unknown;
+      cycle_number: number | null;
+      returned_after_resolved: boolean | null;
+      return_handled_at: string | null;
     }>;
 
-    // Reconcilia tanto por client_key exata quanto por nome normalizado (tv:... <-> id:...)
-    const existing =
-      dayTratativas.find((r) => r.client_key === clientKey) ||
-      (nameKey
-        ? dayTratativas.find(
-            (r) => normalizeClientMatchKey(r.client_name) === nameKey
-          )
-        : undefined) ||
-      null;
+    const targetId =
+      body.tratativaId && body.tratativaId.trim()
+        ? body.tratativaId.trim()
+        : null;
+    const targetById = targetId
+      ? dayTratativas.find((r) => r.id === targetId) || null
+      : null;
 
-    // Mantém a chave canônica (prefere id:... sobre tv:... / manual:...)
-    const canonicalClientKey =
-      existing &&
-      existing.client_key.startsWith("id:") &&
-      !clientKey.startsWith("id:")
-        ? existing.client_key
-        : clientKey;
+    // Todos os ciclos existentes deste cliente nesta data (reconcilia por baseKey ou nome normalizado)
+    const matchingRows = dayTratativas
+      .filter(
+        (r) =>
+          baseClientKey(r.client_key) === reqBaseKey ||
+          (nameKey && normalizeClientMatchKey(r.client_name) === nameKey)
+      )
+      .sort((a, b) => {
+        const ac = Number(a.cycle_number ?? 1);
+        const bc = Number(b.cycle_number ?? 1);
+        if (ac !== bc) return bc - ac;
+        return b.id.localeCompare(a.id);
+      });
 
-    const isUpdate = Boolean(existing);
+    const latest = matchingRows[0] || null;
+
+    // Mantém a chave base canônica (prefere id:... sobre tv:... / manual:...)
+    const idPrefRow = matchingRows.find((r) =>
+      baseClientKey(r.client_key).startsWith("id:")
+    );
+    const canonicalBaseKey = idPrefRow
+      ? baseClientKey(idPrefRow.client_key)
+      : reqBaseKey;
+
+    const shouldCreateNewCycle = Boolean(
+      !targetById &&
+        latest &&
+        (body.createNewCycle === true ||
+          (latest.returned_after_resolved && !latest.return_handled_at))
+    );
+
+    const isUpdate = Boolean(!shouldCreateNewCycle && (targetById || latest));
     const nowIso = new Date().toISOString();
     const responsibleName =
       String(body.responsibleName || "").trim() || user.displayName;
@@ -440,17 +477,17 @@ export async function POST(request: NextRequest) {
     const entriesCount = Math.max(1, Number(body.entriesCount ?? 2));
     const tvCallsToday = Math.max(0, Number(body.tvCallsToday ?? 0));
     const tvTicketsToday = Math.max(0, Number(body.tvTicketsToday ?? 0));
+    const refRowForOc = targetById || latest;
     const nextLastOcId =
       body.lastOcId !== undefined &&
       body.lastOcId !== null &&
       Number.isFinite(Number(body.lastOcId)) &&
       Number(body.lastOcId) > 0
         ? Math.round(Number(body.lastOcId))
-        : existing?.baseline_last_oc_id ?? null;
+        : refRowForOc?.baseline_last_oc_id ?? null;
 
-    const upsertPayload = {
+    const commonPayload = {
       snapshot_date: snapshotDate,
-      client_key: canonicalClientKey,
       client_id: body.clientId ? String(body.clientId).trim() : null,
       client_name: clientName,
       city_uf: body.cityUf ? String(body.cityUf).trim() : null,
@@ -479,27 +516,102 @@ export async function POST(request: NextRequest) {
       baseline_tv_tickets: tvTicketsToday,
       baseline_last_oc_id: nextLastOcId,
       resolved_at: normalizedStatus === "em_acompanhamento" ? null : nowIso,
-      returned_after_resolved: false,
-      returned_detected_at: null,
-      returned_entries_count: null,
       return_alert_last_count: entriesCount,
-      created_by: existing?.created_by || user.displayName,
       updated_by: user.displayName,
       updated_at: nowIso,
     };
 
-    const saveRes = existing
-      ? await supabase
-          .from("rechamado_tratativas")
-          .update(upsertPayload)
-          .eq("id", existing.id)
-          .select("*")
-          .single()
-      : await supabase
-          .from("rechamado_tratativas")
-          .upsert(upsertPayload, { onConflict: "snapshot_date,client_key" })
-          .select("*")
-          .single();
+    let saveRes;
+    if (targetById) {
+      // Case A: edição direta de um ciclo específico por tratativaId
+      const preserveReturnedHistory = Boolean(
+        targetById.returned_after_resolved && targetById.return_handled_at
+      );
+      const updatePayload: Record<string, unknown> = {
+        ...commonPayload,
+        created_by: targetById.created_by || user.displayName,
+      };
+      if (preserveReturnedHistory) {
+        updatePayload.returned_after_resolved = true;
+        updatePayload.return_handled_at = targetById.return_handled_at;
+      } else {
+        updatePayload.returned_after_resolved = false;
+        updatePayload.returned_detected_at = null;
+        updatePayload.returned_entries_count = null;
+      }
+      saveRes = await supabase
+        .from("rechamado_tratativas")
+        .update(updatePayload)
+        .eq("id", targetById.id)
+        .select("*")
+        .single();
+    } else if (shouldCreateNewCycle && latest) {
+      // Case B1: novo ciclo de retorno (2ª, 3ª...) usando sufixo #cN
+      const nextCycle =
+        Math.max(1, ...matchingRows.map((r) => Number(r.cycle_number ?? 1))) + 1;
+      const newRowClientKey = `${canonicalBaseKey}#c${nextCycle}`;
+      saveRes = await supabase
+        .from("rechamado_tratativas")
+        .insert({
+          ...commonPayload,
+          client_key: newRowClientKey,
+          cycle_number: nextCycle,
+          parent_tratativa_id: latest.id,
+          returned_after_resolved: false,
+          returned_detected_at: null,
+          returned_entries_count: null,
+          return_handled_at: null,
+          created_by: user.displayName,
+        })
+        .select("*")
+        .single();
+
+      if (!saveRes.error && saveRes.data) {
+        const pendingReturnIds = matchingRows
+          .filter((r) => r.returned_after_resolved && !r.return_handled_at)
+          .map((r) => r.id);
+        if (pendingReturnIds.length > 0) {
+          await supabase
+            .from("rechamado_tratativas")
+            .update({ return_handled_at: nowIso })
+            .in("id", pendingReturnIds);
+        }
+      }
+    } else if (latest) {
+      // Case B2: ciclo existente sem retorno pendente (evita duplicidade em clique duplo)
+      saveRes = await supabase
+        .from("rechamado_tratativas")
+        .update({
+          ...commonPayload,
+          returned_after_resolved: false,
+          returned_detected_at: null,
+          returned_entries_count: null,
+          created_by: latest.created_by || user.displayName,
+        })
+        .eq("id", latest.id)
+        .select("*")
+        .single();
+    } else {
+      // Case B3: primeira tratativa (ciclo 1)
+      saveRes = await supabase
+        .from("rechamado_tratativas")
+        .upsert(
+          {
+            ...commonPayload,
+            client_key: canonicalBaseKey,
+            cycle_number: 1,
+            parent_tratativa_id: null,
+            returned_after_resolved: false,
+            returned_detected_at: null,
+            returned_entries_count: null,
+            return_handled_at: null,
+            created_by: user.displayName,
+          },
+          { onConflict: "snapshot_date,client_key" }
+        )
+        .select("*")
+        .single();
+    }
 
     if (saveRes.error || !saveRes.data) {
       return NextResponse.json(
@@ -508,7 +620,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Libera imediatamente o lock de edição desse cliente (por chave e por nome normalizado)
+    // Libera imediatamente o lock de edição desse cliente (por baseKey e por nome normalizado)
     const lockRowsRes = await supabase
       .from("rechamado_locks")
       .select("client_key, client_name")
@@ -521,8 +633,8 @@ export async function POST(request: NextRequest) {
     )
       .filter(
         (l) =>
-          l.client_key === clientKey ||
-          l.client_key === canonicalClientKey ||
+          baseClientKey(l.client_key) === reqBaseKey ||
+          baseClientKey(l.client_key) === canonicalBaseKey ||
           (nameKey &&
             l.client_name &&
             normalizeClientMatchKey(l.client_name) === nameKey)
@@ -540,7 +652,7 @@ export async function POST(request: NextRequest) {
         .from("rechamado_locks")
         .delete()
         .eq("snapshot_date", snapshotDate)
-        .eq("client_key", canonicalClientKey);
+        .eq("client_key", canonicalBaseKey);
     }
 
     let savedTratativa = mapRow(saveRes.data as RawTratativaRow);

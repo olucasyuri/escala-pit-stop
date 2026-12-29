@@ -45,8 +45,15 @@ interface RawTratativaWatcherRow {
   returned_entries_count: number | null;
   return_alert_notified_at: string | null;
   return_alert_last_count: number | null;
+  cycle_number?: number | null;
+  parent_tratativa_id?: string | null;
+  return_handled_at?: string | null;
   created_at: string;
   updated_at: string;
+}
+
+function baseClientKey(raw: string | null | undefined): string {
+  return String(raw || "").replace(/#c\d+$/i, "").trim();
 }
 
 function normClientName(raw: string | null | undefined): string {
@@ -105,6 +112,9 @@ function mapWatcherRow(row: RawTratativaWatcherRow): RechamadoTratativa {
         : null,
     returnAlertNotifiedAt: row.return_alert_notified_at,
     returnAlertLastCount: Number(row.return_alert_last_count ?? row.entries_count ?? 0),
+    cycleNumber: Number(row.cycle_number ?? 1),
+    parentTratativaId: row.parent_tratativa_id ?? null,
+    returnHandledAt: row.return_handled_at ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -116,6 +126,27 @@ function getReferenceMs(row: RawTratativaWatcherRow): number {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
+function getLatestRowsByClient(rows: RawTratativaWatcherRow[]): RawTratativaWatcherRow[] {
+  const byClient = new Map<string, RawTratativaWatcherRow>();
+  for (const row of rows) {
+    const key = normClientName(row.client_name) || baseClientKey(row.client_key);
+    const prev = byClient.get(key);
+    if (!prev) {
+      byClient.set(key, row);
+      continue;
+    }
+    const curCycle = Number(row.cycle_number ?? 1);
+    const prevCycle = Number(prev.cycle_number ?? 1);
+    if (
+      curCycle > prevCycle ||
+      (curCycle === prevCycle && (row.updated_at || "") > (prev.updated_at || ""))
+    ) {
+      byClient.set(key, row);
+    }
+  }
+  return Array.from(byClient.values());
+}
+
 export async function checkSameDayReturnsFromTv(
   supabase: SupabaseClient,
   live: WorkdeskLiveSnapshot
@@ -125,10 +156,13 @@ export async function checkSameDayReturnsFromTv(
     const res = await supabase
       .from("rechamado_tratativas")
       .select("*")
-      .eq("snapshot_date", clock.dateIso)
-      .neq("status", "em_acompanhamento");
+      .eq("snapshot_date", clock.dateIso);
 
-    const rows = (res.data || []) as RawTratativaWatcherRow[];
+    const allRows = (res.data || []) as RawTratativaWatcherRow[];
+    // Avalia APENAS o ciclo mais recente de cada cliente; se o ciclo atual for em_acompanhamento, ignora
+    const rows = getLatestRowsByClient(allRows).filter(
+      (r) => r.status !== "em_acompanhamento"
+    );
     if (rows.length === 0) {
       return { checked: 0, returnedFound: 0, alertsSent: 0 };
     }
@@ -206,6 +240,7 @@ export async function checkSameDayReturnsFromTv(
 
       const updPayload: Record<string, unknown> = {
         returned_after_resolved: true,
+        return_handled_at: null,
         returned_detected_at: raw.returned_detected_at || nowIso,
         returned_entries_count: newCount,
         return_alert_last_count: newCount,
@@ -239,10 +274,13 @@ export async function checkSameDayReturnsFromReport(
     const res = await supabase
       .from("rechamado_tratativas")
       .select("*")
-      .eq("snapshot_date", dateIso)
-      .neq("status", "em_acompanhamento");
+      .eq("snapshot_date", dateIso);
 
-    const rows = (res.data || []) as RawTratativaWatcherRow[];
+    const allRows = (res.data || []) as RawTratativaWatcherRow[];
+    // Avalia APENAS o ciclo mais recente de cada cliente; se o ciclo atual for em_acompanhamento, ignora
+    const rows = getLatestRowsByClient(allRows).filter(
+      (r) => r.status !== "em_acompanhamento"
+    );
     if (rows.length === 0) {
       return { checked: 0, returnedFound: 0, alertsSent: 0 };
     }
@@ -268,7 +306,7 @@ export async function checkSameDayReturnsFromReport(
 
       const nk = normClientName(raw.client_name);
       const client =
-        byKey.get(raw.client_key) || (nk ? byName.get(nk) || null : null);
+        byKey.get(baseClientKey(raw.client_key)) || (nk ? byName.get(nk) || null : null);
       if (!client) continue;
 
       const baseEntries = Math.max(
@@ -306,6 +344,7 @@ export async function checkSameDayReturnsFromReport(
 
       const updPayload: Record<string, unknown> = {
         returned_after_resolved: true,
+        return_handled_at: null,
         returned_detected_at: raw.returned_detected_at || nowIso,
         returned_entries_count: newCount,
         return_alert_last_count: newCount,

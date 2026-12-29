@@ -3222,7 +3222,11 @@ export async function sendRechamadoActionToDiscord(
     });
   }
 
-  const rawTitle = `${meta.emoji} ${isUpdate ? "ATUALIZAÇÃO DE " : ""}TRATATIVA DE RECHAMADO — ${tratativa.clientName}`;
+  const cycleNum = Number(tratativa.cycleNumber ?? 1);
+  const rawTitle =
+    cycleNum > 1
+      ? `🚨 ${cycleNum}ª TRATATIVA (RETORNO) — ${tratativa.clientName}`
+      : `${meta.emoji} ${isUpdate ? "ATUALIZAÇÃO DE " : ""}TRATATIVA DE RECHAMADO — ${tratativa.clientName}`;
   const title = rawTitle.length > 250 ? `${rawTitle.slice(0, 247)}...` : rawTitle;
   const brDate = formatBrDate(tratativa.snapshotDate).slice(0, 5);
 
@@ -3656,6 +3660,9 @@ export async function sendRechamadoActionTestToDiscord(
     returnedEntriesCount: null,
     returnAlertNotifiedAt: null,
     returnAlertLastCount: 3,
+    cycleNumber: 1,
+    parentTratativaId: null,
+    returnHandledAt: null,
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   };

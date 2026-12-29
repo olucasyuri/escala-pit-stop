@@ -116,6 +116,9 @@ export interface RechamadoTratativa {
   returnedEntriesCount: number | null;
   returnAlertNotifiedAt: string | null;
   returnAlertLastCount: number;
+  cycleNumber: number;
+  parentTratativaId: string | null;
+  returnHandledAt: string | null;
   createdAt: string;
   updatedAt: string;
 }

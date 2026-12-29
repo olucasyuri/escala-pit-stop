@@ -56,6 +56,9 @@ interface RawTratativaRow {
   baseline_entries_count?: number | null;
   returned_after_resolved?: boolean | null;
   returned_entries_count?: number | null;
+  cycle_number?: number | null;
+  parent_tratativa_id?: string | null;
+  return_handled_at?: string | null;
   updated_at: string;
 }
 
@@ -133,6 +136,10 @@ function channelPt(ch: string): string {
   return "PITSTOP";
 }
 
+function baseClientKey(raw: string | null | undefined): string {
+  return String(raw || "").replace(/#c\d+$/i, "").trim();
+}
+
 function normalizeClientMatchKey(raw: string | null | undefined): string {
   return String(raw || "")
     .toLowerCase()
@@ -194,20 +201,33 @@ export async function POST(request: NextRequest) {
     }
 
     const dbTratativas = (trRes.data || []) as RawTratativaRow[];
-    const tratativaByKey = new Map<string, RawTratativaRow>();
-    const tratativaByName = new Map<string, RawTratativaRow>();
+
+    const isNewerCycle = (cand: RawTratativaRow, curr: RawTratativaRow): boolean => {
+      const cc = Number(cand.cycle_number ?? 1);
+      const currC = Number(curr.cycle_number ?? 1);
+      if (cc !== currC) return cc > currC;
+      return (cand.updated_at || "") > (curr.updated_at || "");
+    };
+
+    const latestByKey = new Map<string, RawTratativaRow>();
+    const latestByName = new Map<string, RawTratativaRow>();
     for (const t of dbTratativas) {
-      tratativaByKey.set(t.client_key, t);
+      const bk = baseClientKey(t.client_key);
+      const prevK = latestByKey.get(bk);
+      if (!prevK || isNewerCycle(t, prevK)) latestByKey.set(bk, t);
       const nk = normalizeClientMatchKey(t.client_name);
-      if (nk && !tratativaByName.has(nk)) tratativaByName.set(nk, t);
+      if (nk) {
+        const prevN = latestByName.get(nk);
+        if (!prevN || isNewerCycle(t, prevN)) latestByName.set(nk, t);
+      }
     }
 
-    // Separa tratados e pendentes (cruza por chave ou nome normalizado para zero duplicação)
+    // Separa tratados e pendentes (cruza por baseKey ou nome normalizado para zero duplicação)
     const inputByKey = new Map<string, ExportRowInput>();
     const inputByName = new Map<string, ExportRowInput>();
     for (const r of inputRows) {
       if (!r || !r.clientKey) continue;
-      inputByKey.set(r.clientKey, r);
+      inputByKey.set(baseClientKey(r.clientKey), r);
       const nk = normalizeClientMatchKey(r.clientName);
       if (nk && !inputByName.has(nk)) inputByName.set(nk, r);
     }
@@ -218,25 +238,94 @@ export async function POST(request: NextRequest) {
     }> = [];
     for (const tr of dbTratativas) {
       const nk = normalizeClientMatchKey(tr.client_name);
+      const bk = baseClientKey(tr.client_key);
       treatedList.push({
-        radar: inputByKey.get(tr.client_key) || (nk ? inputByName.get(nk) : null) || null,
+        radar: inputByKey.get(bk) || (nk ? inputByName.get(nk) : null) || null,
         tr,
       });
     }
 
-    const pendingList: ExportRowInput[] = [];
+    type PendingExportRow = ExportRowInput & {
+      isReturnPending?: boolean;
+      nextCycle?: number;
+    };
+
+    const pendingList: PendingExportRow[] = [];
     const seenPendingNames = new Set<string>();
+    const seenPendingKeys = new Set<string>();
+
+    // 1) Retornos ainda NÃO re-tratados entram no topo de Faltam Tratar
+    const uniqueLatest = Array.from(
+      new Map(
+        Array.from(latestByKey.values()).map((t) => [
+          normalizeClientMatchKey(t.client_name) || baseClientKey(t.client_key),
+          t,
+        ])
+      ).values()
+    );
+    for (const latest of uniqueLatest) {
+      if (
+        !latest.returned_after_resolved ||
+        latest.return_handled_at ||
+        latest.status === "em_acompanhamento"
+      ) {
+        continue;
+      }
+      const bk = baseClientKey(latest.client_key);
+      const nk = normalizeClientMatchKey(latest.client_name);
+      if (seenPendingKeys.has(bk) || (nk && seenPendingNames.has(nk))) continue;
+      seenPendingKeys.add(bk);
+      if (nk) seenPendingNames.add(nk);
+      const radar = inputByKey.get(bk) || (nk ? inputByName.get(nk) : null) || null;
+      const nextCycle = Number(latest.cycle_number ?? 1) + 1;
+      const baseReason = radar?.primaryReason || latest.primary_reason || "";
+      pendingList.push({
+        clientKey: bk,
+        clientId: radar?.clientId ?? latest.client_id,
+        clientName: radar?.clientName || latest.client_name,
+        cityUf: radar?.cityUf ?? latest.city_uf ?? "",
+        entriesCount: Math.max(
+          radar?.entriesCount ?? 0,
+          Number(latest.returned_entries_count ?? 0),
+          Number(latest.entries_count ?? 0)
+        ),
+        tvCallsToday: radar?.tvCallsToday ?? latest.tv_calls_today,
+        tvTicketsToday: radar?.tvTicketsToday ?? latest.tv_tickets_today,
+        openOcsCount: radar?.openOcsCount ?? 0,
+        inLiveCallNow: radar?.inLiveCallNow ?? false,
+        inLiveChatNow: radar?.inLiveChatNow ?? false,
+        crossedChatAndPhone: radar?.crossedChatAndPhone ?? false,
+        channels: radar?.channels ?? toStringList(latest.channels),
+        currentHandler: radar?.currentHandler ?? latest.current_handler ?? "",
+        primaryReason: `[RETORNO PENDENTE] ${baseReason}`.trim(),
+        problemSummary:
+          radar?.problemSummary ||
+          latest.problem_summary ||
+          `Retorno após tratativa de ${latest.responsible_name}.`,
+        firstTime: radar?.firstTime || "--:--",
+        lastTime: radar?.lastTime || "--:--",
+        isReturnPending: true,
+        nextCycle,
+      });
+    }
+
+    // 2) Clientes sem nenhuma tratativa ainda
     for (const r of inputRows) {
       if (!r || !r.clientKey) continue;
+      const bk = baseClientKey(r.clientKey);
       const nk = normalizeClientMatchKey(r.clientName);
-      if (tratativaByKey.has(r.clientKey)) continue;
-      if (nk && tratativaByName.has(nk)) continue;
-      if (nk && seenPendingNames.has(nk)) continue;
+      if (latestByKey.has(bk)) continue;
+      if (nk && latestByName.has(nk)) continue;
+      if (seenPendingKeys.has(bk) || (nk && seenPendingNames.has(nk))) continue;
+      seenPendingKeys.add(bk);
       if (nk) seenPendingNames.add(nk);
       pendingList.push(r);
     }
 
     pendingList.sort((a, b) => {
+      const aRet = a.isReturnPending ? 1 : 0;
+      const bRet = b.isReturnPending ? 1 : 0;
+      if (aRet !== bRet) return bRet - aRet;
       const aLive = a.inLiveCallNow || a.inLiveChatNow ? 1 : 0;
       const bLive = b.inLiveCallNow || b.inLiveChatNow ? 1 : 0;
       if (aLive !== bLive) return bLive - aLive;
@@ -252,11 +341,29 @@ export async function POST(request: NextRequest) {
       );
     });
 
-    const totalClients = treatedList.length + pendingList.length;
+    // Conta clientes únicos (sem duplicar ciclos de retorno no total de rechamados)
+    const uniqueClientIds = new Set<string>();
+    for (const r of inputRows) {
+      if (!r || !r.clientKey) continue;
+      uniqueClientIds.add(normalizeClientMatchKey(r.clientName) || baseClientKey(r.clientKey));
+    }
+    for (const tr of dbTratativas) {
+      uniqueClientIds.add(normalizeClientMatchKey(tr.client_name) || baseClientKey(tr.client_key));
+    }
+    const treatedUniqueIds = new Set<string>();
+    for (const { tr } of treatedList) {
+      if (tr.status !== "em_acompanhamento") {
+        treatedUniqueIds.add(normalizeClientMatchKey(tr.client_name) || baseClientKey(tr.client_key));
+      }
+    }
+
+    const totalClients = uniqueClientIds.size;
     const totalTreated = treatedList.length;
     const totalPending = pendingList.length;
     const coveragePct =
-      totalClients > 0 ? Math.round((totalTreated / totalClients) * 100) : 0;
+      totalClients > 0
+        ? Math.min(100, Math.round((treatedUniqueIds.size / totalClients) * 100))
+        : 0;
 
     const statusCount = {
       resolvido: treatedList.filter((x) => x.tr.status === "resolvido").length,
@@ -555,12 +662,22 @@ export async function POST(request: NextRequest) {
         const tags = toStringList(tr.action_tags).join(", ");
         const discordTargets = toStringList(tr.discord_notified_targets).join(", ");
         const returned = Boolean(tr.returned_after_resolved);
+        const cycleNum = Number(tr.cycle_number ?? 1);
+        const clientLabel =
+          cycleNum > 1 ? `${tr.client_name} (${cycleNum}ª tratativa)` : tr.client_name;
+        const baseCnt = Math.max(
+          Number(tr.baseline_entries_count ?? 0),
+          Number(tr.entries_count ?? 0)
+        );
+        const retCnt = Number(tr.returned_entries_count ?? tr.entries_count ?? 0);
         const returnedTxt = returned
-          ? `SIM (${Math.max(Number(tr.baseline_entries_count ?? 0), Number(tr.entries_count ?? 0))}× → ${Number(tr.returned_entries_count ?? tr.entries_count ?? 0)}×)`
+          ? tr.return_handled_at
+            ? `SIM (Re-tratado · ${baseCnt}× → ${retCnt}×)`
+            : `SIM — PENDENTE (${baseCnt}× → ${retCnt}×)`
           : "Não";
 
         const vals = [
-          tr.client_name,
+          clientLabel,
           tr.client_id || radar?.clientId || "",
           tr.city_uf || radar?.cityUf || "",
           tr.entries_count,
@@ -695,19 +812,21 @@ export async function POST(request: NextRequest) {
         const row = ws3.getRow(5 + idx);
         const bg = idx % 2 === 0 ? C_WHITE : C_ZEBRA;
         const isLive = Boolean(p.inLiveCallNow || p.inLiveChatNow);
-        const prioLabel = isLive
-          ? "AO VIVO AGORA"
-          : p.entriesCount >= 3
-            ? "ALTA (3×+)"
-            : p.crossedChatAndPhone
-              ? "ALTA (Chat+Tel)"
-              : "NORMAL";
-        const prioBg = isLive
+        const prioLabel = p.isReturnPending
+          ? `RETORNO (${p.nextCycle || 2}ª)`
+          : isLive
+            ? "AO VIVO AGORA"
+            : p.entriesCount >= 3
+              ? "ALTA (3×+)"
+              : p.crossedChatAndPhone
+                ? "ALTA (Chat+Tel)"
+                : "NORMAL";
+        const prioBg = p.isReturnPending || isLive
           ? C_ROSE_BG
           : p.entriesCount >= 3 || p.crossedChatAndPhone
             ? C_AMBER_BG
             : C_SKY_BG;
-        const prioFg = isLive
+        const prioFg = p.isReturnPending || isLive
           ? C_ROSE_TXT
           : p.entriesCount >= 3 || p.crossedChatAndPhone
             ? C_AMBER_TXT
