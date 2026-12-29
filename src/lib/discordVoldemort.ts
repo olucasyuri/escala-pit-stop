@@ -1,3 +1,4 @@
+import { randomUUID } from "crypto";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { getBrtClockInfo, normalizeWorkdeskOperatorKey } from "@/lib/workdeskTv";
 import {
@@ -576,6 +577,19 @@ function hasAnyTransport(
   return canDm || canChannel;
 }
 
+function formatDiscordApiError(status: number, rawText: string, prefix = "Discord API HTTP"): string {
+  const txt = String(rawText || "");
+  let friendlyHint = "";
+  if (txt.includes("50278")) {
+    friendlyHint =
+      " — Sem servidor em comum com o bot Lord Voldemort (convide a pessoa para o servidor do bot ou adicione o bot ao servidor da empresa).";
+  } else if (txt.includes("50007")) {
+    friendlyHint =
+      " — DMs bloqueadas nas configurações de privacidade do Discord.";
+  }
+  return `${prefix} ${status}${friendlyHint}: ${txt.slice(0, 220)}`;
+}
+
 async function openDiscordDmChannel(
   botToken: string,
   recipientUserId: string
@@ -599,7 +613,11 @@ async function openDiscordDmChannel(
       return {
         ok: false,
         channelId: null,
-        error: `Falha ao abrir DM para ${recipientUserId} (HTTP ${res.status}): ${txt.slice(0, 180)}`,
+        error: formatDiscordApiError(
+          res.status,
+          txt,
+          `Falha ao abrir DM para ${recipientUserId} (HTTP`
+        ),
       };
     }
     const json = JSON.parse(txt) as { id?: string };
@@ -784,14 +802,10 @@ async function postToDiscordBotChannel(params: {
 
     const txt = await res.text();
     if (!res.ok) {
-      const friendlyHint =
-        txt.includes("50007")
-          ? " (Verifique se você divide pelo menos 1 servidor com o bot e permite DMs de membros do servidor.)"
-          : "";
       return {
         ok: false,
         messageId: null,
-        error: `Discord API HTTP ${res.status}${friendlyHint}: ${txt.slice(0, 220)}`,
+        error: formatDiscordApiError(res.status, txt),
       };
     }
     let messageId: string | null = null;
@@ -3097,11 +3111,23 @@ function buildRechamadoTargetList(cfg: DiscordBotConfigInternal): {
   return { dmRecipients, channelId };
 }
 
+export interface DiscordRecipientDeliveryResult {
+  name: string;
+  discordUserId: string;
+  ok: boolean;
+  error: string | null;
+}
+
 export async function sendRechamadoActionToDiscord(
   supabase: SupabaseClient,
   tratativa: RechamadoTratativa,
   options: { isUpdate?: boolean } = {}
-): Promise<{ sent: boolean; targets: string[]; error: string | null }> {
+): Promise<{
+  sent: boolean;
+  targets: string[];
+  error: string | null;
+  results: DiscordRecipientDeliveryResult[];
+}> {
   const cfg = await loadDiscordConfig(supabase);
   const { dmRecipients, channelId } = buildRechamadoTargetList(cfg);
   const canDm = Boolean(cfg.botToken) && dmRecipients.length > 0;
@@ -3111,6 +3137,7 @@ export async function sendRechamadoActionToDiscord(
     return {
       sent: false,
       targets: [],
+      results: [],
       error: !cfg.botToken
         ? "Bot Token do Lord Voldemort não configurado."
         : "Nenhum destinatário (Yuri / Diretor) com Discord User ID válido configurado.",
@@ -3228,17 +3255,26 @@ export async function sendRechamadoActionToDiscord(
 
   const deliveredTargets: string[] = [];
   const errors: string[] = [];
+  const results: DiscordRecipientDeliveryResult[] = [];
   let lastMessageId: string | null = null;
   const seenDmIds = new Set<string>();
 
   if (cfg.botToken) {
     for (const rec of dmRecipients) {
       const uid = rec.discordUserId.trim();
+      const recName = rec.name || uid;
       if (seenDmIds.has(uid)) continue;
       seenDmIds.add(uid);
       const dm = await openDiscordDmChannel(cfg.botToken, uid);
       if (!dm.ok || !dm.channelId) {
-        errors.push(`${rec.name}: ${dm.error || "Erro ao abrir DM"}`);
+        const errTxt = dm.error || "Erro ao abrir DM";
+        errors.push(`${recName}: ${errTxt}`);
+        results.push({
+          name: recName,
+          discordUserId: uid,
+          ok: false,
+          error: errTxt,
+        });
         continue;
       }
       const sendRes = await postToDiscordBotChannel({
@@ -3248,14 +3284,28 @@ export async function sendRechamadoActionToDiscord(
         buttons,
       });
       if (sendRes.ok) {
-        deliveredTargets.push(rec.name || uid);
+        deliveredTargets.push(recName);
         lastMessageId = sendRes.messageId;
+        results.push({
+          name: recName,
+          discordUserId: uid,
+          ok: true,
+          error: null,
+        });
       } else {
-        errors.push(`${rec.name}: ${sendRes.error || "Falha ao enviar DM"}`);
+        const errTxt = sendRes.error || "Falha ao enviar DM";
+        errors.push(`${recName}: ${errTxt}`);
+        results.push({
+          name: recName,
+          discordUserId: uid,
+          ok: false,
+          error: errTxt,
+        });
       }
     }
 
     if (channelId) {
+      const chLabel = `Canal ${channelId.slice(-4)}`;
       const chRes = await postToDiscordBotChannel({
         botToken: cfg.botToken,
         targetChannelId: channelId,
@@ -3263,19 +3313,33 @@ export async function sendRechamadoActionToDiscord(
         buttons,
       });
       if (chRes.ok) {
-        deliveredTargets.push(`Canal ${channelId.slice(-4)}`);
+        deliveredTargets.push(chLabel);
         lastMessageId = chRes.messageId;
+        results.push({
+          name: chLabel,
+          discordUserId: channelId,
+          ok: true,
+          error: null,
+        });
       } else {
-        errors.push(`Canal: ${chRes.error || "Falha ao enviar no canal"}`);
+        const errTxt = chRes.error || "Falha ao enviar no canal";
+        errors.push(`Canal: ${errTxt}`);
+        results.push({
+          name: chLabel,
+          discordUserId: channelId,
+          ok: false,
+          error: errTxt,
+        });
       }
     }
   }
 
   const dedupKey = `rechamado_action:${tratativa.snapshotDate}:${tratativa.clientKey}:${Date.now()}`;
-  const errorStr = errors.length > 0 ? errors.join(" | ").slice(0, 300) : null;
+  const errorStr = errors.length > 0 ? errors.join(" | ").slice(0, 500) : null;
   const summaryText = `${meta.label} · ${tratativa.responsibleName}: ${tratativa.actionTaken.slice(0, 220)}`;
 
   await supabase.from("discord_alert_log").insert({
+    id: randomUUID(),
     snapshot_date: tratativa.snapshotDate,
     dedup_key: dedupKey,
     alert_type: "rechamado_action",
@@ -3294,6 +3358,7 @@ export async function sendRechamadoActionToDiscord(
     sent: deliveredTargets.length > 0,
     targets: deliveredTargets,
     error: errorStr,
+    results,
   };
 }
 
@@ -3496,6 +3561,7 @@ export async function sendRechamadoReturnedToDiscord(
   if (!dm.ok || !dm.channelId) {
     const errMsg = dm.error || "Erro ao abrir DM";
     await supabase.from("discord_alert_log").insert({
+      id: randomUUID(),
       snapshot_date: tratativa.snapshotDate,
       dedup_key: dedupKey,
       alert_type: "rechamado_returned",
@@ -3518,6 +3584,7 @@ export async function sendRechamadoReturnedToDiscord(
   });
 
   await supabase.from("discord_alert_log").insert({
+    id: randomUUID(),
     snapshot_date: tratativa.snapshotDate,
     dedup_key: dedupKey,
     alert_type: "rechamado_returned",
@@ -3538,7 +3605,12 @@ export async function sendRechamadoReturnedToDiscord(
 export async function sendRechamadoActionTestToDiscord(
   supabase: SupabaseClient,
   triggeredByName: string
-): Promise<{ sent: boolean; targets: string[]; error: string | null }> {
+): Promise<{
+  sent: boolean;
+  targets: string[];
+  error: string | null;
+  results: DiscordRecipientDeliveryResult[];
+}> {
   const clock = getBrtClockInfo();
   const sample: RechamadoTratativa = {
     id: "test",
@@ -3579,6 +3651,181 @@ export async function sendRechamadoActionTestToDiscord(
     updatedAt: new Date().toISOString(),
   };
   return sendRechamadoActionToDiscord(supabase, sample, { isUpdate: false });
+}
+
+export async function sendSingleUserDiscordTest(
+  supabase: SupabaseClient,
+  params: {
+    name: string;
+    discordUserId: string;
+    triggeredByName: string;
+  }
+): Promise<DiscordRecipientDeliveryResult> {
+  const name = (params.name || "Destinatário").trim();
+  const discordUserId = (params.discordUserId || "").trim();
+  const cfg = await loadDiscordConfig(supabase);
+
+  if (!cfg.botToken) {
+    return {
+      name,
+      discordUserId,
+      ok: false,
+      error: "Bot Token do Lord Voldemort não configurado.",
+    };
+  }
+  if (!isValidSnowflake(discordUserId)) {
+    return {
+      name,
+      discordUserId,
+      ok: false,
+      error: "Discord User ID inválido ou vazio (deve ter de 15 a 22 dígitos).",
+    };
+  }
+
+  const clock = getBrtClockInfo();
+  const title = `🧪 Teste de DM — ${name}`;
+  const embed: DiscordEmbed = {
+    title: "🐍 Lord Voldemort — Teste Individual de DM",
+    description: `Olá **${name}**! Este é um teste direto da **Central de Disparos** para confirmar que o bot consegue entregar mensagens no seu privado.`,
+    color: COLORS.test,
+    fields: [
+      { name: "Disparado por", value: params.triggeredByName || "Admin", inline: true },
+      { name: "Horário BRT", value: `${clock.weekdayLabel} ${clock.timeHHMM}`, inline: true },
+    ],
+    footer: { text: "Lord Voldemort · Central de Disparos 🐍" },
+    timestamp: new Date().toISOString(),
+  };
+
+  const dm = await openDiscordDmChannel(cfg.botToken, discordUserId);
+  if (!dm.ok || !dm.channelId) {
+    const errMsg = dm.error || "Erro ao abrir canal DM no Discord.";
+    await supabase.from("discord_alert_log").insert({
+      id: randomUUID(),
+      snapshot_date: clock.dateIso,
+      dedup_key: `test_single:${discordUserId}:${Date.now()}`,
+      alert_type: "test",
+      severity: "info",
+      title,
+      summary: `Teste individual para ${name} falhou.`,
+      operator_name: name,
+      status: "failed",
+      error_message: errMsg.slice(0, 400),
+    });
+    return { name, discordUserId, ok: false, error: errMsg };
+  }
+
+  const sendRes = await postToDiscordBotChannel({
+    botToken: cfg.botToken,
+    targetChannelId: dm.channelId,
+    embed,
+  });
+
+  await supabase.from("discord_alert_log").insert({
+    id: randomUUID(),
+    snapshot_date: clock.dateIso,
+    dedup_key: `test_single:${discordUserId}:${Date.now()}`,
+    alert_type: "test",
+    severity: "info",
+    title,
+    summary: sendRes.ok
+      ? `Teste individual entregue no privado de ${name}.`
+      : `Teste individual para ${name} falhou.`,
+    operator_name: name,
+    channel_id: dm.channelId,
+    discord_message_id: sendRes.messageId,
+    status: sendRes.ok ? "sent" : "failed",
+    error_message: sendRes.error ? sendRes.error.slice(0, 400) : null,
+  });
+
+  return {
+    name,
+    discordUserId,
+    ok: sendRes.ok,
+    error: sendRes.error,
+  };
+}
+
+export async function sendAllRecipientsDiscordTest(
+  supabase: SupabaseClient,
+  triggeredByName: string
+): Promise<{
+  ok: boolean;
+  deliveredCount: number;
+  failedCount: number;
+  results: DiscordRecipientDeliveryResult[];
+  error: string | null;
+}> {
+  const cfg = await loadDiscordConfig(supabase);
+  if (!cfg.botToken) {
+    return {
+      ok: false,
+      deliveredCount: 0,
+      failedCount: 0,
+      results: [],
+      error: "Bot Token do Lord Voldemort não configurado.",
+    };
+  }
+
+  const candidates: Array<{ name: string; discordUserId: string }> = [];
+  const seenIds = new Set<string>();
+
+  const pushCandidate = (nameRaw: string, idRaw: string) => {
+    const nm = (nameRaw || "Destinatário").trim();
+    const uid = (idRaw || "").trim();
+    if (isValidSnowflake(uid)) {
+      if (seenIds.has(uid)) return;
+      seenIds.add(uid);
+      candidates.push({ name: nm, discordUserId: uid });
+    } else if (nm || uid) {
+      candidates.push({ name: nm, discordUserId: uid });
+    }
+  };
+
+  for (const r of cfg.rechamadoActionRecipients) {
+    pushCandidate(r.name || r.role || "Tratativas", r.discordUserId);
+  }
+  for (const m of cfg.managerDiscordIds) {
+    pushCandidate(m.name || "Gestor", m.discordUserId);
+  }
+
+  if (candidates.length === 0) {
+    return {
+      ok: false,
+      deliveredCount: 0,
+      failedCount: 0,
+      results: [],
+      error: "Nenhum destinatário cadastrado na Central de Disparos.",
+    };
+  }
+
+  const results: DiscordRecipientDeliveryResult[] = [];
+  let deliveredCount = 0;
+  let failedCount = 0;
+
+  for (const c of candidates) {
+    const res = await sendSingleUserDiscordTest(supabase, {
+      name: c.name,
+      discordUserId: c.discordUserId,
+      triggeredByName,
+    });
+    results.push(res);
+    if (res.ok) deliveredCount += 1;
+    else failedCount += 1;
+  }
+
+  const failedSummary = results
+    .filter((r) => !r.ok)
+    .map((r) => `${r.name}: ${r.error || "Erro"}`)
+    .join(" | ")
+    .slice(0, 500);
+
+  return {
+    ok: deliveredCount > 0,
+    deliveredCount,
+    failedCount,
+    results,
+    error: failedSummary || null,
+  };
 }
 
 export async function sendVoldemortDiscordTest(

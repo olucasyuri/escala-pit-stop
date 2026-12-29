@@ -11,7 +11,9 @@ import {
   normalizeDiscordManagerList,
   normalizeRechamadoActionRecipients,
   sendAgendaEodReportToDiscord,
+  sendAllRecipientsDiscordTest,
   sendDailyMapToDiscord,
+  sendSingleUserDiscordTest,
   sendVoldemortDiscordTest,
   sendWatchlistReportToDiscord,
   sendWeeklyLatenessReportToDiscord,
@@ -325,6 +327,8 @@ export async function POST(request: NextRequest) {
       action?: string;
       date?: string;
       agentIds?: string[];
+      name?: string;
+      discordUserId?: string;
     };
 
     if (body?.action === "test") {
@@ -336,6 +340,23 @@ export async function POST(request: NextRequest) {
         );
       }
       return NextResponse.json({ ok: true });
+    }
+
+    if (body?.action === "test_single") {
+      const res = await sendSingleUserDiscordTest(supabase, {
+        name: String(body.name || "").trim(),
+        discordUserId: String(body.discordUserId || "").trim(),
+        triggeredByName: user.displayName,
+      });
+      return NextResponse.json(
+        { ok: res.ok, result: res, error: res.error },
+        { status: res.ok ? 200 : 400 }
+      );
+    }
+
+    if (body?.action === "test_all_recipients") {
+      const res = await sendAllRecipientsDiscordTest(supabase, user.displayName);
+      return NextResponse.json(res, { status: 200 });
     }
 
     if (body?.action === "scan_now") {

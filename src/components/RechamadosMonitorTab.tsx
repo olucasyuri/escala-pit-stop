@@ -3,7 +3,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
-  Bot,
   Calendar,
   CheckCircle2,
   ChevronDown,
@@ -35,7 +34,6 @@ import type { ControlDeskMember } from "@/types/schedule";
 import type {
   RechamadoActionRecipient,
   RechamadoChannel,
-  RechamadoControlDeskDiscordId,
   RechamadoEditLock,
   RechamadoScope,
   RechamadoTratativa,
@@ -52,6 +50,7 @@ type TreatedStatusFilter = "all" | "returned" | RechamadoTratativaStatus;
 interface RechamadosMonitorTabProps {
   currentUser: AuthUser;
   controlDeskMembers: ControlDeskMember[];
+  onOpenDispatchHub?: () => void;
   onToast?: (message: string) => void;
 }
 
@@ -234,6 +233,7 @@ function normalizeClientMatchKey(raw: string | null | undefined): string {
 export function RechamadosMonitorTab({
   currentUser,
   controlDeskMembers,
+  onOpenDispatchHub,
   onToast,
 }: RechamadosMonitorTabProps) {
   const todayIso = useMemo(() => getLocalTodayIso(), []);
@@ -263,20 +263,6 @@ export function RechamadosMonitorTab({
   const [discordRecipients, setDiscordRecipients] = useState<
     RechamadoActionRecipient[]
   >([]);
-  const [discordChannelId, setDiscordChannelId] = useState("");
-  const [hasBotToken, setHasBotToken] = useState(false);
-
-  // Painel de destinatários (Yuri & Diretor)
-  const [showRecipientsPanel, setShowRecipientsPanel] = useState(false);
-  const [recipientsDraft, setRecipientsDraft] = useState<
-    RechamadoActionRecipient[]
-  >([]);
-  const [cdDiscordIdsDraft, setCdDiscordIdsDraft] = useState<
-    RechamadoControlDeskDiscordId[]
-  >([]);
-  const [channelIdDraft, setChannelIdDraft] = useState("");
-  const [savingRecipients, setSavingRecipients] = useState(false);
-  const [testingRecipients, setTestingRecipients] = useState(false);
 
   // Slide-over Drawer de registro/edição de tratativa
   const [draft, setDraft] = useState<TratativaDraft | null>(null);
@@ -507,18 +493,6 @@ export function RechamadosMonitorTab({
                   { name: "Diretor", role: "Diretoria", discordUserId: "" },
                 ];
           setDiscordRecipients(rec);
-          setRecipientsDraft(rec);
-          setCdDiscordIdsDraft(
-            (json.controlDeskDiscordIds || []).filter((item) => {
-              const nm = normalizeClientMatchKey(item.name);
-              return ["jannekeli", "zenaide", "fernanda"].some((cd) =>
-                nm.includes(cd)
-              );
-            })
-          );
-          setDiscordChannelId(json.discordChannelId || "");
-          setChannelIdDraft(json.discordChannelId || "");
-          setHasBotToken(Boolean(json.hasBotToken));
         }
       } catch (err) {
         if (!silent) {
@@ -1343,64 +1317,19 @@ export function RechamadosMonitorTab({
     }
   };
 
-  const handleSaveRecipients = async () => {
-    setSavingRecipients(true);
-    try {
-      const res = await fetch("/api/rechamados/tratativas", {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          discordRecipients: recipientsDraft,
-          controlDeskDiscordIds: cdDiscordIdsDraft,
-          discordChannelId: channelIdDraft.trim(),
-        }),
-      });
-      const json = (await res.json()) as {
-        ok?: boolean;
-        error?: string;
-        discordRecipients?: RechamadoActionRecipient[];
-        discordChannelId?: string;
-      };
-      if (!res.ok || !json.ok) {
-        throw new Error(json.error || `HTTP ${res.status}`);
-      }
-      setDiscordRecipients(json.discordRecipients || recipientsDraft);
-      setDiscordChannelId(json.discordChannelId || "");
-      notify("✅ Destinatários de tratativas salvos!");
-    } catch (err) {
-      notify(
-        err instanceof Error ? err.message : "Erro ao salvar destinatários."
-      );
-    } finally {
-      setSavingRecipients(false);
+  const recentDiscordErrorSummary = useMemo(() => {
+    const errors: Array<{ error: string; count: number }> = [];
+    const byMsg = new Map<string, number>();
+    for (const t of tratativas) {
+      const err = (t.discordLastError || "").trim();
+      if (!err) continue;
+      byMsg.set(err, (byMsg.get(err) || 0) + 1);
     }
-  };
-
-  const handleTestRecipients = async () => {
-    setTestingRecipients(true);
-    try {
-      const res = await fetch("/api/rechamados/tratativas", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "test_recipients" }),
-      });
-      const json = (await res.json()) as {
-        ok?: boolean;
-        error?: string;
-        discord?: { sent: boolean; targets: string[]; error: string | null };
-      };
-      if (!res.ok || !json.ok) {
-        throw new Error(json.error || `HTTP ${res.status}`);
-      }
-      notify(
-        `🐍 Teste enviado no privado de: ${json.discord?.targets.join(", ") || "destinatários"}!`
-      );
-    } catch (err) {
-      notify(err instanceof Error ? err.message : "Falha ao testar envio.");
-    } finally {
-      setTestingRecipients(false);
+    for (const [error, count] of Array.from(byMsg.entries())) {
+      errors.push({ error, count });
     }
-  };
+    return errors[0] || null;
+  }, [tratativas]);
 
   const handleExportExcel = async () => {
     setExportingExcel(true);
@@ -1539,22 +1468,22 @@ export function RechamadosMonitorTab({
               </button>
             </div>
 
-            {currentUser.isAdmin && (
+            {currentUser.isAdmin && onOpenDispatchHub && (
               <button
                 type="button"
-                onClick={() => setShowRecipientsPanel((v) => !v)}
+                onClick={onOpenDispatchHub}
                 className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11px] font-bold transition ${
-                  missingDirectorId
+                  missingDirectorId || recentDiscordErrorSummary
                     ? "border-amber-300 bg-amber-400/20 text-amber-100 hover:bg-amber-400/30"
                     : "border-white/20 bg-white/10 text-white hover:bg-white/20"
                 }`}
-                title="Configurar destinatários (Yuri e Diretor)"
+                title="Abrir Central de Disparos (Discord)"
               >
                 <Settings2 className="h-3.5 w-3.5" />
-                Discord
-                {missingDirectorId && (
+                Controle de Disparos
+                {(missingDirectorId || recentDiscordErrorSummary) && (
                   <span className="rounded bg-amber-400 px-1 text-[9px] font-extrabold text-amber-950">
-                    ID!
+                    !
                   </span>
                 )}
               </button>
@@ -1618,207 +1547,30 @@ export function RechamadosMonitorTab({
         </div>
       )}
 
-      {/* Painel Rápido de Destinatários Discord (Yuri & Diretor) */}
-      {showRecipientsPanel && currentUser.isAdmin && (
-        <section className="rounded-2xl border border-emerald-300 bg-emerald-50/80 p-4 shadow-sm">
-          <div className="mb-3 flex flex-wrap items-start justify-between gap-2">
-            <div>
-              <h3 className="flex items-center gap-1.5 text-sm font-extrabold text-slate-900">
-                <Bot className="h-4 w-4 text-emerald-700" />
-                Quem recebe as tratativas pelo Lord Voldemort
-              </h3>
-              <p className="mt-0.5 text-xs text-slate-600">
-                Cole o <strong>Discord User ID</strong> do Diretor abaixo (Modo
-                Desenvolvedor → perfil → <em>Copiar ID do Usuário</em>). Ele
-                recebe <strong>somente</strong> as tratativas do Control Desk —
-                zero spam.
-              </p>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                disabled={testingRecipients}
-                onClick={() => void handleTestRecipients()}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-400 bg-white px-3 py-1.5 text-xs font-bold text-emerald-900 hover:bg-emerald-100 disabled:opacity-60"
-              >
-                {testingRecipients ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <Send className="h-3.5 w-3.5" />
-                )}
-                Testar Envio
-              </button>
-              <button
-                type="button"
-                disabled={savingRecipients}
-                onClick={() => void handleSaveRecipients()}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-bold text-white hover:bg-emerald-600 disabled:opacity-60"
-              >
-                {savingRecipients ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <Save className="h-3.5 w-3.5" />
-                )}
-                Salvar Destinatários
-              </button>
-            </div>
+      {/* Aviso sutil caso alguma tratativa recente tenha falhado ao entregar DM */}
+      {recentDiscordErrorSummary && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs text-amber-950">
+          <div className="flex min-w-0 flex-1 items-start gap-2">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+            <span className="break-words">
+              <strong>Falha parcial no Discord</strong> ({recentDiscordErrorSummary.count}{" "}
+              tratativa(s) hoje):{" "}
+              {recentDiscordErrorSummary.error.includes("50278")
+                ? `${recentDiscordErrorSummary.error.split(":")[0]} — sem servidor em comum com o bot Lord Voldemort (convide a pessoa para o servidor do bot).`
+                : recentDiscordErrorSummary.error}
+            </span>
           </div>
-
-          {!hasBotToken && (
-            <div className="mb-3 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-900">
-              ⚠️ O Bot Token do Lord Voldemort não está configurado na aba{" "}
-              <strong>Discord Bot</strong>.
-            </div>
-          )}
-
-          <div className="space-y-2">
-            {recipientsDraft.map((rec, idx) => {
-              const valid = isValidSnowflake(rec.discordUserId);
-              return (
-                <div
-                  key={`${idx}-${rec.role}`}
-                  className="grid grid-cols-1 gap-2 rounded-xl border border-slate-200 bg-white p-2.5 sm:grid-cols-[1fr_1fr_1.5fr_auto]"
-                >
-                  <input
-                    type="text"
-                    value={rec.name}
-                    placeholder="Nome (ex: Diretor)"
-                    onChange={(e) =>
-                      setRecipientsDraft((prev) =>
-                        prev.map((item, i) =>
-                          i === idx ? { ...item, name: e.target.value } : item
-                        )
-                      )
-                    }
-                    className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-bold"
-                  />
-                  <input
-                    type="text"
-                    value={rec.role}
-                    placeholder="Cargo (ex: Diretoria)"
-                    onChange={(e) =>
-                      setRecipientsDraft((prev) =>
-                        prev.map((item, i) =>
-                          i === idx ? { ...item, role: e.target.value } : item
-                        )
-                      )
-                    }
-                    className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
-                  />
-                  <input
-                    type="text"
-                    value={rec.discordUserId}
-                    placeholder="Discord User ID (17-20 dígitos)"
-                    onChange={(e) =>
-                      setRecipientsDraft((prev) =>
-                        prev.map((item, i) =>
-                          i === idx
-                            ? { ...item, discordUserId: e.target.value }
-                            : item
-                        )
-                      )
-                    }
-                    className={`rounded-lg border px-2.5 py-1.5 font-mono text-xs ${
-                      valid
-                        ? "border-emerald-300 bg-emerald-50/40"
-                        : "border-amber-300 bg-amber-50/40"
-                    }`}
-                  />
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setRecipientsDraft((prev) =>
-                        prev.filter((_, i) => i !== idx)
-                      )
-                    }
-                    className="inline-flex items-center justify-center rounded-lg border border-rose-200 px-2.5 py-1.5 text-rose-600 hover:bg-rose-50"
-                    title="Remover destinatário"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              );
-            })}
-          </div>
-
-          <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
+          {currentUser.isAdmin && onOpenDispatchHub && (
             <button
               type="button"
-              onClick={() =>
-                setRecipientsDraft((prev) => [
-                  ...prev,
-                  { name: "", role: "Diretoria", discordUserId: "" },
-                ])
-              }
-              className="inline-flex items-center gap-1 rounded-lg border border-emerald-300 bg-white px-2.5 py-1 text-[11px] font-bold text-emerald-900 hover:bg-emerald-50"
+              onClick={onOpenDispatchHub}
+              className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-amber-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-amber-500"
             >
-              <Plus className="h-3.5 w-3.5" />
-              Adicionar Destinatário
+              <Settings2 className="h-3 w-3" />
+              Abrir Central de Disparos
             </button>
-            <div className="flex items-center gap-2">
-              <label className="text-[11px] font-bold text-slate-600">
-                Canal backup:
-              </label>
-              <input
-                type="text"
-                value={channelIdDraft}
-                onChange={(e) => setChannelIdDraft(e.target.value)}
-                placeholder="Channel ID (opcional)"
-                className="w-44 rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-[11px]"
-              />
-            </div>
-          </div>
-
-          {cdDiscordIdsDraft.length > 0 && (
-            <div className="mt-3.5 border-t border-emerald-200 pt-3">
-              <p className="mb-2 text-[11px] font-extrabold text-slate-800">
-                🔔 Alertas de Retorno no Privado (Control Desk)
-              </p>
-              <p className="mb-2 text-[10px] text-slate-600">
-                Se um cliente retornar no mesmo dia após ser tratado, o Lord Voldemort avisa diretamente a responsável abaixo no privado do Discord (se o ID estiver em branco, o aviso vai para Yuri).
-              </p>
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                {cdDiscordIdsDraft.map((item, idx) => {
-                  const okId = isValidSnowflake(item.discordUserId);
-                  return (
-                    <div
-                      key={item.name}
-                      className="rounded-xl border border-slate-200 bg-white p-2"
-                    >
-                      <span className="block text-[10px] font-bold text-slate-700">
-                        {item.name}
-                        {!okId && (
-                          <span className="ml-1 text-[9px] text-amber-700">
-                            (ID pendente)
-                          </span>
-                        )}
-                      </span>
-                      <input
-                        type="text"
-                        value={item.discordUserId}
-                        placeholder="Discord User ID"
-                        onChange={(e) =>
-                          setCdDiscordIdsDraft((prev) =>
-                            prev.map((x, i) =>
-                              i === idx
-                                ? { ...x, discordUserId: e.target.value }
-                                : x
-                            )
-                          )
-                        }
-                        className={`mt-1 w-full rounded-md border px-2 py-1 font-mono text-[11px] ${
-                          okId
-                            ? "border-emerald-300 bg-emerald-50/40"
-                            : "border-amber-300 bg-amber-50/40"
-                        }`}
-                      />
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
           )}
-        </section>
+        </div>
       )}
 
       {error && (

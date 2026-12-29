@@ -310,13 +310,15 @@ export async function POST(request: NextRequest) {
         supabase,
         user.displayName
       );
-      if (!discord.sent) {
-        return NextResponse.json(
-          { error: discord.error || "Falha ao enviar teste no Discord." },
-          { status: 400 }
-        );
-      }
-      return NextResponse.json({ ok: true, discord });
+      return NextResponse.json(
+        {
+          ok: discord.sent,
+          discord,
+          results: discord.results,
+          error: discord.error,
+        },
+        { status: discord.sent ? 200 : 400 }
+      );
     }
 
     // Reenvio rápido de uma tratativa existente

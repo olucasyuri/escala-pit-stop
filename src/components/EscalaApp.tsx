@@ -188,16 +188,16 @@ const SECTION_META: Record<
     subtitle: "Clientes que entraram 2+ vezes hoje (Telefone + Chat + PITSTOP + Especialista)",
   },
   rhid: {
-    title: "Ponto, Pausas & Bot — RHiD",
+    title: "Ponto & Pausas — RHiD",
     subtitle: "Batidas reais de ponto, atrasos e saldo consolidado do Banco de Horas",
   },
   pause_audit: {
-    title: "Ponto, Pausas & Bot — Auditoria Pausa × Ponto",
+    title: "Ponto & Pausas — Auditoria Pausa × Ponto",
     subtitle: "Cruzamento TV × RHiD em tempo real com tolerância de 5 min",
   },
   discord_bot: {
-    title: "Ponto, Pausas & Bot — Lord Voldemort (Discord)",
-    subtitle: "Alertas no privado, vigilância individual, atrasos e fechamento da agenda",
+    title: "Central de Disparos — Discord (Lord Voldemort)",
+    subtitle: "Controle unificado de todos os disparos, destinatários, diagnósticos de DM e regras do bot",
   },
   vacations: {
     title: "Pessoas, Férias & OFF — Férias",
@@ -1882,10 +1882,16 @@ export function EscalaApp({
         },
         {
           id: "rhid",
-          matchTabs: ["rhid", "pause_audit", "discord_bot"],
-          label: "Ponto, Pausas & Bot",
+          matchTabs: ["rhid", "pause_audit"],
+          label: "Ponto & Pausas",
           icon: <Fingerprint className="h-4 w-4" />,
-          badge: { text: "Voldemort", tone: "rose" },
+        },
+        {
+          id: "discord_bot",
+          matchTabs: ["discord_bot"],
+          label: "Central de Disparos",
+          icon: <Bot className="h-4 w-4" />,
+          badge: { text: "Discord", tone: "rose" },
         },
       ],
     },
@@ -1970,11 +1976,10 @@ export function EscalaApp({
         { id: "controldesk", label: "Control Desk", icon: <ShieldCheck className="h-3.5 w-3.5" /> },
       ];
     }
-    if (activeTab === "rhid" || activeTab === "pause_audit" || activeTab === "discord_bot") {
+    if (activeTab === "rhid" || activeTab === "pause_audit") {
       return [
         { id: "rhid", label: "Ponto & Banco (RHiD)", icon: <Fingerprint className="h-3.5 w-3.5" /> },
         { id: "pause_audit", label: "Auditoria Pausa × Ponto", icon: <ShieldAlert className="h-3.5 w-3.5" /> },
-        { id: "discord_bot", label: "Bot Discord (Voldemort)", icon: <Bot className="h-3.5 w-3.5" /> },
       ];
     }
     if (activeTab === "absences" || activeTab === "vacations" || activeTab === "people") {
@@ -2575,6 +2580,7 @@ export function EscalaApp({
             <RechamadosMonitorTab
               currentUser={currentUser}
               controlDeskMembers={workspace.controlDeskMembers}
+              onOpenDispatchHub={() => navigateTo("discord_bot")}
               onToast={showToast}
             />
           )}

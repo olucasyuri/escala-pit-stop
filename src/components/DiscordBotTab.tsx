@@ -2,6 +2,7 @@
 
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  AlertTriangle,
   BellRing,
   Bot,
   CheckCircle2,
@@ -13,8 +14,10 @@ import {
   Plus,
   Radio,
   Save,
+  Send,
   Trash2,
   Users,
+  XCircle,
 } from "lucide-react";
 import {
   DEFAULT_MANAGER_ALERTS,
@@ -215,6 +218,11 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
   const [watchlistDossiers, setWatchlistDossiers] = useState<WatchlistOperatorDossier[]>([]);
   const [watchlistBusy, setWatchlistBusy] = useState<string | null>(null);
   const [opLinksDraft, setOpLinksDraft] = useState<Record<string, DiscordOperatorLink>>({});
+  const [testResults, setTestResults] = useState<
+    Array<{ name: string; discordUserId: string; ok: boolean; error: string | null }>
+  >([]);
+  const [testingSingleKey, setTestingSingleKey] = useState<string | null>(null);
+  const [testingAll, setTestingAll] = useState(false);
 
   const activeAgents = useMemo(
     () =>
@@ -478,6 +486,163 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
     }
   };
 
+  const handleTestSingle = async (
+    name: string,
+    discordUserId: string,
+    rowKey: string
+  ) => {
+    const cleanName = (name || "Destinatário").trim();
+    const cleanId = (discordUserId || "").trim();
+    if (!/^\d{15,22}$/.test(cleanId)) {
+      const invalidRes = {
+        name: cleanName,
+        discordUserId: cleanId,
+        ok: false,
+        error: "Discord User ID inválido ou vazio (15 a 22 dígitos).",
+      };
+      setTestResults((prev) => [
+        invalidRes,
+        ...prev.filter((r) => !(r.name === cleanName && r.discordUserId === cleanId)),
+      ]);
+      onToast(`⚠️ ${cleanName}: informe um Discord User ID válido antes de testar.`);
+      return;
+    }
+    setTestingSingleKey(rowKey);
+    setError(null);
+    try {
+      const res = await fetch("/api/discord", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "test_single",
+          name: cleanName,
+          discordUserId: cleanId,
+        }),
+      });
+      const json = (await res.json()) as {
+        ok?: boolean;
+        error?: string | null;
+        result?: { name: string; discordUserId: string; ok: boolean; error: string | null };
+      };
+      const entry = json.result || {
+        name: cleanName,
+        discordUserId: cleanId,
+        ok: Boolean(json.ok),
+        error: json.error || (!json.ok ? `HTTP ${res.status}` : null),
+      };
+      setTestResults((prev) => [
+        entry,
+        ...prev.filter((r) => r.discordUserId !== cleanId),
+      ]);
+      if (entry.ok) {
+        onToast(`✅ DM entregue no privado de ${entry.name}!`);
+      } else {
+        onToast(`❌ Falha ao enviar DM para ${entry.name}: ${entry.error || "Erro"}`);
+      }
+      await loadDashboard();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Erro ao testar DM.";
+      setTestResults((prev) => [
+        { name: cleanName, discordUserId: cleanId, ok: false, error: msg },
+        ...prev.filter((r) => r.discordUserId !== cleanId),
+      ]);
+      onToast(`❌ ${cleanName}: ${msg}`);
+    } finally {
+      setTestingSingleKey(null);
+    }
+  };
+
+  const handleTestAllRecipients = async () => {
+    setTestingAll(true);
+    setError(null);
+    try {
+      const res = await fetch("/api/discord", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "test_all_recipients" }),
+      });
+      const json = (await res.json()) as {
+        ok?: boolean;
+        deliveredCount?: number;
+        failedCount?: number;
+        results?: Array<{
+          name: string;
+          discordUserId: string;
+          ok: boolean;
+          error: string | null;
+        }>;
+        error?: string | null;
+      };
+      const list = Array.isArray(json.results) ? json.results : [];
+      setTestResults(list);
+      const okCount = json.deliveredCount ?? list.filter((r) => r.ok).length;
+      const failCount = json.failedCount ?? list.filter((r) => !r.ok).length;
+      if (list.length === 0 && json.error) {
+        setError(json.error);
+        onToast(json.error);
+      } else if (failCount === 0) {
+        onToast(`✅ Teste entregue para todos (${okCount}/${okCount})!`);
+      } else {
+        onToast(
+          `⚠️ Teste concluído: ${okCount} entregue(s), ${failCount} falha(s). Veja o diagnóstico abaixo.`
+        );
+      }
+      await loadDashboard();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Erro ao testar todos os destinatários.";
+      setError(msg);
+      onToast(msg);
+    } finally {
+      setTestingAll(false);
+    }
+  };
+
+  const handleIncludeControlDeskInTratativas = () => {
+    const cdMatches = managers.filter((m) => {
+      const nm = normalizeOpKey(m.name);
+      return (
+        ["zenaide", "fernanda", "jannekeli"].some((k) => nm.includes(k)) &&
+        /^\d{15,22}$/.test(m.discordUserId.trim())
+      );
+    });
+    if (cdMatches.length === 0) {
+      onToast("Cadastre os Discord IDs de Zenaide, Fernanda ou Jannekeli em Gestão & Control Desk primeiro.");
+      return;
+    }
+    let added = 0;
+    setRechamadoActionRecipients((prev) => {
+      const existingIds = new Set(prev.map((r) => r.discordUserId.trim()));
+      const next = [...prev];
+      for (const m of cdMatches) {
+        const uid = m.discordUserId.trim();
+        if (existingIds.has(uid)) continue;
+        existingIds.add(uid);
+        next.push({
+          name: m.name.trim(),
+          role: "Control Desk",
+          discordUserId: uid,
+        });
+        added += 1;
+      }
+      return next;
+    });
+    if (added > 0) {
+      onToast(`${added} integrante(s) do Control Desk adicionada(s)! Clique em "Salvar Destinatários".`);
+    } else {
+      onToast("Zenaide, Fernanda e Jannekeli (com ID válido) já estão incluídas nas Tratativas.");
+    }
+  };
+
+  const findTestResultFor = (discordUserId: string, name: string) => {
+    const uid = (discordUserId || "").trim();
+    const nm = (name || "").trim();
+    return testResults.find(
+      (r) =>
+        (uid && r.discordUserId === uid) ||
+        (!uid && nm && r.name.toLowerCase() === nm.toLowerCase())
+    );
+  };
+
   const handleCopyDescription = async () => {
     try {
       await navigator.clipboard.writeText(VOLDEMORT_BOT_DESCRIPTION);
@@ -509,7 +674,7 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
             <div>
               <div className="flex flex-wrap items-center gap-2">
                 <h2 className="text-base font-extrabold tracking-tight">
-                  Lord Voldemort — Bot Discord Oficial
+                  Central de Disparos — Lord Voldemort (Discord)
                 </h2>
                 <span
                   className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[10px] font-extrabold uppercase tracking-wider ${
@@ -601,18 +766,31 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
                 </button>
                 <button
                   type="button"
-                  disabled={busyAction !== null}
+                  disabled={busyAction !== null || testingAll}
+                  onClick={() => void handleTestAllRecipients()}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-3.5 py-2 text-xs font-extrabold text-[#071a14] hover:bg-emerald-400 disabled:opacity-60"
+                >
+                  {testingAll ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Send className="h-3.5 w-3.5" />
+                  )}
+                  🧪 Testar Todos no Privado
+                </button>
+                <button
+                  type="button"
+                  disabled={busyAction !== null || testingAll}
                   onClick={() =>
                     void runAction("test", "🐍 Teste do Lord Voldemort enviado no Discord!")
                   }
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-3.5 py-2 text-xs font-extrabold text-[#071a14] hover:bg-emerald-400 disabled:opacity-60"
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-400/40 bg-emerald-500/20 px-3 py-2 text-xs font-bold text-emerald-100 hover:bg-emerald-500/35 disabled:opacity-60"
                 >
                   {busyAction === "test" ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
                   ) : (
                     <BellRing className="h-3.5 w-3.5" />
                   )}
-                  Testar no Discord
+                  Testar Alertas
                 </button>
               </>
             )}
@@ -624,6 +802,70 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
         <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs font-semibold text-rose-800">
           {error}
         </div>
+      )}
+
+      {/* Diagnóstico Visual de Entrega de DMs (por pessoa) */}
+      {testResults.length > 0 && (
+        <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+          <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="flex items-center gap-1.5 text-sm font-extrabold text-slate-900">
+                🧪 Diagnóstico de Entrega no Privado (DM)
+              </h3>
+              <p className="text-[11px] text-slate-500">
+                {testResults.filter((r) => r.ok).length} entregue(s) ·{" "}
+                {testResults.filter((r) => !r.ok).length} falha(s)
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setTestResults([])}
+              className="rounded-lg border border-slate-200 px-2.5 py-1 text-[11px] font-bold text-slate-600 hover:bg-slate-50"
+            >
+              Limpar
+            </button>
+          </div>
+          <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
+            {testResults.map((res, idx) => (
+              <div
+                key={`${res.discordUserId || res.name}-${idx}`}
+                className={`rounded-xl border p-3 text-xs ${
+                  res.ok
+                    ? "border-emerald-200 bg-emerald-50/60 text-emerald-950"
+                    : "border-rose-300 bg-rose-50/80 text-rose-950"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="flex items-center gap-1.5 font-extrabold">
+                    {res.ok ? (
+                      <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
+                    ) : (
+                      <XCircle className="h-4 w-4 shrink-0 text-rose-600" />
+                    )}
+                    {res.name}
+                    <span className="font-mono text-[10px] font-normal text-slate-500">
+                      {res.discordUserId || "sem ID"}
+                    </span>
+                  </span>
+                  <span
+                    className={`rounded-full px-2 py-0.5 text-[10px] font-extrabold ${
+                      res.ok
+                        ? "bg-emerald-200/80 text-emerald-900"
+                        : "bg-rose-200/80 text-rose-900"
+                    }`}
+                  >
+                    {res.ok ? "✅ Entregue" : "❌ Erro"}
+                  </span>
+                </div>
+                {!res.ok && res.error && (
+                  <p className="mt-1.5 text-[11px] leading-snug text-rose-800">
+                    {res.error}
+                  </p>
+                )}
+              </div>
+            ))}
+          </div>
+        </section>
       )}
 
       {/* Passo a passo para criar o bot Lord Voldemort no Discord Developer Portal */}
@@ -699,6 +941,194 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
         </div>
       ) : (
         <>
+          {/* Destinatários: Tratativas de Rechamado (Control Desk → Gestão/Diretoria) */}
+          <section className="rounded-2xl border border-emerald-300 bg-emerald-50/50 p-5 shadow-sm">
+            <div className="mb-3 flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-extrabold text-slate-900">
+                  📋 Tratativas de Rechamado (Control Desk → Gestão/Diretoria)
+                </h3>
+                <p className="mt-0.5 text-xs text-slate-600">
+                  Quando o Control Desk registra uma tratativa na aba <strong>Rechamados Hoje</strong>, o Lord Voldemort envia o resumo <strong>apenas</strong> para os destinatários abaixo (sem poluir a Diretoria com outros alertas).
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {isAdmin && (
+                  <button
+                    type="button"
+                    onClick={handleIncludeControlDeskInTratativas}
+                    className="inline-flex items-center gap-1 rounded-xl border border-emerald-400 bg-white px-3 py-1.5 text-xs font-bold text-emerald-900 hover:bg-emerald-100"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    Incluir Control Desk nas Tratativas
+                  </button>
+                )}
+                {isAdmin && (
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() => void handleSave()}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 px-3 py-1.5 text-xs font-bold text-white hover:bg-emerald-600 disabled:opacity-60"
+                  >
+                    <Save className="h-3.5 w-3.5" />
+                    Salvar Destinatários
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="mb-3 flex items-start gap-2 rounded-xl border border-sky-200 bg-sky-50 px-3 py-2 text-[11px] text-sky-950">
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-sky-700" />
+              <span>
+                <strong>Importante:</strong> Zenaide, Fernanda e Jannekeli recebem automaticamente o alerta{" "}
+                <strong>🚨 Retorno de Rechamado</strong> no privado pelos IDs cadastrados abaixo em{" "}
+                <strong>Gestão &amp; Control Desk</strong>. Se quiser que elas também recebam <em>todas</em> as tratativas da planilha, clique em{" "}
+                <strong>+ Incluir Control Desk nas Tratativas</strong> acima e salve.
+              </span>
+            </div>
+
+            <div className="space-y-2">
+              {rechamadoActionRecipients.map((rec, idx) => {
+                const valid = /^\d{15,22}$/.test(rec.discordUserId.trim());
+                const rowKey = `tratativa-${idx}`;
+                const lastRes = findTestResultFor(rec.discordUserId, rec.name);
+                return (
+                  <div
+                    key={`${idx}-${rec.role}`}
+                    className="rounded-xl border border-slate-200 bg-white p-2.5"
+                  >
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_0.9fr_1.5fr_auto_auto]">
+                      <input
+                        type="text"
+                        disabled={!isAdmin}
+                        value={rec.name}
+                        placeholder="Nome (ex: Marcos)"
+                        onChange={(e) =>
+                          setRechamadoActionRecipients((prev) =>
+                            prev.map((item, i) =>
+                              i === idx ? { ...item, name: e.target.value } : item
+                            )
+                          )
+                        }
+                        className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-bold"
+                      />
+                      <input
+                        type="text"
+                        disabled={!isAdmin}
+                        value={rec.role}
+                        placeholder="Cargo (ex: Diretoria)"
+                        onChange={(e) =>
+                          setRechamadoActionRecipients((prev) =>
+                            prev.map((item, i) =>
+                              i === idx ? { ...item, role: e.target.value } : item
+                            )
+                          )
+                        }
+                        className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
+                      />
+                      <input
+                        type="text"
+                        disabled={!isAdmin}
+                        value={rec.discordUserId}
+                        placeholder="Discord User ID (17-20 dígitos)"
+                        onChange={(e) =>
+                          setRechamadoActionRecipients((prev) =>
+                            prev.map((item, i) =>
+                              i === idx
+                                ? { ...item, discordUserId: e.target.value }
+                                : item
+                            )
+                          )
+                        }
+                        className={`rounded-lg border px-2.5 py-1.5 font-mono text-xs ${
+                          valid
+                            ? "border-emerald-300 bg-emerald-50/40"
+                            : "border-amber-300 bg-amber-50/40"
+                        }`}
+                      />
+                      {isAdmin && (
+                        <button
+                          type="button"
+                          disabled={testingSingleKey !== null || testingAll}
+                          onClick={() =>
+                            void handleTestSingle(rec.name, rec.discordUserId, rowKey)
+                          }
+                          className="inline-flex items-center justify-center gap-1 rounded-lg border border-emerald-300 bg-emerald-50 px-2.5 py-1.5 text-[11px] font-bold text-emerald-900 hover:bg-emerald-100 disabled:opacity-60"
+                          title={`Enviar teste de DM para ${rec.name || "destinatário"}`}
+                        >
+                          {testingSingleKey === rowKey ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Send className="h-3.5 w-3.5" />
+                          )}
+                          Testar DM
+                        </button>
+                      )}
+                      {isAdmin && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setRechamadoActionRecipients((prev) =>
+                              prev.filter((_, i) => i !== idx)
+                            )
+                          }
+                          className="inline-flex items-center justify-center rounded-lg border border-rose-200 px-2.5 py-1.5 text-rose-600 hover:bg-rose-50"
+                          title="Remover destinatário"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
+                    {lastRes && (
+                      <p
+                        className={`mt-1.5 text-[11px] font-semibold ${
+                          lastRes.ok ? "text-emerald-700" : "text-rose-700"
+                        }`}
+                      >
+                        {lastRes.ok
+                          ? "✅ Teste entregue no privado!"
+                          : `❌ Falha: ${lastRes.error || "Erro desconhecido."}`}
+                      </p>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+              {isAdmin ? (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setRechamadoActionRecipients((prev) => [
+                      ...prev,
+                      { name: "", role: "Diretoria", discordUserId: "" },
+                    ])
+                  }
+                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-300 bg-white px-2.5 py-1.5 text-[11px] font-bold text-emerald-900 hover:bg-emerald-50"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  Adicionar Destinatário
+                </button>
+              ) : (
+                <span />
+              )}
+              <div className="flex items-center gap-2">
+                <label className="text-[11px] font-bold text-slate-600">
+                  Canal opcional:
+                </label>
+                <input
+                  type="text"
+                  disabled={!isAdmin}
+                  value={rechamadoActionChannelId}
+                  onChange={(e) => setRechamadoActionChannelId(e.target.value)}
+                  placeholder="Channel ID (opcional)"
+                  className="w-48 rounded-lg border border-slate-300 bg-white px-2.5 py-1 font-mono text-[11px]"
+                />
+              </div>
+            </div>
+          </section>
+
           {/* Configuração de Conexão & Regras */}
           <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
             <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
@@ -1161,13 +1591,11 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
                   )}
                 </div>
 
-                {/* Destinatários no Privado (DM) / Gestores com roteamento individual */}
+                {/* Destinatários no Privado (DM) / Gestores & Control Desk com roteamento individual */}
                 <div className="pt-1">
                   <div className="mb-1.5 flex items-center justify-between">
                     <span className="text-[10px] font-bold uppercase tracking-wider text-slate-600">
-                      {deliveryMode === "dm"
-                        ? "Destinatários no Privado (DM) — o que cada pessoa recebe"
-                        : "Gestores — alertas individuais e @menção"}
+                      Gestão &amp; Control Desk — Alertas e Retorno de Rechamado
                     </span>
                     {isAdmin && (
                       <button
@@ -1262,6 +1690,28 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
                             {isAdmin && (
                               <button
                                 type="button"
+                                disabled={testingSingleKey !== null || testingAll}
+                                onClick={() =>
+                                  void handleTestSingle(
+                                    m.name,
+                                    m.discordUserId,
+                                    `manager-${idx}`
+                                  )
+                                }
+                                className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-emerald-300 bg-emerald-50 px-2 py-1 text-[10px] font-bold text-emerald-900 hover:bg-emerald-100 disabled:opacity-60"
+                                title={`Testar DM para ${m.name || "gestor"}`}
+                              >
+                                {testingSingleKey === `manager-${idx}` ? (
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                ) : (
+                                  <Send className="h-3 w-3" />
+                                )}
+                                Testar DM
+                              </button>
+                            )}
+                            {isAdmin && (
+                              <button
+                                type="button"
                                 onClick={() =>
                                   setManagers((cur) => cur.filter((_, i) => i !== idx))
                                 }
@@ -1271,6 +1721,21 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
                               </button>
                             )}
                           </div>
+                          {(() => {
+                            const lastRes = findTestResultFor(m.discordUserId, m.name);
+                            if (!lastRes) return null;
+                            return (
+                              <p
+                                className={`text-[10px] font-semibold ${
+                                  lastRes.ok ? "text-emerald-700" : "text-rose-700"
+                                }`}
+                              >
+                                {lastRes.ok
+                                  ? "✅ Teste entregue no privado!"
+                                  : `❌ Falha: ${lastRes.error || "Erro desconhecido."}`}
+                              </p>
+                            );
+                          })()}
                           <div className="flex flex-wrap gap-1">
                             {chips.map(([alertKey, label]) => {
                               const selected = activeAlerts.includes(alertKey);
@@ -1613,139 +2078,6 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
                 ))}
               </div>
             )}
-          </section>
-
-          {/* Destinatários: Tratativas de Rechamado (Yuri & Diretoria) */}
-          <section className="rounded-2xl border border-emerald-200 bg-emerald-50/40 p-5 shadow-sm">
-            <div className="mb-3 flex flex-wrap items-start justify-between gap-2">
-              <div>
-                <h3 className="text-sm font-extrabold text-slate-900">
-                  📋 Tratativas de Rechamado (Control Desk → Yuri &amp; Diretoria)
-                </h3>
-                <p className="mt-0.5 text-xs text-slate-600">
-                  Quando a equipe do Control Desk registrar uma ação na planilha online da aba <strong>Rechamados Hoje</strong>, o Lord Voldemort dispara o resumo limpo apenas para estes destinatários (sem poluir o privado do Diretor com outros alertas).
-                </p>
-              </div>
-              {isAdmin && (
-                <button
-                  type="button"
-                  disabled={saving}
-                  onClick={() => void handleSave()}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 px-3 py-1.5 text-xs font-bold text-white hover:bg-emerald-600 disabled:opacity-60"
-                >
-                  <Save className="h-3.5 w-3.5" />
-                  Salvar Destinatários
-                </button>
-              )}
-            </div>
-
-            <div className="space-y-2">
-              {rechamadoActionRecipients.map((rec, idx) => {
-                const valid = /^\d{15,22}$/.test(rec.discordUserId.trim());
-                return (
-                  <div
-                    key={`${idx}-${rec.role}`}
-                    className="grid grid-cols-1 gap-2 rounded-xl border border-slate-200 bg-white p-2.5 sm:grid-cols-[1fr_1fr_1.6fr_auto]"
-                  >
-                    <input
-                      type="text"
-                      disabled={!isAdmin}
-                      value={rec.name}
-                      placeholder="Nome (ex: Diretor)"
-                      onChange={(e) =>
-                        setRechamadoActionRecipients((prev) =>
-                          prev.map((item, i) =>
-                            i === idx ? { ...item, name: e.target.value } : item
-                          )
-                        )
-                      }
-                      className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-bold"
-                    />
-                    <input
-                      type="text"
-                      disabled={!isAdmin}
-                      value={rec.role}
-                      placeholder="Cargo (ex: Diretoria)"
-                      onChange={(e) =>
-                        setRechamadoActionRecipients((prev) =>
-                          prev.map((item, i) =>
-                            i === idx ? { ...item, role: e.target.value } : item
-                          )
-                        )
-                      }
-                      className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
-                    />
-                    <input
-                      type="text"
-                      disabled={!isAdmin}
-                      value={rec.discordUserId}
-                      placeholder="Discord User ID (17-20 dígitos)"
-                      onChange={(e) =>
-                        setRechamadoActionRecipients((prev) =>
-                          prev.map((item, i) =>
-                            i === idx
-                              ? { ...item, discordUserId: e.target.value }
-                              : item
-                          )
-                        )
-                      }
-                      className={`rounded-lg border px-2.5 py-1.5 font-mono text-xs ${
-                        valid
-                          ? "border-emerald-300 bg-emerald-50/40"
-                          : "border-amber-300 bg-amber-50/40"
-                      }`}
-                    />
-                    {isAdmin && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setRechamadoActionRecipients((prev) =>
-                            prev.filter((_, i) => i !== idx)
-                          )
-                        }
-                        className="inline-flex items-center justify-center rounded-lg border border-rose-200 px-2.5 py-1.5 text-rose-600 hover:bg-rose-50"
-                        title="Remover destinatário"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-
-            <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
-              {isAdmin ? (
-                <button
-                  type="button"
-                  onClick={() =>
-                    setRechamadoActionRecipients((prev) => [
-                      ...prev,
-                      { name: "", role: "Diretoria", discordUserId: "" },
-                    ])
-                  }
-                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-300 bg-white px-2.5 py-1.5 text-[11px] font-bold text-emerald-900 hover:bg-emerald-50"
-                >
-                  <Plus className="h-3.5 w-3.5" />
-                  Adicionar Destinatário
-                </button>
-              ) : (
-                <span />
-              )}
-              <div className="flex items-center gap-2">
-                <label className="text-[11px] font-bold text-slate-600">
-                  Canal opcional:
-                </label>
-                <input
-                  type="text"
-                  disabled={!isAdmin}
-                  value={rechamadoActionChannelId}
-                  onChange={(e) => setRechamadoActionChannelId(e.target.value)}
-                  placeholder="Channel ID (opcional)"
-                  className="w-48 rounded-lg border border-slate-300 bg-white px-2.5 py-1 font-mono text-[11px]"
-                />
-              </div>
-            </div>
           </section>
 
           {/* Vínculo Operadores → Botão "Abrir Discord" */}
