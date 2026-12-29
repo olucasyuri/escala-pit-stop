@@ -133,7 +133,7 @@ const ONBOARDING_KEYWORDS = [
 
 export function isInternalSoftcomClient(rawName: string | null | undefined): boolean {
   const n = normText(rawName);
-  return n.includes("softcom matriz") || n.includes("softcom tecnologia");
+  return n.includes("softcom");
 }
 
 const TRANSFER_FIN_COM_REGEX =
