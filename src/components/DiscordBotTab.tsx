@@ -118,6 +118,10 @@ const ALERT_TYPE_META: Record<
     label: "Tratativa Rechamado",
     cls: "bg-emerald-100 text-emerald-900 border-emerald-300",
   },
+  rechamado_returned: {
+    label: "Retorno Pós-Tratativa",
+    cls: "bg-rose-100 text-rose-900 border-rose-300",
+  },
   pause_overrun: {
     label: "Estouro Pausa",
     cls: "bg-rose-100 text-rose-900 border-rose-300",

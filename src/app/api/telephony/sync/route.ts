@@ -4,6 +4,7 @@ import { getServerSessionUser } from "@/lib/authSession";
 import { createNoStoreSupabaseClient } from "@/lib/supabase";
 import { auditPauseEventsWithRhid } from "@/lib/pausePointAudit";
 import { auditShiftLatenessForDate } from "@/lib/shiftLatenessAudit";
+import { checkSameDayReturnsFromTv } from "@/lib/rechamadoReturnWatcher";
 import {
   dispatchShiftLateBatchDiscordAlert,
   evaluateAndDispatchDiscordAlerts,
@@ -132,6 +133,13 @@ async function handleSync(request: NextRequest) {
       // Discord nunca bloqueia sync da TV
     }
 
+    let rechamadoReturns = { checked: 0, returnedFound: 0, alertsSent: 0 };
+    try {
+      rechamadoReturns = await checkSameDayReturnsFromTv(supabase, live);
+    } catch {
+      // detector de retorno nunca bloqueia sync da TV
+    }
+
     return NextResponse.json({
       ok: true,
       skipped: false,
@@ -144,6 +152,7 @@ async function handleSync(request: NextRequest) {
       pauseAudit,
       shiftLateness,
       discordAlerts,
+      rechamadoReturns,
       summary: {
         received: live.telephony.received,
         answered: live.telephony.answered,

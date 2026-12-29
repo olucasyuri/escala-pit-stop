@@ -1,0 +1,328 @@
+import type { SupabaseClient } from "@supabase/supabase-js";
+import { getBrtClockInfo } from "@/lib/workdeskTv";
+import { sendRechamadoReturnedToDiscord } from "@/lib/discordVoldemort";
+import type { WorkdeskLiveSnapshot } from "@/types/workdesk";
+import type {
+  RechamadoChannel,
+  RechamadoTratativa,
+  RechamadoTratativaStatus,
+  SameDayRechamadoClient,
+} from "@/types/rechamados";
+
+const MIN_ELAPSED_MS_AFTER_TREATMENT = 2 * 60_000; // 2 minutos anti-falso-positivo
+
+interface RawTratativaWatcherRow {
+  id: string;
+  snapshot_date: string;
+  client_key: string;
+  client_id: string | null;
+  client_name: string;
+  city_uf: string | null;
+  entries_count: number;
+  tv_calls_today: number;
+  tv_tickets_today: number;
+  channels: unknown;
+  current_handler: string | null;
+  primary_reason: string | null;
+  problem_summary: string | null;
+  status: string;
+  responsible_name: string;
+  action_tags: unknown;
+  action_taken: string;
+  resolution_note: string | null;
+  created_by: string;
+  updated_by: string;
+  discord_notified_at: string | null;
+  discord_notified_targets: unknown;
+  discord_last_error: string | null;
+  baseline_entries_count: number | null;
+  baseline_tv_calls: number | null;
+  baseline_tv_tickets: number | null;
+  baseline_last_oc_id: number | null;
+  resolved_at: string | null;
+  returned_after_resolved: boolean | null;
+  returned_detected_at: string | null;
+  returned_entries_count: number | null;
+  return_alert_notified_at: string | null;
+  return_alert_last_count: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+function normClientName(raw: string | null | undefined): string {
+  return String(raw || "")
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9]/g, "")
+    .trim();
+}
+
+function toStringArr(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.map((x) => String(x || "").trim()).filter(Boolean);
+}
+
+function mapWatcherRow(row: RawTratativaWatcherRow): RechamadoTratativa {
+  return {
+    id: row.id,
+    snapshotDate: String(row.snapshot_date).slice(0, 10),
+    clientKey: row.client_key,
+    clientId: row.client_id,
+    clientName: row.client_name,
+    cityUf: row.city_uf,
+    entriesCount: Number(row.entries_count ?? 2),
+    tvCallsToday: Number(row.tv_calls_today ?? 0),
+    tvTicketsToday: Number(row.tv_tickets_today ?? 0),
+    channels: toStringArr(row.channels) as RechamadoChannel[],
+    currentHandler: row.current_handler,
+    primaryReason: row.primary_reason,
+    problemSummary: row.problem_summary,
+    status: (row.status || "em_andamento") as RechamadoTratativaStatus,
+    responsibleName: row.responsible_name,
+    actionTags: toStringArr(row.action_tags),
+    actionTaken: row.action_taken,
+    resolutionNote: row.resolution_note,
+    createdBy: row.created_by,
+    updatedBy: row.updated_by,
+    discordNotifiedAt: row.discord_notified_at,
+    discordNotifiedTargets: toStringArr(row.discord_notified_targets),
+    discordLastError: row.discord_last_error,
+    baselineEntriesCount: Number(row.baseline_entries_count ?? row.entries_count ?? 0),
+    baselineTvCalls: Number(row.baseline_tv_calls ?? row.tv_calls_today ?? 0),
+    baselineTvTickets: Number(row.baseline_tv_tickets ?? row.tv_tickets_today ?? 0),
+    baselineLastOcId:
+      row.baseline_last_oc_id !== null && row.baseline_last_oc_id !== undefined
+        ? Number(row.baseline_last_oc_id)
+        : null,
+    resolvedAt: row.resolved_at,
+    returnedAfterResolved: Boolean(row.returned_after_resolved),
+    returnedDetectedAt: row.returned_detected_at,
+    returnedEntriesCount:
+      row.returned_entries_count !== null &&
+      row.returned_entries_count !== undefined
+        ? Number(row.returned_entries_count)
+        : null,
+    returnAlertNotifiedAt: row.return_alert_notified_at,
+    returnAlertLastCount: Number(row.return_alert_last_count ?? row.entries_count ?? 0),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function getReferenceMs(row: RawTratativaWatcherRow): number {
+  const ref = row.resolved_at || row.updated_at;
+  const parsed = ref ? Date.parse(ref) : NaN;
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+export async function checkSameDayReturnsFromTv(
+  supabase: SupabaseClient,
+  live: WorkdeskLiveSnapshot
+): Promise<{ checked: number; returnedFound: number; alertsSent: number }> {
+  try {
+    const clock = getBrtClockInfo();
+    const res = await supabase
+      .from("rechamado_tratativas")
+      .select("*")
+      .eq("snapshot_date", clock.dateIso)
+      .neq("status", "em_acompanhamento");
+
+    const rows = (res.data || []) as RawTratativaWatcherRow[];
+    if (rows.length === 0) {
+      return { checked: 0, returnedFound: 0, alertsSent: 0 };
+    }
+
+    const reqs = Array.isArray(live.requestersList) ? live.requestersList : [];
+    const reqByName = new Map<string, (typeof reqs)[number]>();
+    for (const r of reqs) {
+      const nk = normClientName(r.name);
+      if (nk && !reqByName.has(nk)) reqByName.set(nk, r);
+    }
+
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    let returnedFound = 0;
+    let alertsSent = 0;
+
+    for (const raw of rows) {
+      const refMs = getReferenceMs(raw);
+      if (refMs > 0 && nowMs - refMs < MIN_ELAPSED_MS_AFTER_TREATMENT) {
+        continue;
+      }
+
+      const nk = normClientName(raw.client_name);
+      if (!nk) continue;
+      let match = reqByName.get(nk) || null;
+      if (!match && nk.length >= 6) {
+        for (const [rk, rv] of Array.from(reqByName.entries())) {
+          if (rk.length >= 6 && (rk.includes(nk) || nk.includes(rk))) {
+            match = rv;
+            break;
+          }
+        }
+      }
+      if (!match) continue;
+
+      const tvCalls = Math.max(0, Number(match.callsToday ?? 0));
+      const tvTotal = Math.max(0, Number(match.count ?? 0));
+      const activeTickets = Math.max(0, Number(match.activeTicketCount ?? 0));
+      const tvTickets = tvTotal > tvCalls ? tvTotal - tvCalls : activeTickets;
+      const newCount = Math.max(tvCalls + tvTickets, tvTotal, tvCalls);
+
+      const baseEntries = Math.max(
+        Number(raw.baseline_entries_count ?? 0),
+        Number(raw.entries_count ?? 0)
+      );
+      const baseCalls = Number(raw.baseline_tv_calls ?? raw.tv_calls_today ?? 0);
+      const lastAlertedCount = Math.max(
+        baseEntries,
+        Number(raw.return_alert_last_count ?? 0)
+      );
+
+      const grew = tvCalls > baseCalls || newCount > baseEntries;
+      if (!grew || newCount <= lastAlertedCount) continue;
+
+      returnedFound += 1;
+      const tratativa = mapWatcherRow(raw);
+      const isLiveNow =
+        Array.isArray(match.activeOperators) &&
+        match.activeOperators.some((o) => o.inCall || o.inChat);
+      const currentHandler =
+        match.activeOperators?.[0]?.name || tratativa.currentHandler;
+
+      const dispatch = await sendRechamadoReturnedToDiscord(supabase, {
+        tratativa,
+        newEntriesCount: newCount,
+        newCallsToday: tvCalls,
+        newTicketsToday: tvTickets,
+        currentHandler,
+        isLiveNow,
+        latestReason: isLiveNow
+          ? "Cliente voltou a entrar na TV Workdesk e está em atendimento agora."
+          : "Novo contato detectado na TV Workdesk após finalização.",
+        channels: ["TV_LIVE"],
+      });
+
+      const updPayload: Record<string, unknown> = {
+        returned_after_resolved: true,
+        returned_detected_at: raw.returned_detected_at || nowIso,
+        returned_entries_count: newCount,
+        return_alert_last_count: newCount,
+      };
+      if (dispatch.sent) {
+        updPayload.return_alert_notified_at = nowIso;
+        alertsSent += 1;
+      }
+
+      await supabase
+        .from("rechamado_tratativas")
+        .update(updPayload)
+        .eq("id", raw.id);
+    }
+
+    return { checked: rows.length, returnedFound, alertsSent };
+  } catch {
+    return { checked: 0, returnedFound: 0, alertsSent: 0 };
+  }
+}
+
+export async function checkSameDayReturnsFromReport(
+  supabase: SupabaseClient,
+  dateIso: string,
+  clients: SameDayRechamadoClient[]
+): Promise<{ checked: number; returnedFound: number; alertsSent: number }> {
+  try {
+    if (!clients || clients.length === 0) {
+      return { checked: 0, returnedFound: 0, alertsSent: 0 };
+    }
+    const res = await supabase
+      .from("rechamado_tratativas")
+      .select("*")
+      .eq("snapshot_date", dateIso)
+      .neq("status", "em_acompanhamento");
+
+    const rows = (res.data || []) as RawTratativaWatcherRow[];
+    if (rows.length === 0) {
+      return { checked: 0, returnedFound: 0, alertsSent: 0 };
+    }
+
+    const byKey = new Map<string, SameDayRechamadoClient>();
+    const byName = new Map<string, SameDayRechamadoClient>();
+    for (const c of clients) {
+      byKey.set(c.clientKey, c);
+      const nk = normClientName(c.clientName);
+      if (nk && !byName.has(nk)) byName.set(nk, c);
+    }
+
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    let returnedFound = 0;
+    let alertsSent = 0;
+
+    for (const raw of rows) {
+      const refMs = getReferenceMs(raw);
+      if (refMs > 0 && nowMs - refMs < MIN_ELAPSED_MS_AFTER_TREATMENT) {
+        continue;
+      }
+
+      const nk = normClientName(raw.client_name);
+      const client =
+        byKey.get(raw.client_key) || (nk ? byName.get(nk) || null : null);
+      if (!client) continue;
+
+      const baseEntries = Math.max(
+        Number(raw.baseline_entries_count ?? 0),
+        Number(raw.entries_count ?? 0)
+      );
+      const lastAlertedCount = Math.max(
+        baseEntries,
+        Number(raw.return_alert_last_count ?? 0)
+      );
+
+      const maxOcId = client.entries.reduce<number>(
+        (max, e) => (e.ocId && e.ocId > max ? e.ocId : max),
+        0
+      );
+      const baseOcId = Number(raw.baseline_last_oc_id ?? 0);
+      const hasNewOc = baseOcId > 0 && maxOcId > baseOcId;
+      const newCount = client.entriesCount;
+
+      if (newCount <= lastAlertedCount) continue;
+      if (!hasNewOc && newCount <= baseEntries) continue;
+
+      returnedFound += 1;
+      const tratativa = mapWatcherRow(raw);
+      const dispatch = await sendRechamadoReturnedToDiscord(supabase, {
+        tratativa,
+        newEntriesCount: newCount,
+        newCallsToday: client.tvCallsToday,
+        newTicketsToday: client.tvTicketsToday,
+        currentHandler: client.currentHandler,
+        isLiveNow: client.inLiveCallNow || client.inLiveChatNow,
+        latestReason: client.primaryReason,
+        channels: client.channels,
+      });
+
+      const updPayload: Record<string, unknown> = {
+        returned_after_resolved: true,
+        returned_detected_at: raw.returned_detected_at || nowIso,
+        returned_entries_count: newCount,
+        return_alert_last_count: newCount,
+      };
+      if (dispatch.sent) {
+        updPayload.return_alert_notified_at = nowIso;
+        alertsSent += 1;
+      }
+
+      await supabase
+        .from("rechamado_tratativas")
+        .update(updPayload)
+        .eq("id", raw.id);
+    }
+
+    return { checked: rows.length, returnedFound, alertsSent };
+  } catch {
+    return { checked: 0, returnedFound: 0, alertsSent: 0 };
+  }
+}

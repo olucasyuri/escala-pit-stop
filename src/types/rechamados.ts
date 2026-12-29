@@ -76,6 +76,7 @@ export interface RechamadosMonitorResponse {
 
 export type RechamadoTratativaStatus =
   | "pendente"
+  | "em_acompanhamento"
   | "em_andamento"
   | "escalonado"
   | "aguardando_cliente"
@@ -105,6 +106,16 @@ export interface RechamadoTratativa {
   discordNotifiedAt: string | null;
   discordNotifiedTargets: string[];
   discordLastError: string | null;
+  baselineEntriesCount: number;
+  baselineTvCalls: number;
+  baselineTvTickets: number;
+  baselineLastOcId: number | null;
+  resolvedAt: string | null;
+  returnedAfterResolved: boolean;
+  returnedDetectedAt: string | null;
+  returnedEntriesCount: number | null;
+  returnAlertNotifiedAt: string | null;
+  returnAlertLastCount: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -125,11 +136,17 @@ export interface RechamadoEditLock {
   expiresAt: string;
 }
 
+export interface RechamadoControlDeskDiscordId {
+  name: string;
+  discordUserId: string;
+}
+
 export interface RechamadoTratativasResponse {
   dateIso: string;
   tratativas: RechamadoTratativa[];
   locks: RechamadoEditLock[];
   discordRecipients: RechamadoActionRecipient[];
+  controlDeskDiscordIds: RechamadoControlDeskDiscordId[];
   discordChannelId: string;
   hasBotToken: boolean;
 }

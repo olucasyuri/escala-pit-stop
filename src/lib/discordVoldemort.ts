@@ -44,6 +44,7 @@ const COLORS: Record<DiscordAlertType | "emerald", number> = {
   queue: 0xd97706, // âmbar (fila)
   rechamado: 0x7c3aed, // roxo (rechamado em linha)
   rechamado_action: 0x059669, // esmeralda (tratativa control desk -> diretoria)
+  rechamado_returned: 0xe11d48, // crimson (cliente retornou apos tratativa)
   pause_overrun: 0xe11d48, // rosa-crimson (estouro de pausa)
   pause_audit: 0x059669, // verde Sonserina
   shift_late: 0xeab308, // âmbar-ouro (atraso na entrada)
@@ -3046,6 +3047,7 @@ const TRATATIVA_STATUS_META: Record<
   { emoji: string; label: string; color: number }
 > = {
   resolvido: { emoji: "✅", label: "Resolvido", color: 0x059669 },
+  em_acompanhamento: { emoji: "👀", label: "Em Acompanhamento", color: 0x0891b2 },
   escalonado: { emoji: "🚀", label: "Escalonado N2 / Dev", color: 0x7c3aed },
   em_andamento: { emoji: "🛠️", label: "Em Andamento", color: 0x0284c7 },
   aguardando_cliente: {
@@ -3295,6 +3297,244 @@ export async function sendRechamadoActionToDiscord(
   };
 }
 
+function normalizePersonMatchKey(raw: string | null | undefined): string {
+  return String(raw || "")
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9]/g, "")
+    .trim();
+}
+
+export async function sendRechamadoReturnedToDiscord(
+  supabase: SupabaseClient,
+  params: {
+    tratativa: RechamadoTratativa;
+    newEntriesCount: number;
+    newCallsToday?: number;
+    newTicketsToday?: number;
+    currentHandler?: string | null;
+    isLiveNow?: boolean;
+    latestReason?: string | null;
+    channels?: string[];
+  }
+): Promise<{ sent: boolean; targetName: string | null; redirected: boolean; error: string | null }> {
+  const { tratativa, newEntriesCount, isLiveNow, latestReason, currentHandler } = params;
+  const cfg = await loadDiscordConfig(supabase);
+  if (!cfg.botToken) {
+    return {
+      sent: false,
+      targetName: null,
+      redirected: false,
+      error: "Bot Token do Lord Voldemort não configurado.",
+    };
+  }
+
+  const respKey = normalizePersonMatchKey(tratativa.responsibleName);
+  const respFirst = normalizePersonMatchKey(
+    (tratativa.responsibleName || "").split(/\s+/)[0]
+  );
+
+  const matchName = (candidate: string | null | undefined): boolean => {
+    const ck = normalizePersonMatchKey(candidate);
+    if (!ck) return false;
+    if (ck === respKey) return true;
+    const cf = normalizePersonMatchKey(String(candidate || "").split(/\s+/)[0]);
+    return Boolean(respFirst && (cf === respFirst || ck.includes(respFirst) || respKey.includes(ck)));
+  };
+
+  // 1) Procura em managerDiscordIds (Jannekeli, Zenaide, Fernanda, Yuri, Diniz)
+  let targetUserId = "";
+  let targetName = tratativa.responsibleName || "Control Desk";
+  let redirected = false;
+
+  const fromManagers = cfg.managerDiscordIds.find(
+    (m) => isValidSnowflake(m.discordUserId) && matchName(m.name)
+  );
+  if (fromManagers) {
+    targetUserId = fromManagers.discordUserId.trim();
+    targetName = fromManagers.name || targetName;
+  }
+
+  // 2) Procura em rechamadoActionRecipients
+  if (!targetUserId) {
+    const fromRecipients = cfg.rechamadoActionRecipients.find(
+      (r) => isValidSnowflake(r.discordUserId) && matchName(r.name)
+    );
+    if (fromRecipients) {
+      targetUserId = fromRecipients.discordUserId.trim();
+      targetName = fromRecipients.name || targetName;
+    }
+  }
+
+  // 3) Procura em discord_operator_links
+  if (!targetUserId) {
+    const linksMap = await loadOperatorLinksMap(supabase);
+    const fromLink = matchDiscordOperatorLink(tratativa.responsibleName, linksMap);
+    if (fromLink && isValidSnowflake(fromLink.discordUserId)) {
+      targetUserId = fromLink.discordUserId.trim();
+      targetName = fromLink.operatorName || targetName;
+    }
+  }
+
+  // 4) Fallback para primeiro gestor válido (ex.: Yuri) avisando explicitamente
+  if (!targetUserId) {
+    const fallback = cfg.managerDiscordIds.find((m) =>
+      isValidSnowflake(m.discordUserId)
+    );
+    if (fallback) {
+      targetUserId = fallback.discordUserId.trim();
+      targetName = fallback.name || "Gestor";
+      redirected = true;
+    }
+  }
+
+  if (!targetUserId) {
+    return {
+      sent: false,
+      targetName: null,
+      redirected: false,
+      error: `Nenhum Discord User ID válido encontrado para ${tratativa.responsibleName}.`,
+    };
+  }
+
+  const dedupKey = `rechamado_returned:${tratativa.snapshotDate}:${tratativa.clientKey}:${newEntriesCount}`;
+  const existingLog = await supabase
+    .from("discord_alert_log")
+    .select("id")
+    .eq("dedup_key", dedupKey)
+    .maybeSingle();
+  if (existingLog.data) {
+    return { sent: false, targetName, redirected, error: null };
+  }
+
+  const clock = getBrtClockInfo();
+  const prevCount = Math.max(
+    tratativa.baselineEntriesCount || 0,
+    tratativa.entriesCount || 0
+  );
+  const resolvedTime = tratativa.resolvedAt
+    ? new Date(tratativa.resolvedAt).toLocaleTimeString("pt-BR", {
+        timeZone: "America/Sao_Paulo",
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: false,
+      })
+    : "—";
+  const prevMeta =
+    TRATATIVA_STATUS_META[tratativa.status] || TRATATIVA_STATUS_META.resolvido;
+  const channelsStr =
+    params.channels && params.channels.length > 0
+      ? Array.from(new Set(params.channels.map(formatChannelLabelPt))).join(" + ")
+      : "—";
+
+  const rawTitle = `🚨 CLIENTE RETORNOU APÓS TRATATIVA — ${tratativa.clientName}`;
+  const title = rawTitle.length > 250 ? `${rawTitle.slice(0, 247)}...` : rawTitle;
+
+  const descLines = [
+    isLiveNow
+      ? `🔴 **EM ATENDIMENTO AGORA** com **${currentHandler || "—"}**!`
+      : `Novo contato registrado hoje após sua tratativa anterior.`,
+    redirected
+      ? `⚠️ *Discord ID de **${tratativa.responsibleName}** ainda não cadastrado — alerta redirecionado para você.*`
+      : "",
+  ].filter(Boolean);
+
+  const embed: DiscordEmbed = {
+    title,
+    description: descLines.join("\n"),
+    color: COLORS.rechamado_returned,
+    fields: [
+      {
+        name: "Contatos Hoje",
+        value: `**${prevCount}× → ${newEntriesCount}×**`,
+        inline: true,
+      },
+      {
+        name: "Tratado por",
+        value: `**${tratativa.responsibleName}** (${resolvedTime})`,
+        inline: true,
+      },
+      {
+        name: "Status Anterior",
+        value: `${prevMeta.emoji} ${prevMeta.label}`,
+        inline: true,
+      },
+      {
+        name: "Canal / Atendente Atual",
+        value: `${channelsStr} · **${currentHandler || "—"}**`,
+        inline: false,
+      },
+      {
+        name: "Motivo do Retorno",
+        value: (latestReason || tratativa.primaryReason || "Não informado").slice(0, 400),
+        inline: false,
+      },
+      {
+        name: "Sua Ação Anterior",
+        value: (tratativa.actionTaken || "—").slice(0, 500),
+        inline: false,
+      },
+    ],
+    footer: {
+      text: `Lord Voldemort · Alerta de Retorno Control Desk · ${clock.timeHHMM} BRT 🐍`,
+    },
+    timestamp: new Date().toISOString(),
+  };
+
+  const buttons: Array<{ type: 1; components: DiscordButton[] }> = [
+    {
+      type: 1,
+      components: [
+        { type: 2, style: 5, label: "📺 TV ao Vivo", url: WORKDESK_TV_PUBLIC_URL },
+        { type: 2, style: 5, label: "🗺️ Abrir Rechamados", url: MAPA_DO_MAROTO_URL },
+      ],
+    },
+  ];
+
+  const dm = await openDiscordDmChannel(cfg.botToken, targetUserId);
+  if (!dm.ok || !dm.channelId) {
+    const errMsg = dm.error || "Erro ao abrir DM";
+    await supabase.from("discord_alert_log").insert({
+      snapshot_date: tratativa.snapshotDate,
+      dedup_key: dedupKey,
+      alert_type: "rechamado_returned",
+      severity: "critical",
+      title,
+      summary: `${tratativa.clientName} retornou (${prevCount}x -> ${newEntriesCount}x) apos tratativa de ${tratativa.responsibleName}.`,
+      operator_name: tratativa.responsibleName,
+      client_name: tratativa.clientName,
+      status: "failed",
+      error_message: errMsg.slice(0, 300),
+    });
+    return { sent: false, targetName, redirected, error: errMsg };
+  }
+
+  const sendRes = await postToDiscordBotChannel({
+    botToken: cfg.botToken,
+    targetChannelId: dm.channelId,
+    embed,
+    buttons,
+  });
+
+  await supabase.from("discord_alert_log").insert({
+    snapshot_date: tratativa.snapshotDate,
+    dedup_key: dedupKey,
+    alert_type: "rechamado_returned",
+    severity: "critical",
+    title,
+    summary: `${tratativa.clientName} retornou (${prevCount}x -> ${newEntriesCount}x) apos tratativa de ${tratativa.responsibleName}.`,
+    operator_name: tratativa.responsibleName,
+    client_name: tratativa.clientName,
+    channel_id: dm.channelId,
+    discord_message_id: sendRes.messageId,
+    status: sendRes.ok ? "sent" : "failed",
+    error_message: sendRes.error,
+  });
+
+  return { sent: sendRes.ok, targetName, redirected, error: sendRes.error };
+}
+
 export async function sendRechamadoActionTestToDiscord(
   supabase: SupabaseClient,
   triggeredByName: string
@@ -3325,6 +3565,16 @@ export async function sendRechamadoActionTestToDiscord(
     discordNotifiedAt: null,
     discordNotifiedTargets: [],
     discordLastError: null,
+    baselineEntriesCount: 3,
+    baselineTvCalls: 2,
+    baselineTvTickets: 1,
+    baselineLastOcId: null,
+    resolvedAt: new Date().toISOString(),
+    returnedAfterResolved: false,
+    returnedDetectedAt: null,
+    returnedEntriesCount: null,
+    returnAlertNotifiedAt: null,
+    returnAlertLastCount: 3,
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   };

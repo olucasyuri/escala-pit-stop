@@ -53,6 +53,9 @@ interface RawTratativaRow {
   resolution_note: string | null;
   discord_notified_at: string | null;
   discord_notified_targets: unknown;
+  baseline_entries_count?: number | null;
+  returned_after_resolved?: boolean | null;
+  returned_entries_count?: number | null;
   updated_at: string;
 }
 
@@ -108,6 +111,8 @@ function statusMeta(st: string): { label: string; bg: string; fg: string } {
   switch (st as RechamadoTratativaStatus) {
     case "resolvido":
       return { label: "Resolvido", bg: C_EMERALD_BG, fg: C_EMERALD_TXT };
+    case "em_acompanhamento":
+      return { label: "Em Acompanhamento", bg: "FFE0F7FA", fg: "FF0E7490" };
     case "escalonado":
       return { label: "Escalonado N2 / Dev", bg: C_PURPLE_BG, fg: C_PURPLE_TXT };
     case "em_andamento":
@@ -255,6 +260,9 @@ export async function POST(request: NextRequest) {
 
     const statusCount = {
       resolvido: treatedList.filter((x) => x.tr.status === "resolvido").length,
+      em_acompanhamento: treatedList.filter(
+        (x) => x.tr.status === "em_acompanhamento"
+      ).length,
       em_andamento: treatedList.filter((x) => x.tr.status === "em_andamento")
         .length,
       escalonado: treatedList.filter((x) => x.tr.status === "escalonado").length,
@@ -262,6 +270,8 @@ export async function POST(request: NextRequest) {
         (x) => x.tr.status === "aguardando_cliente"
       ).length,
       pendente: treatedList.filter((x) => x.tr.status === "pendente").length,
+      returned: treatedList.filter((x) => Boolean(x.tr.returned_after_resolved))
+        .length,
       discordSent: treatedList.filter((x) => Boolean(x.tr.discord_notified_at))
         .length,
     };
@@ -271,6 +281,7 @@ export async function POST(request: NextRequest) {
       name: string;
       total: number;
       resolvido: number;
+      em_acompanhamento: number;
       em_andamento: number;
       escalonado: number;
       aguardando_cliente: number;
@@ -286,6 +297,7 @@ export async function POST(request: NextRequest) {
           name: rawName.trim(),
           total: 0,
           resolvido: 0,
+          em_acompanhamento: 0,
           em_andamento: 0,
           escalonado: 0,
           aguardando_cliente: 0,
@@ -302,6 +314,7 @@ export async function POST(request: NextRequest) {
       b.total += 1;
       const st = item.tr.status as RechamadoTratativaStatus;
       if (st === "resolvido") b.resolvido += 1;
+      else if (st === "em_acompanhamento") b.em_acompanhamento += 1;
       else if (st === "em_andamento") b.em_andamento += 1;
       else if (st === "escalonado") b.escalonado += 1;
       else if (st === "aguardando_cliente") b.aguardando_cliente += 1;
@@ -363,8 +376,8 @@ export async function POST(request: NextRequest) {
       ["Faltam Tratar", totalPending, totalPending > 0 ? C_AMBER_BG : C_EMERALD_BG, totalPending > 0 ? C_AMBER_TXT : C_EMERALD_TXT],
       ["Cobertura", `${coveragePct}%`, coveragePct >= 100 ? C_EMERALD_BG : C_SKY_BG, coveragePct >= 100 ? C_EMERALD_TXT : C_SKY_TXT],
       ["Resolvidos", statusCount.resolvido, C_EMERALD_BG, C_EMERALD_TXT],
-      ["Em Andamento", statusCount.em_andamento, C_SKY_BG, C_SKY_TXT],
-      ["Escalonados N2", statusCount.escalonado, C_PURPLE_BG, C_PURPLE_TXT],
+      ["Acompanhamento", statusCount.em_acompanhamento, "FFE0F7FA", "FF0E7490"],
+      ["Retornaram!", statusCount.returned, statusCount.returned > 0 ? C_ROSE_BG : C_ZEBRA, statusCount.returned > 0 ? C_ROSE_TXT : C_NAVY],
       ["Enviados no Discord", statusCount.discordSent, C_ZEBRA, C_NAVY],
     ];
 
@@ -398,11 +411,11 @@ export async function POST(request: NextRequest) {
       "Responsável",
       "Total Tratadas",
       "Resolvidos",
+      "Acompanh.",
       "Em Andamento",
       "Escalonado N2",
-      "Aguardando Cliente",
+      "Aguardando",
       "Enviadas Discord",
-      "% das Tratativas",
     ];
     const rkHeaderRow = ws1.getRow(9);
     rkHeaderRow.height = 24;
@@ -420,17 +433,15 @@ export async function POST(request: NextRequest) {
       const row = ws1.getRow(rr);
       row.height = 22;
       const bg = idx % 2 === 0 ? C_WHITE : C_ZEBRA;
-      const sharePct =
-        totalTreated > 0 ? Math.round((item.total / totalTreated) * 100) : 0;
       const vals = [
         item.name,
         item.total,
         item.resolvido,
+        item.em_acompanhamento,
         item.em_andamento,
         item.escalonado,
         item.aguardando_cliente,
         item.discordSent,
-        `${sharePct}%`,
       ];
       vals.forEach((v, i) => {
         const c = row.getCell(i + 1);
@@ -455,11 +466,11 @@ export async function POST(request: NextRequest) {
       "TOTAL TRATADO",
       totalTreated,
       statusCount.resolvido,
+      statusCount.em_acompanhamento,
       statusCount.em_andamento,
       statusCount.escalonado,
       statusCount.aguardando_cliente,
       statusCount.discordSent,
-      totalTreated > 0 ? "100%" : "0%",
     ].forEach((v, i) => {
       const c = totRow.getCell(i + 1);
       c.value = v;
@@ -478,7 +489,7 @@ export async function POST(request: NextRequest) {
       views: [{ state: "frozen", ySplit: 4 }],
     });
 
-    ws2.mergeCells("A1:Q1");
+    ws2.mergeCells("A1:R1");
     const t2 = ws2.getCell("A1");
     t2.value = `CLIENTES TRATADOS PELO CONTROL DESK — ${fmtBrDate(dateIso)} (${totalTreated} registro(s))`;
     t2.font = { name: "Calibri", size: 14, bold: true, color: { argb: C_WHITE } };
@@ -486,9 +497,9 @@ export async function POST(request: NextRequest) {
     t2.alignment = { horizontal: "left", vertical: "middle", indent: 1 };
     ws2.getRow(1).height = 28;
 
-    ws2.mergeCells("A2:Q2");
+    ws2.mergeCells("A2:R2");
     const s2 = ws2.getCell("A2");
-    s2.value = `Resolvidos: ${statusCount.resolvido}  ·  Em Andamento: ${statusCount.em_andamento}  ·  Escalonados N2: ${statusCount.escalonado}  ·  Aguardando Cliente: ${statusCount.aguardando_cliente}  ·  Enviados no Discord: ${statusCount.discordSent}`;
+    s2.value = `Resolvidos: ${statusCount.resolvido}  ·  Em Acompanhamento: ${statusCount.em_acompanhamento}  ·  Retornaram no Dia: ${statusCount.returned}  ·  Em Andamento: ${statusCount.em_andamento}  ·  Escalonados N2: ${statusCount.escalonado}`;
     s2.font = { name: "Calibri", size: 10, italic: true, color: { argb: C_EMERALD_TXT } };
     s2.fill = solidFill(C_EMERALD_BG);
     s2.alignment = { horizontal: "left", vertical: "middle", indent: 1 };
@@ -507,6 +518,7 @@ export async function POST(request: NextRequest) {
       "Atendente",
       "Motivo do Rechamado",
       "Status",
+      "Retornou no Dia?",
       "Quem Tratou (Control Desk)",
       "Tags de Ação",
       "Ação Tomada",
@@ -527,7 +539,7 @@ export async function POST(request: NextRequest) {
     });
 
     if (treatedList.length === 0) {
-      ws2.mergeCells("A5:Q5");
+      ws2.mergeCells("A5:R5");
       const empty = ws2.getCell("A5");
       empty.value = "Nenhuma tratativa registrada ainda nesta data.";
       empty.font = { name: "Calibri", size: 11, italic: true, color: { argb: "FF64748B" } };
@@ -542,6 +554,10 @@ export async function POST(request: NextRequest) {
         const channels = toStringList(tr.channels).map(channelPt).join(" + ");
         const tags = toStringList(tr.action_tags).join(", ");
         const discordTargets = toStringList(tr.discord_notified_targets).join(", ");
+        const returned = Boolean(tr.returned_after_resolved);
+        const returnedTxt = returned
+          ? `SIM (${Math.max(Number(tr.baseline_entries_count ?? 0), Number(tr.entries_count ?? 0))}× → ${Number(tr.returned_entries_count ?? tr.entries_count ?? 0)}×)`
+          : "Não";
 
         const vals = [
           tr.client_name,
@@ -554,6 +570,7 @@ export async function POST(request: NextRequest) {
           tr.current_handler || radar?.currentHandler || "",
           tr.primary_reason || radar?.primaryReason || "",
           st.label,
+          returnedTxt,
           tr.responsible_name,
           tags,
           tr.action_taken,
@@ -566,14 +583,27 @@ export async function POST(request: NextRequest) {
           const c = row.getCell(ci + 1);
           c.value = v;
           const isStatus = ci === 9;
-          const isCenter = [1, 3, 4, 5, 14, 15].includes(ci);
+          const isReturnedCol = ci === 10;
+          const isCenter = [1, 3, 4, 5, 10, 15, 16].includes(ci);
           c.font = {
             name: "Calibri",
             size: 10,
-            bold: ci === 0 || ci === 10 || isStatus,
-            color: { argb: isStatus ? st.fg : C_NAVY },
+            bold: ci === 0 || ci === 11 || isStatus || (isReturnedCol && returned),
+            color: {
+              argb: isStatus
+                ? st.fg
+                : isReturnedCol && returned
+                  ? C_ROSE_TXT
+                  : C_NAVY,
+            },
           };
-          c.fill = solidFill(isStatus ? st.bg : bg);
+          c.fill = solidFill(
+            isStatus
+              ? st.bg
+              : isReturnedCol && returned
+                ? C_ROSE_BG
+                : bg
+          );
           c.alignment = {
             horizontal: isCenter || isStatus ? "center" : "left",
             vertical: "middle",
@@ -587,9 +617,9 @@ export async function POST(request: NextRequest) {
 
     ws2.autoFilter = {
       from: { row: 4, column: 1 },
-      to: { row: Math.max(4, 4 + treatedList.length), column: 17 },
+      to: { row: Math.max(4, 4 + treatedList.length), column: 18 },
     };
-    [30, 10, 18, 10, 9, 11, 20, 18, 32, 18, 22, 26, 40, 28, 16, 16, 22].forEach(
+    [30, 10, 18, 10, 9, 11, 20, 18, 32, 18, 16, 22, 26, 40, 28, 16, 16, 22].forEach(
       (w, idx) => {
         ws2.getColumn(idx + 1).width = w;
       }

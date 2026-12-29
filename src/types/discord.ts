@@ -14,6 +14,7 @@ export type DiscordAlertType =
   | "queue"
   | "rechamado"
   | "rechamado_action"
+  | "rechamado_returned"
   | "pause_overrun"
   | "pause_audit"
   | "shift_late"

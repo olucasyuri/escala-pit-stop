@@ -2,6 +2,7 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import { getSaoPauloTodayIso, shiftIsoDate } from "@/lib/rhidClient";
 import { loadSofthubsConfig, querySofthubs } from "@/lib/softhubsClient";
 import { fetchWorkdeskLiveSnapshot } from "@/lib/workdeskTv";
+import { checkSameDayReturnsFromReport } from "@/lib/rechamadoReturnWatcher";
 import type { WorkdeskRequester } from "@/types/workdesk";
 import type {
   RechamadoChannel,
@@ -753,6 +754,12 @@ export async function buildSameDayRechamadosReport(
     enriched,
     warning,
   };
+
+  if (enriched && dateIso === todayIso && clients.length > 0) {
+    void checkSameDayReturnsFromReport(supabase, dateIso, clients).catch(
+      () => {}
+    );
+  }
 
   if (enriched && !warning) {
     reportCache.set(cacheKey, {

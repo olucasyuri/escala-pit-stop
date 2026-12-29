@@ -5,6 +5,7 @@ import { createNoStoreSupabaseClient } from "@/lib/supabase";
 import { getSaoPauloTodayIso } from "@/lib/rhidClient";
 import {
   loadDiscordConfig,
+  normalizeDiscordManagerList,
   normalizeRechamadoActionRecipients,
   sendRechamadoActionTestToDiscord,
   sendRechamadoActionToDiscord,
@@ -47,12 +48,23 @@ interface RawTratativaRow {
   discord_notified_at: string | null;
   discord_notified_targets: unknown;
   discord_last_error: string | null;
+  baseline_entries_count?: number | null;
+  baseline_tv_calls?: number | null;
+  baseline_tv_tickets?: number | null;
+  baseline_last_oc_id?: number | null;
+  resolved_at?: string | null;
+  returned_after_resolved?: boolean | null;
+  returned_detected_at?: string | null;
+  returned_entries_count?: number | null;
+  return_alert_notified_at?: string | null;
+  return_alert_last_count?: number | null;
   created_at: string;
   updated_at: string;
 }
 
 const VALID_STATUSES = new Set<RechamadoTratativaStatus>([
   "pendente",
+  "em_acompanhamento",
   "em_andamento",
   "escalonado",
   "aguardando_cliente",
@@ -133,6 +145,29 @@ function mapRow(row: RawTratativaRow): RechamadoTratativa {
     discordNotifiedAt: row.discord_notified_at,
     discordNotifiedTargets: normalizeStringArray(row.discord_notified_targets),
     discordLastError: row.discord_last_error,
+    baselineEntriesCount: Number(
+      row.baseline_entries_count ?? row.entries_count ?? 0
+    ),
+    baselineTvCalls: Number(row.baseline_tv_calls ?? row.tv_calls_today ?? 0),
+    baselineTvTickets: Number(
+      row.baseline_tv_tickets ?? row.tv_tickets_today ?? 0
+    ),
+    baselineLastOcId:
+      row.baseline_last_oc_id !== null && row.baseline_last_oc_id !== undefined
+        ? Number(row.baseline_last_oc_id)
+        : null,
+    resolvedAt: row.resolved_at ?? null,
+    returnedAfterResolved: Boolean(row.returned_after_resolved),
+    returnedDetectedAt: row.returned_detected_at ?? null,
+    returnedEntriesCount:
+      row.returned_entries_count !== null &&
+      row.returned_entries_count !== undefined
+        ? Number(row.returned_entries_count)
+        : null,
+    returnAlertNotifiedAt: row.return_alert_notified_at ?? null,
+    returnAlertLastCount: Number(
+      row.return_alert_last_count ?? row.entries_count ?? 0
+    ),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -202,6 +237,10 @@ export async function GET(request: NextRequest) {
       tratativas: ((rowsRes.data || []) as RawTratativaRow[]).map(mapRow),
       locks: ((locksRes.data || []) as RawLockRow[]).map(mapLockRow),
       discordRecipients: cfg.rechamadoActionRecipients,
+      controlDeskDiscordIds: cfg.managerDiscordIds.map((m) => ({
+        name: m.name,
+        discordUserId: m.discordUserId || "",
+      })),
       discordChannelId: cfg.rechamadoActionChannelId,
       hasBotToken: Boolean(cfg.botToken),
     };
@@ -255,6 +294,7 @@ export async function POST(request: NextRequest) {
       actionTags?: string[];
       actionTaken?: string;
       resolutionNote?: string | null;
+      lastOcId?: number | null;
       notifyDiscord?: boolean;
     };
 
@@ -357,7 +397,9 @@ export async function POST(request: NextRequest) {
 
     const dayTratativasRes = await supabase
       .from("rechamado_tratativas")
-      .select("id, client_key, client_name, created_by, discord_notified_at, discord_notified_targets")
+      .select(
+        "id, client_key, client_name, created_by, baseline_last_oc_id, discord_notified_at, discord_notified_targets"
+      )
       .eq("snapshot_date", snapshotDate);
 
     const dayTratativas = (dayTratativasRes.data || []) as Array<{
@@ -365,6 +407,7 @@ export async function POST(request: NextRequest) {
       client_key: string;
       client_name: string;
       created_by: string;
+      baseline_last_oc_id: number | null;
       discord_notified_at: string | null;
       discord_notified_targets: unknown;
     }>;
@@ -391,6 +434,17 @@ export async function POST(request: NextRequest) {
     const nowIso = new Date().toISOString();
     const responsibleName =
       String(body.responsibleName || "").trim() || user.displayName;
+    const normalizedStatus = normalizeStatus(body.status);
+    const entriesCount = Math.max(1, Number(body.entriesCount ?? 2));
+    const tvCallsToday = Math.max(0, Number(body.tvCallsToday ?? 0));
+    const tvTicketsToday = Math.max(0, Number(body.tvTicketsToday ?? 0));
+    const nextLastOcId =
+      body.lastOcId !== undefined &&
+      body.lastOcId !== null &&
+      Number.isFinite(Number(body.lastOcId)) &&
+      Number(body.lastOcId) > 0
+        ? Math.round(Number(body.lastOcId))
+        : existing?.baseline_last_oc_id ?? null;
 
     const upsertPayload = {
       snapshot_date: snapshotDate,
@@ -398,9 +452,9 @@ export async function POST(request: NextRequest) {
       client_id: body.clientId ? String(body.clientId).trim() : null,
       client_name: clientName,
       city_uf: body.cityUf ? String(body.cityUf).trim() : null,
-      entries_count: Math.max(1, Number(body.entriesCount ?? 2)),
-      tv_calls_today: Math.max(0, Number(body.tvCallsToday ?? 0)),
-      tv_tickets_today: Math.max(0, Number(body.tvTicketsToday ?? 0)),
+      entries_count: entriesCount,
+      tv_calls_today: tvCallsToday,
+      tv_tickets_today: tvTicketsToday,
       channels: normalizeChannels(body.channels),
       current_handler: body.currentHandler
         ? String(body.currentHandler).trim()
@@ -411,13 +465,22 @@ export async function POST(request: NextRequest) {
       problem_summary: body.problemSummary
         ? String(body.problemSummary).trim()
         : null,
-      status: normalizeStatus(body.status),
+      status: normalizedStatus,
       responsible_name: responsibleName,
       action_tags: normalizeStringArray(body.actionTags),
       action_taken: actionTaken,
       resolution_note: body.resolutionNote
         ? String(body.resolutionNote).trim()
         : null,
+      baseline_entries_count: entriesCount,
+      baseline_tv_calls: tvCallsToday,
+      baseline_tv_tickets: tvTicketsToday,
+      baseline_last_oc_id: nextLastOcId,
+      resolved_at: normalizedStatus === "em_acompanhamento" ? null : nowIso,
+      returned_after_resolved: false,
+      returned_detected_at: null,
+      returned_entries_count: null,
+      return_alert_last_count: entriesCount,
       created_by: existing?.created_by || user.displayName,
       updated_by: user.displayName,
       updated_at: nowIso,
@@ -540,18 +603,55 @@ export async function PATCH(request: NextRequest) {
   try {
     const body = (await request.json()) as {
       discordRecipients?: unknown;
+      controlDeskDiscordIds?: Array<{ name?: string; discordUserId?: string }>;
       discordChannelId?: string;
     };
     const recipients = normalizeRechamadoActionRecipients(body.discordRecipients);
     const channelId = (body.discordChannelId || "").trim() || null;
 
+    const updateObj: Record<string, unknown> = {
+      rechamado_action_recipients: recipients,
+      rechamado_action_channel_id: channelId,
+      updated_at: new Date().toISOString(),
+    };
+
+    let nextControlDeskIds: Array<{ name: string; discordUserId: string }> | undefined;
+    if (Array.isArray(body.controlDeskDiscordIds)) {
+      const cfgRes = await supabase
+        .from("discord_bot_config")
+        .select("manager_discord_ids")
+        .eq("id", "default")
+        .maybeSingle();
+      const existingManagers = normalizeDiscordManagerList(
+        (cfgRes.data as { manager_discord_ids?: unknown } | null)
+          ?.manager_discord_ids
+      );
+      const merged = [...existingManagers];
+      for (const item of body.controlDeskDiscordIds) {
+        const nm = String(item?.name || "").trim();
+        const uid = String(item?.discordUserId || "").trim();
+        if (!nm) continue;
+        const idx = merged.findIndex(
+          (m) =>
+            normalizeClientMatchKey(m.name) === normalizeClientMatchKey(nm)
+        );
+        if (idx >= 0) {
+          // Preserva intacto o array `alerts` de cada gestor!
+          merged[idx] = { ...merged[idx], discordUserId: uid };
+        } else {
+          merged.push({ name: nm, discordUserId: uid, alerts: [] });
+        }
+      }
+      updateObj.manager_discord_ids = merged;
+      nextControlDeskIds = merged.map((m) => ({
+        name: m.name,
+        discordUserId: m.discordUserId || "",
+      }));
+    }
+
     const upRes = await supabase
       .from("discord_bot_config")
-      .update({
-        rechamado_action_recipients: recipients,
-        rechamado_action_channel_id: channelId,
-        updated_at: new Date().toISOString(),
-      })
+      .update(updateObj)
       .eq("id", "default");
 
     if (upRes.error) {
@@ -561,6 +661,7 @@ export async function PATCH(request: NextRequest) {
     return NextResponse.json({
       ok: true,
       discordRecipients: recipients,
+      controlDeskDiscordIds: nextControlDeskIds,
       discordChannelId: channelId || "",
     });
   } catch (err) {
