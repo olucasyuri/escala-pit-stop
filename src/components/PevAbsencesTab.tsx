@@ -71,7 +71,8 @@ function fmtBr(iso: string): string {
 
 export function PevAbsencesTab({ onToast }: PevAbsencesTabProps) {
   const todayIso = useMemo(() => getTodayIso(), []);
-  const [monthFilter, setMonthFilter] = useState(todayIso.slice(0, 7));
+  const [dispatchMonth, setDispatchMonth] = useState(todayIso.slice(0, 7));
+  const [monthFilter, setMonthFilter] = useState("");
   const [regionFilter, setRegionFilter] = useState("all");
   const [typeFilter, setTypeFilter] = useState("all");
   const [absences, setAbsences] = useState<PevAbsence[]>([]);
@@ -193,7 +194,7 @@ export function PevAbsencesTab({ onToast }: PevAbsencesTabProps) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(
           kind === "vacations"
-            ? { action: "notify_vacations_month", monthIso: monthFilter }
+            ? { action: "notify_vacations_month", monthIso: dispatchMonth }
             : { action: "notify_today_absences", dateIso: todayIso }
         ),
       });
@@ -224,32 +225,39 @@ export function PevAbsencesTab({ onToast }: PevAbsencesTabProps) {
   );
 
   const monthVacations = useMemo(() => {
-    const startMonth = `${monthFilter}-01`;
-    const [y, m] = monthFilter.split("-").map(Number);
+    const startMonth = `${dispatchMonth}-01`;
+    const [y, m] = dispatchMonth.split("-").map(Number);
     const lastDay = new Date(Date.UTC(y, m, 0)).getUTCDate();
-    const endMonth = `${monthFilter}-${String(lastDay).padStart(2, "0")}`;
-    return absences.filter(
-      (a) =>
-        a.type === "ferias" &&
-        a.startDate <= endMonth &&
-        a.endDate >= startMonth
-    );
-  }, [absences, monthFilter]);
+    const endMonth = `${dispatchMonth}-${String(lastDay).padStart(2, "0")}`;
+    return absences
+      .filter(
+        (a) =>
+          a.type === "ferias" &&
+          a.startDate <= endMonth &&
+          a.endDate >= startMonth
+      )
+      .sort((a, b) => a.startDate.localeCompare(b.startDate));
+  }, [absences, dispatchMonth]);
 
   const filtered = useMemo(
     () =>
-      absences.filter((a) => {
-        if (regionFilter !== "all" && a.region !== regionFilter) return false;
-        if (typeFilter !== "all" && a.type !== typeFilter) return false;
-        if (monthFilter) {
-          const startMonth = `${monthFilter}-01`;
-          const [y, m] = monthFilter.split("-").map(Number);
-          const lastDay = new Date(Date.UTC(y, m, 0)).getUTCDate();
-          const endMonth = `${monthFilter}-${String(lastDay).padStart(2, "0")}`;
-          if (a.startDate > endMonth || a.endDate < startMonth) return false;
-        }
-        return true;
-      }),
+      absences
+        .filter((a) => {
+          if (regionFilter !== "all" && a.region !== regionFilter) return false;
+          if (typeFilter !== "all" && a.type !== typeFilter) return false;
+          if (monthFilter) {
+            const startMonth = `${monthFilter}-01`;
+            const [y, m] = monthFilter.split("-").map(Number);
+            const lastDay = new Date(Date.UTC(y, m, 0)).getUTCDate();
+            const endMonth = `${monthFilter}-${String(lastDay).padStart(2, "0")}`;
+            if (a.startDate > endMonth || a.endDate < startMonth) return false;
+          }
+          return true;
+        })
+        .sort((a, b) => {
+          const cmp = a.startDate.localeCompare(b.startDate);
+          return cmp !== 0 ? cmp : a.memberName.localeCompare(b.memberName, "pt-BR");
+        }),
     [absences, regionFilter, typeFilter, monthFilter]
   );
 
@@ -313,9 +321,17 @@ export function PevAbsencesTab({ onToast }: PevAbsencesTabProps) {
       {/* Destaques: Férias do mês & Ausentes hoje */}
       <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
         <section className="rounded-2xl border border-sky-200 bg-sky-50/60 p-4 shadow-sm">
-          <h3 className="text-xs font-extrabold uppercase tracking-wider text-sky-900">
-            🏖️ Férias em {monthFilter.split("-").reverse().join("/")} (Disparo do Dia 1º) — {monthVacations.length}
-          </h3>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-xs font-extrabold uppercase tracking-wider text-sky-900">
+              🏖️ Férias em {dispatchMonth.split("-").reverse().join("/")} (Disparo do Dia 1º) — {monthVacations.length}
+            </h3>
+            <input
+              type="month"
+              value={dispatchMonth}
+              onChange={(e) => setDispatchMonth(e.target.value || todayIso.slice(0, 7))}
+              className="rounded-lg border border-sky-300 bg-white px-2 py-0.5 font-mono text-[11px] font-bold text-sky-900 focus:outline-none"
+            />
+          </div>
           {monthVacations.length === 0 ? (
             <p className="mt-2 text-xs text-slate-500">
               Nenhum colaborador PEV com férias cadastradas neste mês.
@@ -502,7 +518,21 @@ export function PevAbsencesTab({ onToast }: PevAbsencesTabProps) {
                 onChange={(e) => setMonthFilter(e.target.value)}
                 className="font-mono text-[11px] font-bold focus:outline-none"
               />
+              {monthFilter && (
+                <button
+                  type="button"
+                  onClick={() => setMonthFilter("")}
+                  className="ml-1 rounded bg-slate-200 px-1.5 py-0.5 text-[10px] font-bold text-slate-700 hover:bg-slate-300"
+                >
+                  Todos
+                </button>
+              )}
             </div>
+            {!monthFilter && (
+              <span className="rounded-full bg-slate-100 px-2 py-1 text-[10px] font-bold text-slate-600">
+                Todos os meses
+              </span>
+            )}
             <select
               value={regionFilter}
               onChange={(e) => setRegionFilter(e.target.value)}
