@@ -19,6 +19,7 @@ import {
   KeyRound,
   Loader2,
   LogOut,
+  MapPin,
   Megaphone,
   Menu,
   MessageSquare,
@@ -65,6 +66,9 @@ import { SofthubsAgendaTab } from "@/components/SofthubsAgendaTab";
 import { RechamadosMonitorTab } from "@/components/RechamadosMonitorTab";
 import { PauseAuditTab } from "@/components/PauseAuditTab";
 import { DiscordBotTab } from "@/components/DiscordBotTab";
+import { PevAgendaTab } from "@/components/PevAgendaTab";
+import { PevAbsencesTab } from "@/components/PevAbsencesTab";
+import { PevRhidTab } from "@/components/PevRhidTab";
 import { UserManagementTab } from "@/components/UserManagementTab";
 import { HOGWARTS_HOUSES, type AuthUser } from "@/lib/hogwartsTheme";
 import {
@@ -198,6 +202,18 @@ const SECTION_META: Record<
   discord_bot: {
     title: "Central de Disparos — Discord (Lord Voldemort)",
     subtitle: "Controle unificado de todos os disparos, destinatários, diagnósticos de DM e regras do bot",
+  },
+  pev_agenda: {
+    title: "PEV — Regiões — Agenda & Produção",
+    subtitle: "Remoto (Interno) × Presencial (Externa) e Horário Marcado nas 7 regiões (separado da Matriz)",
+  },
+  pev_absences: {
+    title: "PEV — Regiões — Férias, Folgas & Faltas",
+    subtitle: "Ausências exclusivas do PEV com disparo automático ao Control Desk no dia 1º e no dia da folga",
+  },
+  pev_rhid: {
+    title: "PEV — Regiões — Ponto & Auditoria",
+    subtitle: "Entrada no ponto RHiD × 1ª resposta na Agenda PEV (detecção de demora pós-ponto)",
   },
   vacations: {
     title: "Pessoas, Férias & OFF — Férias",
@@ -1896,6 +1912,31 @@ export function EscalaApp({
       ],
     },
     {
+      groupLabel: "PEV — Regiões",
+      items: [
+        {
+          id: "pev_agenda",
+          matchTabs: ["pev_agenda"],
+          label: "Agenda PEV",
+          icon: <MapPin className="h-4 w-4" />,
+          badge: { text: "7 Regiões", tone: "navy" },
+        },
+        {
+          id: "pev_absences",
+          matchTabs: ["pev_absences"],
+          label: "Férias & Folgas PEV",
+          icon: <Palmtree className="h-4 w-4" />,
+        },
+        {
+          id: "pev_rhid",
+          matchTabs: ["pev_rhid"],
+          label: "Ponto & Auditoria PEV",
+          icon: <Fingerprint className="h-4 w-4" />,
+          badge: { text: "RHiD", tone: "slate" },
+        },
+      ],
+    },
+    {
       groupLabel: "Escala & Equipe",
       items: [
         {
@@ -1980,6 +2021,17 @@ export function EscalaApp({
       return [
         { id: "rhid", label: "Ponto & Banco (RHiD)", icon: <Fingerprint className="h-3.5 w-3.5" /> },
         { id: "pause_audit", label: "Auditoria Pausa × Ponto", icon: <ShieldAlert className="h-3.5 w-3.5" /> },
+      ];
+    }
+    if (
+      activeTab === "pev_agenda" ||
+      activeTab === "pev_absences" ||
+      activeTab === "pev_rhid"
+    ) {
+      return [
+        { id: "pev_agenda", label: "Agenda PEV (Remoto × Presencial)", icon: <MapPin className="h-3.5 w-3.5" /> },
+        { id: "pev_absences", label: "Férias & Folgas PEV", icon: <Palmtree className="h-3.5 w-3.5" /> },
+        { id: "pev_rhid", label: "Ponto & Auditoria PEV", icon: <Fingerprint className="h-3.5 w-3.5" /> },
       ];
     }
     if (activeTab === "absences" || activeTab === "vacations" || activeTab === "people") {
@@ -2609,6 +2661,23 @@ export function EscalaApp({
               agents={workspace.agents}
               onToast={showToast}
             />
+          )}
+
+          {activeTab === "pev_agenda" && (
+            <PevAgendaTab
+              isAdmin={currentUser.isAdmin}
+              onOpenAbsences={() => navigateTo("pev_absences")}
+              onOpenRhid={() => navigateTo("pev_rhid")}
+              onToast={showToast}
+            />
+          )}
+
+          {activeTab === "pev_absences" && (
+            <PevAbsencesTab onToast={showToast} />
+          )}
+
+          {activeTab === "pev_rhid" && (
+            <PevRhidTab isAdmin={currentUser.isAdmin} onToast={showToast} />
           )}
 
           {activeTab === "vacations" && (

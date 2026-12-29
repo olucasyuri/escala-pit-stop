@@ -157,6 +157,18 @@ const ALERT_TYPE_META: Record<
     label: "Mapa do Dia",
     cls: "bg-teal-100 text-teal-800 border-teal-200",
   },
+  pev_vacation_month: {
+    label: "Férias PEV (Mês)",
+    cls: "bg-sky-100 text-sky-900 border-sky-300",
+  },
+  pev_dayoff_daily: {
+    label: "Folgas/Faltas PEV",
+    cls: "bg-amber-100 text-amber-900 border-amber-300",
+  },
+  pev_point_gap: {
+    label: "Gap Ponto PEV",
+    cls: "bg-rose-100 text-rose-900 border-rose-300",
+  },
   test: {
     label: "Teste",
     cls: "bg-sky-100 text-sky-800 border-sky-200",

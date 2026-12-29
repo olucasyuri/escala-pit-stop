@@ -10,6 +10,12 @@ import {
   buildSofthubsDashboard,
   loadSofthubsConfig,
 } from "@/lib/softhubsClient";
+import {
+  buildPevPointAuditDashboard,
+  loadPevAbsences,
+  loadPevMembers,
+} from "@/lib/pevMonitor";
+import { loadPevRhidConfig } from "@/lib/pevRhidClient";
 import { formatBrDate } from "@/lib/scheduleEngine";
 import {
   ALL_ROUTABLE_ALERT_TYPES,
@@ -54,6 +60,9 @@ const COLORS: Record<DiscordAlertType | "emerald", number> = {
   watchlist_pause: 0xbe123c, // carmesim (pausa extra de vigiado)
   agenda_eod_report: 0x0284c7, // azul-céu (fechamento diário da agenda)
   daily_map: 0x0d9488, // teal executivo
+  pev_vacation_month: 0x0284c7, // azul-oceano (férias PEV do mês)
+  pev_dayoff_daily: 0xd97706, // âmbar (folgas/faltas PEV do dia)
+  pev_point_gap: 0xe11d48, // crimson (ociosidade pós-ponto PEV)
   test: 0x10b981, // esmeralda vivo
   emerald: 0x059669,
 };
@@ -3969,4 +3978,413 @@ export async function getDiscordDashboard(
       shiftLate: todayLogs.filter((l) => l.alertType === "shift_late" && l.status === "sent").length,
     },
   };
+}
+
+// =========================================================================
+// DISPAROS AUTOMÁTICOS & MANUAIS DO MÓDULO PEV — REGIÕES
+// =========================================================================
+
+function getControlDeskAndManagerTargets(cfg: DiscordBotConfigInternal): Array<{
+  name: string;
+  discordUserId: string;
+}> {
+  const preferredKeys = ["zenaide", "fernanda", "jannekeli", "yuri"];
+  const valid = cfg.managerDiscordIds.filter((m) =>
+    isValidSnowflake(m.discordUserId)
+  );
+  const picked: Array<{ name: string; discordUserId: string }> = [];
+  const seen = new Set<string>();
+
+  for (const m of valid) {
+    const nm = normalizePersonMatchKey(m.name);
+    if (preferredKeys.some((k) => nm.includes(k))) {
+      const uid = m.discordUserId.trim();
+      if (!seen.has(uid)) {
+        seen.add(uid);
+        picked.push({ name: m.name || "Gestor", discordUserId: uid });
+      }
+    }
+  }
+
+  if (picked.length > 0) return picked;
+
+  return valid.map((m) => ({
+    name: m.name || "Gestor",
+    discordUserId: m.discordUserId.trim(),
+  }));
+}
+
+async function sendEmbedToPevTargets(params: {
+  supabase: SupabaseClient;
+  cfg: DiscordBotConfigInternal;
+  snapshotDate: string;
+  dedupKey: string;
+  alertType: "pev_vacation_month" | "pev_dayoff_daily" | "pev_point_gap";
+  severity: DiscordAlertSeverity;
+  title: string;
+  summary: string;
+  embed: DiscordEmbed;
+  operatorName?: string | null;
+  skipDedup?: boolean;
+}): Promise<{ sent: boolean; skipped: boolean; targets: string[]; error: string | null }> {
+  const {
+    supabase,
+    cfg,
+    snapshotDate,
+    dedupKey,
+    alertType,
+    severity,
+    title,
+    summary,
+    embed,
+    operatorName = null,
+    skipDedup = false,
+  } = params;
+
+  const targets = getControlDeskAndManagerTargets(cfg);
+  if (!cfg.botToken || targets.length === 0) {
+    return {
+      sent: false,
+      skipped: true,
+      targets: [],
+      error: !cfg.botToken
+        ? "Bot Token do Lord Voldemort não configurado."
+        : "Nenhum Discord User ID válido encontrado para Control Desk / Yuri.",
+    };
+  }
+
+  if (!skipDedup) {
+    const exists = await supabase
+      .from("discord_alert_log")
+      .select("id")
+      .eq("dedup_key", dedupKey)
+      .maybeSingle();
+    if (exists.data) {
+      return { sent: false, skipped: true, targets: [], error: null };
+    }
+  }
+
+  const effectiveDedup = skipDedup ? `${dedupKey}:${Date.now()}` : dedupKey;
+  const delivered: string[] = [];
+  const errors: string[] = [];
+  let lastMessageId: string | null = null;
+
+  for (const t of targets) {
+    const dm = await openDiscordDmChannel(cfg.botToken, t.discordUserId);
+    if (!dm.ok || !dm.channelId) {
+      errors.push(`${t.name}: ${dm.error || "Erro ao abrir DM"}`);
+      continue;
+    }
+    const sendRes = await postToDiscordBotChannel({
+      botToken: cfg.botToken,
+      targetChannelId: dm.channelId,
+      embed,
+      buttons: [
+        {
+          type: 1,
+          components: [
+            {
+              type: 2,
+              style: 5,
+              label: "🗺️ Abrir Módulo PEV",
+              url: MAPA_DO_MAROTO_URL,
+            },
+          ],
+        },
+      ],
+    });
+    if (sendRes.ok) {
+      delivered.push(t.name);
+      lastMessageId = sendRes.messageId;
+    } else {
+      errors.push(`${t.name}: ${sendRes.error || "Falha ao enviar DM"}`);
+    }
+  }
+
+  const errStr = errors.length > 0 ? errors.join(" | ").slice(0, 450) : null;
+  await supabase.from("discord_alert_log").insert({
+    id: randomUUID(),
+    snapshot_date: snapshotDate,
+    dedup_key: effectiveDedup,
+    alert_type: alertType,
+    severity,
+    title: title.slice(0, 200),
+    summary: summary.slice(0, 500),
+    operator_name: operatorName,
+    discord_message_id: lastMessageId,
+    status: delivered.length > 0 ? "sent" : "failed",
+    error_message: errStr,
+  });
+
+  return {
+    sent: delivered.length > 0,
+    skipped: false,
+    targets: delivered,
+    error: errStr,
+  };
+}
+
+export async function sendPevMonthlyVacationsToDiscord(
+  supabase: SupabaseClient,
+  options: { monthIso?: string; manual?: boolean } = {}
+): Promise<{ sent: boolean; skipped: boolean; count: number; targets: string[]; error: string | null }> {
+  const clock = getBrtClockInfo();
+  const monthIso =
+    options.monthIso && /^\d{4}-\d{2}$/.test(options.monthIso)
+      ? options.monthIso
+      : clock.dateIso.slice(0, 7);
+
+  const [cfg, pevCfg, monthAbsences] = await Promise.all([
+    loadDiscordConfig(supabase),
+    loadPevRhidConfig(supabase),
+    loadPevAbsences(supabase, { monthIso }),
+  ]);
+
+  if (!options.manual && (!cfg.enabled || !pevCfg.discordNotifyEnabled || !pevCfg.notifyVacationDay1)) {
+    return { sent: false, skipped: true, count: 0, targets: [], error: null };
+  }
+
+  const vacations = monthAbsences.filter((a) => a.type === "ferias");
+  if (!options.manual && vacations.length === 0) {
+    return { sent: false, skipped: true, count: 0, targets: [], error: null };
+  }
+
+  const [yy, mm] = monthIso.split("-");
+  const title = `🏖️ FÉRIAS PEV DO MÊS — ${mm}/${yy}`;
+  const lines =
+    vacations.length > 0
+      ? vacations.map((v) => {
+          const s = `${v.startDate.slice(8, 10)}/${v.startDate.slice(5, 7)}`;
+          const e = `${v.endDate.slice(8, 10)}/${v.endDate.slice(5, 7)}`;
+          const note = v.notes || v.reason ? ` — *${(v.notes || v.reason || "").slice(0, 80)}*` : "";
+          return `• **${v.memberName}** (${v.region}) — \`${s} → ${e}\`${note}`;
+        })
+      : ["Nenhum colaborador PEV com férias programadas neste mês."];
+
+  const embed: DiscordEmbed = {
+    title,
+    description: lines.join("\n").slice(0, 3900),
+    color: COLORS.pev_vacation_month,
+    fields: [
+      { name: "Total em Férias", value: `**${vacations.length}** colaborador(es)`, inline: true },
+      { name: "Setor", value: "PEV — Regiões", inline: true },
+    ],
+    footer: { text: "Lord Voldemort · Aviso Mensal de Férias PEV → Control Desk 🐍" },
+    timestamp: new Date().toISOString(),
+  };
+
+  const res = await sendEmbedToPevTargets({
+    supabase,
+    cfg,
+    snapshotDate: clock.dateIso,
+    dedupKey: `pev_vacation_month:${monthIso}`,
+    alertType: "pev_vacation_month",
+    severity: "info",
+    title,
+    summary: `${vacations.length} colaborador(es) PEV em férias em ${mm}/${yy}.`,
+    embed,
+    skipDedup: Boolean(options.manual),
+  });
+
+  return { ...res, count: vacations.length };
+}
+
+export async function sendPevDailyAbsencesToDiscord(
+  supabase: SupabaseClient,
+  options: { dateIso?: string; manual?: boolean } = {}
+): Promise<{ sent: boolean; skipped: boolean; count: number; targets: string[]; error: string | null }> {
+  const clock = getBrtClockInfo();
+  const dateIso =
+    options.dateIso && /^\d{4}-\d{2}-\d{2}$/.test(options.dateIso)
+      ? options.dateIso
+      : clock.dateIso;
+
+  const [cfg, pevCfg, absences, members] = await Promise.all([
+    loadDiscordConfig(supabase),
+    loadPevRhidConfig(supabase),
+    loadPevAbsences(supabase, { activeOnDate: dateIso }),
+    loadPevMembers(supabase, true),
+  ]);
+
+  if (!options.manual && (!cfg.enabled || !pevCfg.discordNotifyEnabled || !pevCfg.notifyDayoffDaily)) {
+    return { sent: false, skipped: true, count: 0, targets: [], error: null };
+  }
+
+  if (!options.manual && absences.length === 0) {
+    return { sent: false, skipped: true, count: 0, targets: [], error: null };
+  }
+
+  const labelType: Record<string, string> = {
+    ferias: "🏖️ Férias",
+    folga: "🗓️ Folga",
+    falta: "🚫 Falta",
+    atestado: "🩺 Atestado",
+    licenca: "📄 Licença",
+  };
+
+  const brDate = formatBrDate(dateIso).slice(0, 5);
+  const title = `📋 AUSÊNCIAS PEV DO DIA — ${brDate}`;
+  const unannounced = absences.filter((a) => !a.announcedInAdvance).length;
+
+  const lines =
+    absences.length > 0
+      ? absences.map((a) => {
+          const warn = !a.announcedInAdvance ? " · **⚠️ SEM AVISO PRÉVIO**" : "";
+          const reason = a.reason ? ` — *${a.reason.slice(0, 80)}*` : "";
+          return `• **${a.memberName}** (${a.region}) · ${labelType[a.type] || a.type}${warn}${reason}`;
+        })
+      : ["Nenhum colaborador PEV registrado como ausente nesta data."];
+
+  const embed: DiscordEmbed = {
+    title,
+    description: lines.join("\n").slice(0, 3900),
+    color: unannounced > 0 ? COLORS.pev_point_gap : COLORS.pev_dayoff_daily,
+    fields: [
+      { name: "Ausentes Hoje", value: `**${absences.length}** / ${members.length}`, inline: true },
+      { name: "Sem Aviso Prévio", value: `**${unannounced}**`, inline: true },
+    ],
+    footer: { text: "Lord Voldemort · Aviso Diário PEV → Control Desk 🐍" },
+    timestamp: new Date().toISOString(),
+  };
+
+  const res = await sendEmbedToPevTargets({
+    supabase,
+    cfg,
+    snapshotDate: dateIso,
+    dedupKey: `pev_dayoff_daily:${dateIso}`,
+    alertType: "pev_dayoff_daily",
+    severity: unannounced > 0 ? "warning" : "info",
+    title,
+    summary: `${absences.length} ausência(s) PEV em ${brDate} (${unannounced} sem aviso prévio).`,
+    embed,
+    skipDedup: Boolean(options.manual),
+  });
+
+  return { ...res, count: absences.length };
+}
+
+export async function sendPevPointGapAlertsToDiscord(
+  supabase: SupabaseClient,
+  options: { dateIso?: string; manual?: boolean } = {}
+): Promise<{ sentCount: number; flaggedCount: number; error: string | null }> {
+  const clock = getBrtClockInfo();
+  const dateIso =
+    options.dateIso && /^\d{4}-\d{2}-\d{2}$/.test(options.dateIso)
+      ? options.dateIso
+      : clock.dateIso;
+
+  const [cfg, pevCfg] = await Promise.all([
+    loadDiscordConfig(supabase),
+    loadPevRhidConfig(supabase),
+  ]);
+
+  if (!options.manual && (!cfg.enabled || !pevCfg.discordNotifyEnabled || !pevCfg.notifyPointGapAlert)) {
+    return { sentCount: 0, flaggedCount: 0, error: null };
+  }
+
+  const audit = await buildPevPointAuditDashboard(supabase, {
+    dateIso,
+    forceRefresh: Boolean(options.manual),
+  });
+
+  if (audit.connectionStatus !== "connected") {
+    return {
+      sentCount: 0,
+      flaggedCount: 0,
+      error: audit.connectionMessage,
+    };
+  }
+
+  const flagged = audit.rows.filter(
+    (r) => r.flag === "slow_start" || r.flag === "no_activity_after_punch"
+  );
+
+  let sentCount = 0;
+  let lastError: string | null = null;
+
+  for (const row of flagged) {
+    const isNoAct = row.flag === "no_activity_after_punch";
+    const gapStr = row.gapPunchToFirstOcMin !== null ? `${row.gapPunchToFirstOcMin} min` : "—";
+    const title = isNoAct
+      ? `🚨 PEV SEM 1ª OC PÓS-PONTO — ${row.name}`
+      : `⏰ PEV DEMORA PÓS-PONTO — ${row.name} (+${gapStr})`;
+
+    const embed: DiscordEmbed = {
+      title,
+      description: isNoAct
+        ? `**${row.name}** (${row.region}) bateu ponto às \`${row.rhidSummary?.firstPunch || "—"}\` e ainda está com **0 OCs** após **${gapStr}**.`
+        : `**${row.name}** (${row.region}) bateu ponto às \`${row.rhidSummary?.firstPunch || "—"}\`, mas só iniciou atendimento na Agenda às \`${row.firstAgendaHHMM || "—"}\` (**+${gapStr}**).`,
+      color: COLORS.pev_point_gap,
+      fields: [
+        { name: "Entrada RHiD", value: `\`${row.rhidSummary?.firstPunch || "—"}\``, inline: true },
+        { name: "1ª OC na Agenda", value: `\`${row.firstAgendaHHMM || "Nenhuma"}\``, inline: true },
+        { name: "Tolerância", value: `${audit.config.firstResponseGapMin} min`, inline: true },
+        {
+          name: "Produção Hoje",
+          value: `${row.totalOcsToday} OCs (${row.remotoCount} remoto · ${row.presencialCount} presencial)`,
+          inline: false,
+        },
+      ],
+      footer: { text: "Lord Voldemort · Auditoria Ponto × Agenda PEV 🐍" },
+      timestamp: new Date().toISOString(),
+    };
+
+    const res = await sendEmbedToPevTargets({
+      supabase,
+      cfg,
+      snapshotDate: dateIso,
+      dedupKey: `pev_point_gap:${dateIso}:${row.memberId}`,
+      alertType: "pev_point_gap",
+      severity: isNoAct ? "critical" : "warning",
+      title,
+      summary: `${row.name} (${row.region}): ponto ${row.rhidSummary?.firstPunch || "—"} → 1ª OC ${row.firstAgendaHHMM || "nenhuma"} (${gapStr}).`,
+      embed,
+      operatorName: row.name,
+      skipDedup: Boolean(options.manual),
+    });
+    if (res.sent) sentCount += 1;
+    else if (res.error) lastError = res.error;
+  }
+
+  return { sentCount, flaggedCount: flagged.length, error: lastError };
+}
+
+export async function runScheduledPevDiscordChecks(
+  supabase: SupabaseClient,
+  clock: ReturnType<typeof getBrtClockInfo> = getBrtClockInfo()
+): Promise<{
+  vacationsSent: boolean;
+  dayoffsSent: boolean;
+  pointGapsSent: number;
+}> {
+  const out = { vacationsSent: false, dayoffsSent: false, pointGapsSent: 0 };
+  const inMorningWindow = clock.hour >= 8 && clock.hour < 11;
+  const dayOfMonth = Number(clock.dateIso.slice(8, 10));
+
+  if (inMorningWindow && dayOfMonth === 1) {
+    const vac = await sendPevMonthlyVacationsToDiscord(supabase, {
+      monthIso: clock.dateIso.slice(0, 7),
+      manual: false,
+    }).catch(() => null);
+    out.vacationsSent = Boolean(vac?.sent);
+  }
+
+  if (inMorningWindow) {
+    const day = await sendPevDailyAbsencesToDiscord(supabase, {
+      dateIso: clock.dateIso,
+      manual: false,
+    }).catch(() => null);
+    out.dayoffsSent = Boolean(day?.sent);
+  }
+
+  // Checagem de ociosidade pós-ponto a cada ~15 min durante horário comercial (08h–18h)
+  if (clock.hour >= 8 && clock.hour <= 18 && clock.minute % 15 === 0) {
+    const pg = await sendPevPointGapAlertsToDiscord(supabase, {
+      dateIso: clock.dateIso,
+      manual: false,
+    }).catch(() => null);
+    out.pointGapsSent = pg?.sentCount ?? 0;
+  }
+
+  return out;
 }

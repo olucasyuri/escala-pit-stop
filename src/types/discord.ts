@@ -23,6 +23,9 @@ export type DiscordAlertType =
   | "watchlist_pause"
   | "agenda_eod_report"
   | "daily_map"
+  | "pev_vacation_month"
+  | "pev_dayoff_daily"
+  | "pev_point_gap"
   | "test";
 
 export type DiscordAlertSeverity = "info" | "warning" | "critical";

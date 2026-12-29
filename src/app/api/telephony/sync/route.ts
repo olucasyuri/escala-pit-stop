@@ -9,6 +9,7 @@ import {
   dispatchShiftLateBatchDiscordAlert,
   evaluateAndDispatchDiscordAlerts,
   loadDiscordConfig,
+  runScheduledPevDiscordChecks,
 } from "@/lib/discordVoldemort";
 import {
   WORKDESK_CAPTURE_RULE_LABEL,
@@ -140,6 +141,15 @@ async function handleSync(request: NextRequest) {
       // detector de retorno nunca bloqueia sync da TV
     }
 
+    let pevChecks = { vacationsSent: false, dayoffsSent: false, pointGapsSent: 0 };
+    if (mode === "full") {
+      try {
+        pevChecks = await runScheduledPevDiscordChecks(supabase, clock);
+      } catch {
+        // checks PEV nunca bloqueiam sync da TV
+      }
+    }
+
     return NextResponse.json({
       ok: true,
       skipped: false,
@@ -153,6 +163,7 @@ async function handleSync(request: NextRequest) {
       shiftLateness,
       discordAlerts,
       rechamadoReturns,
+      pevChecks,
       summary: {
         received: live.telephony.received,
         answered: live.telephony.answered,
