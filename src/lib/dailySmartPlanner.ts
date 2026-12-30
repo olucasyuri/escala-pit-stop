@@ -242,8 +242,8 @@ function matchWorkdeskOperator(
 
 /**
  * Resolve ausência efetiva para um agente em uma data:
- * - Férias (`reasonType === "ferias"`) SEMPRE bloqueiam a escala (mesmo se `impactSchedule` for false)
- * - Outros motivos bloqueiam quando `impactSchedule === true`
+ * - Bloqueia a escala apenas quando `impactSchedule === true` (férias vendidas com `impactSchedule === false` não bloqueiam)
+ * - Em caso de sobreposição, férias com impacto têm prioridade sobre outros motivos
  * - Busca por `personId` com fallback por nome normalizado dentro de `call_center`
  */
 function findEffectiveAbsenceForAgent(
@@ -256,8 +256,8 @@ function findEffectiveAbsenceForAgent(
 
   for (const ab of absences) {
     if (dateIso < ab.startDate || dateIso > ab.endDate) continue;
+    if (!ab.impactSchedule) continue;
     const isVacation = ab.reasonType === "ferias";
-    if (!isVacation && !ab.impactSchedule) continue;
 
     if (ab.personId === agent.id) {
       if (isVacation) return ab;
