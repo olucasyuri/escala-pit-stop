@@ -4302,6 +4302,19 @@ export async function sendPevPointGapAlertsToDiscord(
     };
   }
 
+  // Proteção: não dispara falsos alertas "0 OCs" se o Softhubs estiver oscilando
+  if (
+    !options.manual &&
+    audit.warning &&
+    audit.warning.toLowerCase().includes("softhubs")
+  ) {
+    return {
+      sentCount: 0,
+      flaggedCount: 0,
+      error: audit.warning,
+    };
+  }
+
   const flagged = audit.rows.filter(
     (r) => r.flag === "slow_start" || r.flag === "no_activity_after_punch"
   );
@@ -4319,7 +4332,7 @@ export async function sendPevPointGapAlertsToDiscord(
     const embed: DiscordEmbed = {
       title,
       description: isNoAct
-        ? `**${row.name}** (${row.region}) bateu ponto às \`${row.rhidSummary?.firstPunch || "—"}\` e ainda está com **0 OCs** após **${gapStr}**.`
+        ? `**${row.name}** (${row.region}) bateu ponto às \`${row.rhidSummary?.firstPunch || "—"}\` e ainda está com **0 OCs iniciadas/fechadas** após **${gapStr}**.`
         : `**${row.name}** (${row.region}) bateu ponto às \`${row.rhidSummary?.firstPunch || "—"}\`, mas só iniciou atendimento na Agenda às \`${row.firstAgendaHHMM || "—"}\` (**+${gapStr}**).`,
       color: COLORS.pev_point_gap,
       fields: [
@@ -4328,7 +4341,7 @@ export async function sendPevPointGapAlertsToDiscord(
         { name: "Tolerância", value: `${audit.config.firstResponseGapMin} min`, inline: true },
         {
           name: "Produção Hoje",
-          value: `${row.totalOcsToday} OCs (${row.remotoCount} remoto · ${row.presencialCount} presencial)`,
+          value: `${row.totalOcsToday} iniciada(s)/fechada(s) (${row.remotoCount} remoto · ${row.presencialCount} presencial) · ${row.openOcsToday} aberta(s) na fila`,
           inline: false,
         },
       ],

@@ -37,6 +37,8 @@ interface RawPevOcRow {
   cidade?: string | null;
   abertura_data?: string | null;
   abertura_hora?: string | null;
+  encerramento?: string | null;
+  abriu?: string | null;
   inicio?: string | null;
   termino?: string | null;
   fechou?: string | null;
@@ -316,6 +318,36 @@ function hhmmToMin(hhmm: string | null | undefined): number | null {
   return h * 60 + m;
 }
 
+function extractWorkedTimeInRange(
+  r: RawPevOcRow,
+  startDate: string,
+  endDate: string
+): string | null {
+  const encDate = String(r.encerramento || "").slice(0, 10);
+  const openDate = String(r.abertura_data || "").slice(0, 10);
+  const inicioHH = extractHHMM(r.inicio);
+  const terminoHH = extractHHMM(r.termino);
+  const openHH = extractHHMM(r.abertura_hora);
+  const inRange = (d: string) => Boolean(d && d >= startDate && d <= endDate);
+
+  // 1) OC iniciada ou finalizada no período (mesmo que tenha sido aberta em dias anteriores)
+  if (inRange(encDate) && (inicioHH || terminoHH)) {
+    return inicioHH || terminoHH;
+  }
+  // 2) OC aberta no período e já iniciada/finalizada
+  if (inRange(openDate) && (inicioHH || terminoHH)) {
+    return inicioHH || terminoHH;
+  }
+  // 3) OC aberta pelo próprio técnico no período
+  const abriuKey = normKey(r.abriu);
+  const fechouKey = normKey(r.fechou);
+  if (inRange(openDate) && abriuKey && abriuKey === fechouKey && openHH) {
+    return openHH;
+  }
+  // Caso contrário, é apenas uma OC agendada/na fila sem início registrado no período
+  return null;
+}
+
 function inferRegionFromCityUf(cityUfPairs: Array<{ cidade: string; uf: string }>): PevRegion {
   const counts = new Map<PevRegion, number>();
   for (const p of cityUfPairs) {
@@ -428,9 +460,9 @@ export async function fetchRawPevPeriodAndOpenOcs(
   const [periodRes, openRes] = await Promise.allSettled([
     querySofthubs<RawPevOcRow>(cfg, {
       entity: "vw_innovation_incidentes_2",
-      where: `fechou_setor = 'PEV' AND abertura_data >= '${startDate}T00:00:00' AND abertura_data < '${nextDate}T00:00:00'`,
+      where: `fechou_setor = 'PEV' AND ((encerramento >= '${startDate}T00:00:00' AND encerramento < '${nextDate}T00:00:00') OR (abertura_data >= '${startDate}T00:00:00' AND abertura_data < '${nextDate}T00:00:00'))`,
       perPage: 500,
-      maxPages: 3,
+      maxPages: 4,
       timeoutMs: 22000,
       maxRetries: 3,
     }),
@@ -565,7 +597,13 @@ export async function buildPevAgendaDashboard(
     oRows: RawPevOcRow[]
   ): PevCollaboratorProduction => {
     const mergedMap = new Map<string, PevOcItem>();
+    const dedupPeriodRows: RawPevOcRow[] = [];
+    const seenLocalOcIds = new Set<number>();
     for (const r of pRows) {
+      const ocId = Number(r.oc_id ?? 0);
+      if (ocId && seenLocalOcIds.has(ocId)) continue;
+      if (ocId) seenLocalOcIds.add(ocId);
+      dedupPeriodRows.push(r);
       const item = mapOcRow(r);
       const k = item.ocId ? `id:${item.ocId}` : `${item.openDate}:${item.openTimeHHMM}:${item.clientName}`;
       mergedMap.set(k, item);
@@ -581,7 +619,10 @@ export async function buildPevAgendaDashboard(
       }
     }
 
-    const periodItems = pRows.map(mapOcRow);
+    const workedEntries = dedupPeriodRows
+      .map((r) => ({ r, time: extractWorkedTimeInRange(r, startDate, endDate) }))
+      .filter((x): x is { r: RawPevOcRow; time: string } => x.time !== null);
+    const periodItems = workedEntries.map((x) => mapOcRow(x.r));
     const allItems = Array.from(mergedMap.values()).sort((a, b) => {
       if (a.isOpen !== b.isOpen) return a.isOpen ? -1 : 1;
       const dCmp = b.openDate.localeCompare(a.openDate);
@@ -589,19 +630,19 @@ export async function buildPevAgendaDashboard(
       return b.openTimeHHMM.localeCompare(a.openTimeHHMM);
     });
 
+    const openPeriodCount = dedupPeriodRows.filter((r) => !String(r.termino || "").trim()).length;
     const totalOcs = periodItems.length;
     const closedOcs = periodItems.filter((i) => !i.isOpen).length;
     const openOcs = Math.max(
-      periodItems.filter((i) => i.isOpen).length,
+      openPeriodCount,
       openOnlyCountIds.size || oRows.length
     );
     const remotoCount = periodItems.filter((i) => !i.isPresencial).length;
     const presencialCount = periodItems.filter((i) => i.isPresencial).length;
     const scheduledCount = periodItems.filter((i) => i.isScheduled).length;
 
-    const times = periodItems
-      .map((i) => (i.startHHMM !== "--:--" ? i.startHHMM : i.openTimeHHMM !== "--:--" ? i.openTimeHHMM : null))
-      .filter((t): t is string => Boolean(t))
+    const times = workedEntries
+      .map((x) => x.time)
       .sort();
 
     const firstActivityHHMM = times[0] || null;
@@ -832,12 +873,12 @@ async function mapWithConcurrency<T, R>(
 }
 
 function computeMaxIdleBetweenOcs(
-  items: PevOcItem[],
+  timeStrings: string[],
   lunchStartMin: number,
   lunchEndMin: number
 ): number | null {
-  const times = items
-    .map((i) => hhmmToMin(i.startHHMM !== "--:--" ? i.startHHMM : i.openTimeHHMM))
+  const times = timeStrings
+    .map((t) => hhmmToMin(t))
     .filter((m): m is number => m !== null)
     .sort((a, b) => a - b);
   if (times.length < 2) return null;
@@ -917,20 +958,40 @@ export async function buildPevPointAuditDashboard(
   const rhidMatchMap = matchPevMembersToRhid(filteredMembers, rhidPersons);
   const rangeStart = shiftIsoDate(dateIso, -2);
 
-  // Agrupa OCs do dia por colaborador
-  const ocsByOwner = new Map<string, PevOcItem[]>();
-  const openCountByOwner = new Map<string, number>();
+  // Agrupa OCs efetivamente iniciadas/fechadas no dia (inclui abertas em dias anteriores e iniciadas hoje)
+  const workedOcsByOwner = new Map<string, Array<{ item: PevOcItem; time: string }>>();
+  const openIdsByOwner = new Map<string, Set<string>>();
+  const seenPeriodIds = new Set<number>();
+
+  const registerOpenId = (ownerKey: string, r: RawPevOcRow) => {
+    const ocId = Number(r.oc_id ?? 0);
+    const key = ocId
+      ? `id:${ocId}`
+      : `${String(r.abertura_data || "").slice(0, 10)}:${String(r.abertura_hora || "")}:${String(r.cliente || "")}`;
+    const set = openIdsByOwner.get(ownerKey) || new Set<string>();
+    set.add(key);
+    openIdsByOwner.set(ownerKey, set);
+  };
+
   for (const r of ocData.periodRows) {
+    const ocId = Number(r.oc_id ?? 0);
+    if (ocId && seenPeriodIds.has(ocId)) continue;
+    if (ocId) seenPeriodIds.add(ocId);
     const ok = normKey(String(r.fechou || ""));
     if (!ok) continue;
-    const list = ocsByOwner.get(ok) || [];
-    list.push(mapOcRow(r));
-    ocsByOwner.set(ok, list);
+    if (!String(r.termino || "").trim()) {
+      registerOpenId(ok, r);
+    }
+    const workedHHMM = extractWorkedTimeInRange(r, dateIso, dateIso);
+    if (!workedHHMM) continue;
+    const list = workedOcsByOwner.get(ok) || [];
+    list.push({ item: mapOcRow(r), time: workedHHMM });
+    workedOcsByOwner.set(ok, list);
   }
   for (const r of ocData.openRows) {
     const ok = normKey(String(r.fechou || ""));
     if (!ok) continue;
-    openCountByOwner.set(ok, (openCountByOwner.get(ok) || 0) + 1);
+    registerOpenId(ok, r);
   }
 
   const rows: PevPointAuditRow[] = await mapWithConcurrency(
@@ -955,19 +1016,11 @@ export async function buildPevPointAuditDashboard(
         }
       }
 
-      const items = ocsByOwner.get(normKey(member.agendaName)) || [];
-      const sortedByStart = [...items]
-        .map((item) => ({
-          item,
-          time:
-            item.startHHMM !== "--:--"
-              ? item.startHHMM
-              : item.openTimeHHMM !== "--:--"
-                ? item.openTimeHHMM
-                : null,
-        }))
-        .filter((x): x is { item: PevOcItem; time: string } => Boolean(x.time))
-        .sort((a, b) => a.time.localeCompare(b.time));
+      const ownerKey = normKey(member.agendaName);
+      const sortedByStart = [...(workedOcsByOwner.get(ownerKey) || [])].sort(
+        (a, b) => a.time.localeCompare(b.time)
+      );
+      const items = sortedByStart.map((x) => x.item);
 
       const firstEntry = sortedByStart[0] || null;
       const lastEntry = sortedByStart[sortedByStart.length - 1] || null;
@@ -977,10 +1030,7 @@ export async function buildPevPointAuditDashboard(
 
       const remotoCount = items.filter((i) => !i.isPresencial).length;
       const presencialCount = items.filter((i) => i.isPresencial).length;
-      const openOcsToday = Math.max(
-        items.filter((i) => i.isOpen).length,
-        openCountByOwner.get(normKey(member.agendaName)) || 0
-      );
+      const openOcsToday = openIdsByOwner.get(ownerKey)?.size || 0;
 
       // Almoço vindo das batidas (2ª -> 3ª batida) ou fallback 12:00-14:00
       const punches = rhidSummary?.realPunches || [];
@@ -989,7 +1039,7 @@ export async function buildPevPointAuditDashboard(
       const lunchEndMin =
         punches.length >= 3 ? (hhmmToMin(punches[2].time) ?? 14 * 60) : 14 * 60;
       const maxIdleBetweenOcsMin = computeMaxIdleBetweenOcs(
-        items,
+        sortedByStart.map((x) => x.time),
         lunchStartMin,
         lunchEndMin
       );
