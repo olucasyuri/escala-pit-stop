@@ -16,7 +16,28 @@ import {
   loadPevMembers,
 } from "@/lib/pevMonitor";
 import { loadPevRhidConfig } from "@/lib/pevRhidClient";
-import { formatBrDate } from "@/lib/scheduleEngine";
+import {
+  ABSENCE_REASON_META,
+  addDays,
+  buildShiftMap,
+  findAbsenceForPersonOnDate,
+  formatBrDate,
+  formatDayMonth,
+  getAbsolutePauseWindows,
+  getDefaultCompOffMonday,
+  getWeekday,
+  resolveAgentShiftForDate,
+  timeToMinutes,
+} from "@/lib/scheduleEngine";
+import type {
+  AbsenceReasonType,
+  CallCenterAgent,
+  CallCenterShift,
+  PauseBlock,
+  SectorType,
+  ShiftPeriod,
+  TeamAbsence,
+} from "@/types/schedule";
 import {
   ALL_ROUTABLE_ALERT_TYPES,
   VOLDEMORT_BOT_DESCRIPTION,
@@ -63,6 +84,7 @@ const COLORS: Record<DiscordAlertType | "emerald", number> = {
   pev_vacation_month: 0x0284c7, // azul-oceano (férias PEV do mês)
   pev_dayoff_daily: 0xd97706, // âmbar (folgas/faltas PEV do dia)
   pev_point_gap: 0xe11d48, // crimson (ociosidade pós-ponto PEV)
+  saturday_scale_cd: 0x059669, // esmeralda (escala sábado -> Control Desk)
   test: 0x10b981, // esmeralda vivo
   emerald: 0x059669,
 };
@@ -91,6 +113,8 @@ export interface DiscordBotConfigInternal {
   shiftLateToleranceMin: number;
   alertWeeklyLateReportEnabled: boolean;
   weeklyLateReportTime: string;
+  alertSaturdayScaleCdEnabled: boolean;
+  saturdayScaleCdTime: string;
   alertDailyMapEnabled: boolean;
   queueMinWaiting: number;
   queueCooldownMin: number;
@@ -134,6 +158,8 @@ interface RawConfigRow {
   shift_late_tolerance_min?: number | null;
   alert_weekly_late_report_enabled?: boolean | null;
   weekly_late_report_time?: string | null;
+  alert_saturday_scale_cd_enabled?: boolean | null;
+  saturday_scale_cd_time?: string | null;
   alert_daily_map_enabled: boolean;
   queue_min_waiting: number;
   queue_cooldown_min: number;
@@ -366,6 +392,10 @@ export async function loadDiscordConfig(
     weeklyLateReportTime: /^\d{2}:\d{2}$/.test(String(row?.weekly_late_report_time || ""))
       ? String(row?.weekly_late_report_time)
       : "18:30",
+    alertSaturdayScaleCdEnabled: row?.alert_saturday_scale_cd_enabled ?? true,
+    saturdayScaleCdTime: /^\d{2}:\d{2}$/.test(String(row?.saturday_scale_cd_time || ""))
+      ? String(row?.saturday_scale_cd_time)
+      : "09:00",
     alertDailyMapEnabled: row?.alert_daily_map_enabled ?? false,
     queueMinWaiting: Math.max(1, Number(row?.queue_min_waiting ?? 3)),
     queueCooldownMin: Math.max(1, Number(row?.queue_cooldown_min ?? 15)),
@@ -416,6 +446,8 @@ export function toPublicDiscordConfig(
     shiftLateToleranceMin: cfg.shiftLateToleranceMin,
     alertWeeklyLateReportEnabled: cfg.alertWeeklyLateReportEnabled,
     weeklyLateReportTime: cfg.weeklyLateReportTime,
+    alertSaturdayScaleCdEnabled: cfg.alertSaturdayScaleCdEnabled,
+    saturdayScaleCdTime: cfg.saturdayScaleCdTime,
     alertDailyMapEnabled: cfg.alertDailyMapEnabled,
     queueMinWaiting: cfg.queueMinWaiting,
     queueCooldownMin: cfg.queueCooldownMin,
@@ -2199,6 +2231,28 @@ export async function evaluateAndDispatchDiscordAlerts(
         else if (repRes.skipped) skippedCount += 1;
       } catch {
         // relatório semanal nunca bloqueia sync
+      }
+    }
+  }
+
+  // 5b) Escala do Sábado para a Control Desk escalada (toda quinta e sexta no horário configurado, padrão 09:00 BRT)
+  if (
+    cfg.alertSaturdayScaleCdEnabled &&
+    (clock.weekday === 4 || clock.weekday === 5)
+  ) {
+    const [sh, sm] = cfg.saturdayScaleCdTime.split(":").map(Number);
+    const targetMin = (sh || 9) * 60 + (sm || 0);
+    const nowMin = clock.hour * 60 + clock.minute;
+    if (nowMin >= targetMin) {
+      try {
+        const satRes = await sendSaturdayScaleToControlDesk(supabase, {
+          referenceDateIso: clock.dateIso,
+          manual: false,
+        });
+        if (satRes.sent) sentCount += 1;
+        else if (satRes.skipped) skippedCount += 1;
+      } catch {
+        // rotina da escala de sábado nunca bloqueia sync
       }
     }
   }
@@ -4407,4 +4461,649 @@ export async function runScheduledPevDiscordChecks(
   }
 
   return out;
+}
+
+// =========================================================================
+// ROTINA QUI / SEX — ESCALA DO SÁBADO → CONTROL DESK ESCALADA
+// =========================================================================
+
+function resolveDiscordUserIdByPersonName(
+  personName: string,
+  cfg: DiscordBotConfigInternal,
+  opLinks: Array<{ operator_key: string; operator_name: string; discord_user_id: string }>
+): string | null {
+  const fullKey = normalizeWorkdeskOperatorKey(personName);
+  const firstToken = normalizeWorkdeskOperatorKey(
+    (personName || "").trim().split(/\s+/)[0] || ""
+  );
+  if (!fullKey) return null;
+
+  const candidates: Array<{ name: string; userId: string }> = [
+    ...cfg.managerDiscordIds.map((m) => ({
+      name: m.name || "",
+      userId: (m.discordUserId || "").trim(),
+    })),
+    ...cfg.rechamadoActionRecipients.map((r) => ({
+      name: r.name || "",
+      userId: (r.discordUserId || "").trim(),
+    })),
+    ...opLinks.map((l) => ({
+      name: l.operator_name || l.operator_key || "",
+      userId: (l.discord_user_id || "").trim(),
+    })),
+  ].filter((c) => isValidSnowflake(c.userId));
+
+  for (const c of candidates) {
+    if (normalizeWorkdeskOperatorKey(c.name) === fullKey) {
+      return c.userId;
+    }
+  }
+  if (firstToken) {
+    for (const c of candidates) {
+      const ck = normalizeWorkdeskOperatorKey(c.name);
+      if (ck === firstToken || ck.startsWith(firstToken)) {
+        return c.userId;
+      }
+    }
+  }
+  return null;
+}
+
+function formatSaturdayPauseLabel(label: string, startLabel: string, endLabel: string): string {
+  const norm = label.toLowerCase();
+  if (norm.includes("lanche")) {
+    return `Lanche ${startLabel}–${endLabel}`;
+  }
+  if (norm.includes("pausa 2")) {
+    return `P2 ${startLabel}–${endLabel}`;
+  }
+  return `${startLabel}–${endLabel}`;
+}
+
+export async function sendSaturdayScaleToControlDesk(
+  supabase: SupabaseClient,
+  options: {
+    referenceDateIso?: string;
+    saturdayDateIso?: string;
+    manual?: boolean;
+  } = {}
+): Promise<{
+  sent: boolean;
+  skipped: boolean;
+  saturdayDate: string;
+  recipients: string[];
+  error: string | null;
+}> {
+  const clock = getBrtClockInfo();
+  const referenceDateIso =
+    options.referenceDateIso && /^\d{4}-\d{2}-\d{2}$/.test(options.referenceDateIso)
+      ? options.referenceDateIso
+      : clock.dateIso;
+
+  let saturdayIso = "";
+  if (options.saturdayDateIso && /^\d{4}-\d{2}-\d{2}$/.test(options.saturdayDateIso)) {
+    saturdayIso = options.saturdayDateIso;
+  } else {
+    const wd = getWeekday(referenceDateIso); // 0=Dom..6=Sáb
+    const delta = wd === 6 ? 0 : 6 - wd;
+    saturdayIso = addDays(referenceDateIso, delta);
+  }
+
+  const cfg = await loadDiscordConfig(supabase);
+  if (!options.manual && (!cfg.enabled || !cfg.alertSaturdayScaleCdEnabled)) {
+    return {
+      sent: false,
+      skipped: true,
+      saturdayDate: saturdayIso,
+      recipients: [],
+      error: null,
+    };
+  }
+
+  if (!cfg.botToken) {
+    return {
+      sent: false,
+      skipped: true,
+      saturdayDate: saturdayIso,
+      recipients: [],
+      error: "Bot Token do Lord Voldemort não configurado.",
+    };
+  }
+
+  const dedupKey = `saturday_scale_cd:${referenceDateIso}:${saturdayIso}`;
+  if (!options.manual) {
+    const exists = await supabase
+      .from("discord_alert_log")
+      .select("id")
+      .eq("dedup_key", dedupKey)
+      .maybeSingle();
+    if (exists.data) {
+      return {
+        sent: false,
+        skipped: true,
+        saturdayDate: saturdayIso,
+        recipients: [],
+        error: null,
+      };
+    }
+  }
+
+  const [
+    agentsRes,
+    shiftsRes,
+    absencesRes,
+    cdMembersRes,
+    cdShiftsRes,
+    specialDatesRes,
+    opLinksRes,
+  ] = await Promise.all([
+    supabase
+      .from("cc_agents")
+      .select("*")
+      .eq("active", true)
+      .order("sort_order", { ascending: true }),
+    supabase.from("cc_shifts").select("*").eq("shift_date", saturdayIso),
+    supabase
+      .from("team_absences")
+      .select("*")
+      .lte("start_date", saturdayIso)
+      .gte("end_date", saturdayIso),
+    supabase
+      .from("cd_members")
+      .select("*")
+      .eq("active", true)
+      .order("sort_order", { ascending: true }),
+    supabase
+      .from("cd_saturday_shifts")
+      .select("*")
+      .eq("saturday_date", saturdayIso),
+    supabase
+      .from("special_dates")
+      .select("*")
+      .eq("date_iso", saturdayIso)
+      .maybeSingle(),
+    supabase
+      .from("discord_operator_links")
+      .select("operator_key,operator_name,discord_user_id"),
+  ]);
+
+  if (agentsRes.error) {
+    return {
+      sent: false,
+      skipped: false,
+      saturdayDate: saturdayIso,
+      recipients: [],
+      error: `Erro ao consultar cc_agents: ${agentsRes.error.message}`,
+    };
+  }
+
+  const agents: CallCenterAgent[] = ((agentsRes.data || []) as Array<Record<string, unknown>>).map(
+    (row) => ({
+      id: String(row.id),
+      name: String(row.name),
+      period: (row.period as ShiftPeriod) || "manhã",
+      dailyMinutes: Number(row.daily_minutes ?? 432),
+      defaultStart: String(row.default_start ?? "08:00"),
+      defaultEnd: String(row.default_end ?? "15:12"),
+      saturdayStart: String(row.saturday_start ?? "08:00"),
+      saturdayEnd: String(row.saturday_end ?? "15:12"),
+      defaultOffWeekday: Number(row.default_off_weekday ?? 6),
+      pauses: Array.isArray(row.pauses_json) ? (row.pauses_json as PauseBlock[]) : [],
+      saturdayPauses: Array.isArray(row.saturday_pauses_json)
+        ? (row.saturday_pauses_json as PauseBlock[])
+        : null,
+      countsForVoice: row.counts_for_voice === undefined ? true : Boolean(row.counts_for_voice),
+      active: Boolean(row.active ?? true),
+      sortOrder: Number(row.sort_order ?? 1),
+    })
+  );
+
+  const shifts: CallCenterShift[] = ((shiftsRes.data || []) as Array<Record<string, unknown>>).map(
+    (row) => ({
+      id: String(row.id),
+      agentId: String(row.agent_id),
+      shiftDate: String(row.shift_date),
+      isOff: Boolean(row.is_off),
+      startTime: row.start_time ? String(row.start_time) : null,
+      endTime: row.end_time ? String(row.end_time) : null,
+      customPauses: Array.isArray(row.custom_pauses_json)
+        ? (row.custom_pauses_json as PauseBlock[])
+        : null,
+    })
+  );
+
+  const absences: TeamAbsence[] = ((absencesRes.data || []) as Array<Record<string, unknown>>).map(
+    (row) => ({
+      id: String(row.id),
+      personId: String(row.person_id),
+      personName: String(row.person_name),
+      sector: (row.sector as SectorType) || "call_center",
+      reasonType: (row.reason_type as AbsenceReasonType) || "outro",
+      reasonDetail: row.reason_detail ? String(row.reason_detail) : "",
+      startDate: String(row.start_date),
+      endDate: String(row.end_date),
+      impactSchedule: Boolean(row.impact_schedule ?? true),
+      createdAt: String(row.created_at ?? new Date().toISOString()),
+    })
+  );
+
+  const shiftMap = buildShiftMap(shifts);
+  const workingAgents: Array<{
+    name: string;
+    startTime: string;
+    endTime: string;
+    pausesText: string;
+    hasSoldVacation: boolean;
+  }> = [];
+  const absentAgents: Array<{ agent: CallCenterAgent; absence: TeamAbsence }> = [];
+  const specialOffAgents: CallCenterAgent[] = [];
+  const fixedSaturdayOffAgents: CallCenterAgent[] = [];
+
+  for (const agent of agents) {
+    const activeAbsence = findAbsenceForPersonOnDate(
+      agent.id,
+      saturdayIso,
+      absences,
+      true
+    );
+    if (activeAbsence) {
+      absentAgents.push({ agent, absence: activeAbsence });
+      continue;
+    }
+
+    const explicitShift = shiftMap.get(`${agent.id}__${saturdayIso}`);
+    const resolved = resolveAgentShiftForDate(agent, saturdayIso, 6, shiftMap);
+
+    if (resolved.isOff) {
+      if (explicitShift?.isOff) {
+        specialOffAgents.push(agent);
+      } else {
+        fixedSaturdayOffAgents.push(agent);
+      }
+      continue;
+    }
+
+    const startTime = resolved.startTime || agent.saturdayStart;
+    const endTime = resolved.endTime || agent.saturdayEnd;
+    const pausesSource =
+      resolved.customPauses ??
+      (agent.saturdayPauses && agent.saturdayPauses.length > 0
+        ? agent.saturdayPauses
+        : agent.pauses);
+    const absPauses = getAbsolutePauseWindows(
+      timeToMinutes(startTime),
+      timeToMinutes(endTime),
+      pausesSource
+    );
+    const pausesText =
+      absPauses.length > 0
+        ? absPauses
+            .map((p) => formatSaturdayPauseLabel(p.label, p.startLabel, p.endLabel))
+            .join(" · ")
+        : "Sem pausas cadastradas";
+
+    const soldVac = absences.some(
+      (ab) =>
+        ab.personId === agent.id &&
+        ab.reasonType === "ferias" &&
+        !ab.impactSchedule
+    );
+
+    workingAgents.push({
+      name: agent.name,
+      startTime,
+      endTime,
+      pausesText,
+      hasSoldVacation: soldVac,
+    });
+  }
+
+  const specialDate = specialDatesRes.data as
+    | { kind?: string | null; title?: string | null }
+    | null;
+
+  if (!options.manual && specialDate?.kind === "feriado" && workingAgents.length === 0) {
+    return {
+      sent: false,
+      skipped: true,
+      saturdayDate: saturdayIso,
+      recipients: [],
+      error: null,
+    };
+  }
+
+  const cdMembers = ((cdMembersRes.data || []) as Array<Record<string, unknown>>).map(
+    (r) => ({
+      id: String(r.id),
+      name: String(r.name),
+      defaultSchedule: String(r.default_schedule ?? "08h às 18h"),
+    })
+  );
+  const cdShiftByMember = new Map<
+    string,
+    { works: boolean; compOffDate: string | null }
+  >();
+  for (const r of (cdShiftsRes.data || []) as Array<Record<string, unknown>>) {
+    cdShiftByMember.set(String(r.member_id), {
+      works: Boolean(r.works),
+      compOffDate: r.comp_off_date ? String(r.comp_off_date) : null,
+    });
+  }
+
+  const scheduledCd: Array<{
+    id: string;
+    name: string;
+    defaultSchedule: string;
+    compOffDate: string;
+  }> = [];
+  const offCdMembers: Array<{ id: string; name: string }> = [];
+
+  for (const m of cdMembers) {
+    const sh = cdShiftByMember.get(m.id);
+    if (sh?.works) {
+      scheduledCd.push({
+        ...m,
+        compOffDate: sh.compOffDate || getDefaultCompOffMonday(saturdayIso),
+      });
+    } else {
+      offCdMembers.push({ id: m.id, name: m.name });
+    }
+  }
+
+  const brSatDate = formatBrDate(saturdayIso);
+  const shortSatDate = formatDayMonth(saturdayIso);
+
+  // Caso nenhuma Control Desk esteja escalada para esse sábado
+  if (scheduledCd.length === 0) {
+    if (options.manual) {
+      return {
+        sent: false,
+        skipped: false,
+        saturdayDate: saturdayIso,
+        recipients: [],
+        error: `Nenhuma Control Desk escalada para o sábado ${brSatDate} na aba Control Desk.`,
+      };
+    }
+
+    const dedupMissing = `saturday_scale_cd_missing:${referenceDateIso}:${saturdayIso}`;
+    const alreadyWarned = await supabase
+      .from("discord_alert_log")
+      .select("id")
+      .eq("dedup_key", dedupMissing)
+      .maybeSingle();
+    if (alreadyWarned.data) {
+      return {
+        sent: false,
+        skipped: true,
+        saturdayDate: saturdayIso,
+        recipients: [],
+        error: null,
+      };
+    }
+
+    const validManagers = cfg.managerDiscordIds.filter((m) =>
+      isValidSnowflake(m.discordUserId)
+    );
+    const yuriTarget =
+      validManagers.find((m) =>
+        normalizePersonMatchKey(m.name).includes("yuri")
+      ) || validManagers[0];
+
+    if (!yuriTarget) {
+      return {
+        sent: false,
+        skipped: true,
+        saturdayDate: saturdayIso,
+        recipients: [],
+        error: "Nenhuma Control Desk escalada e nenhum gestor com Discord ID.",
+      };
+    }
+
+    const dm = await openDiscordDmChannel(cfg.botToken, yuriTarget.discordUserId.trim());
+    if (!dm.ok || !dm.channelId) {
+      return {
+        sent: false,
+        skipped: false,
+        saturdayDate: saturdayIso,
+        recipients: [],
+        error: dm.error || "Erro ao abrir DM de aviso para gestor.",
+      };
+    }
+
+    const warnTitle = `⚠️ Nenhuma Control Desk escalada — Sábado ${brSatDate}`;
+    const sendRes = await postToDiscordBotChannel({
+      botToken: cfg.botToken,
+      targetChannelId: dm.channelId,
+      embed: {
+        title: warnTitle,
+        description: `A rotina automática Qui/Sex tentou enviar a escala do sábado **${brSatDate}**, mas ninguém está marcado como escalado na aba **Control Desk**.\n\nDefina a responsável no sistema para que ela receba a escala.`,
+        color: COLORS.queue,
+        footer: { text: "Lord Voldemort · Rotina Qui/Sex → Control Desk 🐍" },
+        timestamp: new Date().toISOString(),
+      },
+      buttons: [
+        {
+          type: 1,
+          components: [
+            {
+              type: 2,
+              style: 5,
+              label: "🗺️ Abrir Mapa do Maroto",
+              url: MAPA_DO_MAROTO_URL,
+            },
+          ],
+        },
+      ],
+    });
+
+    await supabase.from("discord_alert_log").insert({
+      id: randomUUID(),
+      snapshot_date: referenceDateIso,
+      dedup_key: dedupMissing,
+      alert_type: "saturday_scale_cd",
+      severity: "warning",
+      title: warnTitle.slice(0, 200),
+      summary: `Aviso enviado para ${yuriTarget.name}: sem Control Desk escalada para ${brSatDate}.`,
+      operator_name: yuriTarget.name,
+      channel_id: dm.channelId,
+      discord_message_id: sendRes.messageId,
+      status: sendRes.ok ? "sent" : "failed",
+      error_message: sendRes.ok ? null : (sendRes.error || "Falha ao enviar DM").slice(0, 450),
+    });
+
+    return {
+      sent: sendRes.ok,
+      skipped: false,
+      saturdayDate: saturdayIso,
+      recipients: sendRes.ok ? [yuriTarget.name] : [],
+      error: sendRes.ok ? null : sendRes.error || "Falha ao enviar aviso.",
+    };
+  }
+
+  // Agrupar colaboradores por turno
+  const groupMap = new Map<string, typeof workingAgents>();
+  for (const w of workingAgents) {
+    const key = `${w.startTime} – ${w.endTime}`;
+    const list = groupMap.get(key) || [];
+    list.push(w);
+    groupMap.set(key, list);
+  }
+  const sortedGroups = Array.from(groupMap.entries()).sort(([a], [b]) =>
+    a.localeCompare(b)
+  );
+
+  const refWd = getWeekday(referenceDateIso);
+  const reminderLabel = options.manual
+    ? "Envio Manual"
+    : refWd === 4
+      ? "Lembrete de Quinta-feira"
+      : refWd === 5
+        ? "Confirmação de Sexta-feira"
+        : "Atualização da Escala";
+
+  const fields: Array<{ name: string; value: string; inline?: boolean }> = [];
+  for (const [shiftLabel, list] of sortedGroups) {
+    const sortedList = list.slice().sort((a, b) => a.name.localeCompare(b.name, "pt-BR"));
+    const lines = sortedList.map((item) => {
+      const note = item.hasSoldVacation ? " *(férias vendidas — trabalha normal)*" : "";
+      return `• **${item.name}**${note} — Pausas: ${item.pausesText}`;
+    });
+    let value = "";
+    for (const line of lines) {
+      const candidate = value ? `${value}\n${line}` : line;
+      if (candidate.length > 1000) {
+        value += "\n…";
+        break;
+      }
+      value = candidate;
+    }
+    fields.push({
+      name: `⏰ Turno ${shiftLabel} (${list.length} ${list.length === 1 ? "pessoa" : "pessoas"})`,
+      value: value || "—",
+      inline: false,
+    });
+  }
+
+  const cdLines = scheduledCd.map(
+    (m) =>
+      `• **${m.name}:** ${m.defaultSchedule} *(folga compensatória: ${formatBrDate(m.compOffDate)})*`
+  );
+  if (offCdMembers.length > 0) {
+    cdLines.push(`• **Folga:** ${offCdMembers.map((m) => m.name).join(", ")}`);
+  }
+  fields.push({
+    name: "🎧 Control Desk",
+    value: cdLines.join("\n").slice(0, 1020),
+    inline: false,
+  });
+
+  const totalOff =
+    absentAgents.length + specialOffAgents.length + fixedSaturdayOffAgents.length;
+  const offLines: string[] = [];
+  if (absentAgents.length > 0) {
+    const byReason = new Map<string, string[]>();
+    for (const { agent, absence } of absentAgents) {
+      const lbl = ABSENCE_REASON_META[absence.reasonType]?.label || "Ausência";
+      const arr = byReason.get(lbl) || [];
+      arr.push(
+        `${agent.name} (${formatDayMonth(absence.startDate)}–${formatDayMonth(absence.endDate)})`
+      );
+      byReason.set(lbl, arr);
+    }
+    for (const [lbl, items] of Array.from(byReason.entries())) {
+      offLines.push(`• **${lbl}:** ${items.join(", ")}`);
+    }
+  }
+  if (specialOffAgents.length > 0) {
+    offLines.push(
+      `• **Folga especial (${shortSatDate}):** ${specialOffAgents
+        .map((a) => a.name)
+        .sort((a, b) => a.localeCompare(b, "pt-BR"))
+        .join(", ")}`
+    );
+  }
+  if (fixedSaturdayOffAgents.length > 0) {
+    offLines.push(
+      `• **Folga fixa sábado:** ${fixedSaturdayOffAgents
+        .map((a) =>
+          a.period === "estagiário" ? `${a.name} (estagiário)` : a.name
+        )
+        .sort((a, b) => a.localeCompare(b, "pt-BR"))
+        .join(", ")}`
+    );
+  }
+  if (offLines.length > 0) {
+    fields.push({
+      name: `🏖️ Folgas & Férias (${totalOff})`,
+      value: offLines.join("\n").slice(0, 1020),
+      inline: false,
+    });
+  }
+
+  const embed: DiscordEmbed = {
+    title: `📅 Escala do Sábado — ${brSatDate}`,
+    description: `Olá **${scheduledCd.map((c) => c.name).join(" e ")}**! Segue a escala atualizada para o sábado **${brSatDate}** (*${reminderLabel}*).\n💬 **Operação de Sábado:** Todos os **${workingAgents.length} colaboradores** atuam no **Chat (atendimento ao cliente)**.`,
+    color: COLORS.saturday_scale_cd,
+    fields: fields.slice(0, 25),
+    footer: { text: "Lord Voldemort · Rotina Qui/Sex → Control Desk 🐍" },
+    timestamp: new Date().toISOString(),
+  };
+
+  const opLinks = (opLinksRes.data || []) as Array<{
+    operator_key: string;
+    operator_name: string;
+    discord_user_id: string;
+  }>;
+
+  const delivered: string[] = [];
+  const errors: string[] = [];
+  let lastChannelId: string | null = null;
+  let lastMessageId: string | null = null;
+
+  for (const cd of scheduledCd) {
+    const uid = resolveDiscordUserIdByPersonName(cd.name, cfg, opLinks);
+    if (!uid) {
+      errors.push(`${cd.name}: sem Discord User ID cadastrado`);
+      continue;
+    }
+    const dm = await openDiscordDmChannel(cfg.botToken, uid);
+    if (!dm.ok || !dm.channelId) {
+      errors.push(`${cd.name}: ${dm.error || "Erro ao abrir DM"}`);
+      continue;
+    }
+    const sendRes = await postToDiscordBotChannel({
+      botToken: cfg.botToken,
+      targetChannelId: dm.channelId,
+      embed,
+      buttons: [
+        {
+          type: 1,
+          components: [
+            {
+              type: 2,
+              style: 5,
+              label: "🗺️ Abrir Mapa do Maroto",
+              url: MAPA_DO_MAROTO_URL,
+            },
+          ],
+        },
+      ],
+    });
+    if (sendRes.ok) {
+      delivered.push(cd.name);
+      lastChannelId = dm.channelId;
+      lastMessageId = sendRes.messageId;
+    } else {
+      errors.push(`${cd.name}: ${sendRes.error || "Falha ao enviar DM"}`);
+    }
+  }
+
+  const effectiveDedup = options.manual ? `${dedupKey}:${Date.now()}` : dedupKey;
+  const errStr = errors.length > 0 ? errors.join(" | ").slice(0, 450) : null;
+
+  await supabase.from("discord_alert_log").insert({
+    id: randomUUID(),
+    snapshot_date: referenceDateIso,
+    dedup_key: effectiveDedup,
+    alert_type: "saturday_scale_cd",
+    severity: "info",
+    title: `Escala do Sábado ${brSatDate} (${reminderLabel})`.slice(0, 200),
+    summary:
+      delivered.length > 0
+        ? `Enviada para ${delivered.join(", ")} (${workingAgents.length} escalados no Chat).`
+        : `Falha ao enviar para ${scheduledCd.map((c) => c.name).join(", ")}.`,
+    operator_name: (delivered.join(", ") || scheduledCd.map((c) => c.name).join(", ")).slice(0, 120),
+    channel_id: lastChannelId,
+    discord_message_id: lastMessageId,
+    status: delivered.length > 0 ? "sent" : "failed",
+    error_message: errStr,
+  });
+
+  return {
+    sent: delivered.length > 0,
+    skipped: false,
+    saturdayDate: saturdayIso,
+    recipients: delivered,
+    error: delivered.length > 0 ? null : errStr || "Nenhum destinatário recebeu a escala.",
+  };
 }

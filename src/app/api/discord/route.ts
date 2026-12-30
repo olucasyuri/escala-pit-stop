@@ -13,6 +13,7 @@ import {
   sendAgendaEodReportToDiscord,
   sendAllRecipientsDiscordTest,
   sendDailyMapToDiscord,
+  sendSaturdayScaleToControlDesk,
   sendSingleUserDiscordTest,
   sendVoldemortDiscordTest,
   sendWatchlistReportToDiscord,
@@ -100,6 +101,8 @@ export async function PUT(request: NextRequest) {
       shiftLateToleranceMin?: number;
       alertWeeklyLateReportEnabled?: boolean;
       weeklyLateReportTime?: string;
+      alertSaturdayScaleCdEnabled?: boolean;
+      saturdayScaleCdTime?: string;
       alertDailyMapEnabled?: boolean;
       queueMinWaiting?: number;
       queueCooldownMin?: number;
@@ -189,6 +192,12 @@ export async function PUT(request: NextRequest) {
       )
         ? String(body.weeklyLateReportTime).trim()
         : "18:30",
+      alert_saturday_scale_cd_enabled: body.alertSaturdayScaleCdEnabled !== false,
+      saturday_scale_cd_time: /^\d{2}:\d{2}$/.test(
+        String(body.saturdayScaleCdTime || "").trim()
+      )
+        ? String(body.saturdayScaleCdTime).trim()
+        : "09:00",
       alert_daily_map_enabled: Boolean(body.alertDailyMapEnabled),
       queue_min_waiting: Math.max(1, Math.min(20, Number(body.queueMinWaiting ?? 3))),
       queue_cooldown_min: Math.max(1, Math.min(60, Number(body.queueCooldownMin ?? 15))),
@@ -423,6 +432,31 @@ export async function POST(request: NextRequest) {
         );
       }
       return NextResponse.json({ ok: true });
+    }
+
+    if (body?.action === "send_saturday_scale_cd") {
+      const res = await sendSaturdayScaleToControlDesk(supabase, {
+        saturdayDateIso:
+          body.date && /^\d{4}-\d{2}-\d{2}$/.test(body.date)
+            ? body.date
+            : undefined,
+        manual: true,
+      });
+      if (!res.sent) {
+        return NextResponse.json(
+          {
+            error:
+              res.error ||
+              "Falha ao enviar Escala de Sábado para Control Desk.",
+          },
+          { status: 400 }
+        );
+      }
+      return NextResponse.json({
+        ok: true,
+        saturdayDate: res.saturdayDate,
+        recipients: res.recipients,
+      });
     }
 
     if (body?.action === "agenda_eod_report") {

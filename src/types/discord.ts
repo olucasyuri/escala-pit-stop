@@ -26,6 +26,7 @@ export type DiscordAlertType =
   | "pev_vacation_month"
   | "pev_dayoff_daily"
   | "pev_point_gap"
+  | "saturday_scale_cd"
   | "test";
 
 export type DiscordAlertSeverity = "info" | "warning" | "critical";
@@ -105,6 +106,8 @@ export interface DiscordBotConfigPublic {
   shiftLateToleranceMin: number;
   alertWeeklyLateReportEnabled: boolean;
   weeklyLateReportTime: string;
+  alertSaturdayScaleCdEnabled: boolean;
+  saturdayScaleCdTime: string;
   alertDailyMapEnabled: boolean;
   queueMinWaiting: number;
   queueCooldownMin: number;

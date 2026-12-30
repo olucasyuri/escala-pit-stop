@@ -169,6 +169,10 @@ const ALERT_TYPE_META: Record<
     label: "Gap Ponto PEV",
     cls: "bg-rose-100 text-rose-900 border-rose-300",
   },
+  saturday_scale_cd: {
+    label: "Escala Sábado CD",
+    cls: "bg-emerald-100 text-emerald-900 border-emerald-300",
+  },
   test: {
     label: "Teste",
     cls: "bg-sky-100 text-sky-800 border-sky-200",
@@ -206,6 +210,8 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
   const [shiftLateToleranceMin, setShiftLateToleranceMin] = useState(5);
   const [alertWeeklyLateReport, setAlertWeeklyLateReport] = useState(true);
   const [weeklyLateReportTime, setWeeklyLateReportTime] = useState("18:30");
+  const [alertSaturdayScaleCd, setAlertSaturdayScaleCd] = useState(true);
+  const [saturdayScaleCdTime, setSaturdayScaleCdTime] = useState("09:00");
   const [alertDailyMap, setAlertDailyMap] = useState(false);
   const [queueMinWaiting, setQueueMinWaiting] = useState(3);
   const [queueCooldownMin, setQueueCooldownMin] = useState(15);
@@ -270,6 +276,8 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
       setShiftLateToleranceMin(d.config.shiftLateToleranceMin ?? 5);
       setAlertWeeklyLateReport(d.config.alertWeeklyLateReportEnabled ?? true);
       setWeeklyLateReportTime(d.config.weeklyLateReportTime || "18:30");
+      setAlertSaturdayScaleCd(d.config.alertSaturdayScaleCdEnabled ?? true);
+      setSaturdayScaleCdTime(d.config.saturdayScaleCdTime || "09:00");
       setAlertDailyMap(d.config.alertDailyMapEnabled);
       setQueueMinWaiting(d.config.queueMinWaiting);
       setQueueCooldownMin(d.config.queueCooldownMin);
@@ -373,6 +381,8 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
           shiftLateToleranceMin,
           alertWeeklyLateReportEnabled: alertWeeklyLateReport,
           weeklyLateReportTime,
+          alertSaturdayScaleCdEnabled: alertSaturdayScaleCd,
+          saturdayScaleCdTime,
           alertDailyMapEnabled: alertDailyMap,
           queueMinWaiting,
           queueCooldownMin,
@@ -460,7 +470,8 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
       | "send_daily_map"
       | "refresh_live_panel"
       | "check_lateness_now"
-      | "send_weekly_late_report",
+      | "send_weekly_late_report"
+      | "send_saturday_scale_cd",
     successMsg: string
   ) => {
     setBusyAction(action);
@@ -474,6 +485,8 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
       const json = (await res.json()) as {
         ok?: boolean;
         error?: string;
+        saturdayDate?: string;
+        recipients?: string[];
         result?: { sentCount?: number; checkedCount?: number; lateFound?: number; alertsSent?: number };
       };
       if (!res.ok || !json.ok) {
@@ -485,6 +498,12 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
         onToast(
           `Atrasos checados (${json.result?.checkedCount ?? 0} avaliados · ${json.result?.lateFound ?? 0} atrasos · ${json.result?.alertsSent ?? 0} enviados)!`
         );
+      } else if (action === "send_saturday_scale_cd") {
+        const who =
+          Array.isArray(json.recipients) && json.recipients.length > 0
+            ? json.recipients.join(", ")
+            : "Control Desk escalada";
+        onToast(`📅 Escala do sábado enviada no Discord para ${who}!`);
       } else {
         onToast(successMsg);
       }
@@ -760,6 +779,24 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
                     <MapIcon className="h-3.5 w-3.5" />
                   )}
                   📊 Relatório Semanal
+                </button>
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={() =>
+                    void runAction(
+                      "send_saturday_scale_cd",
+                      "📅 Escala do sábado enviada para a Control Desk escalada!"
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-300/40 bg-emerald-500/25 px-3 py-2 text-xs font-bold text-emerald-100 hover:bg-emerald-500/40 disabled:opacity-60"
+                >
+                  {busyAction === "send_saturday_scale_cd" ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Send className="h-3.5 w-3.5" />
+                  )}
+                  📅 Escala Sábado (CD)
                 </button>
                 <button
                   type="button"
@@ -1335,6 +1372,7 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
                     ["🔙 Demora > 5m p/ voltar após ponto", alertPauseAudit, setAlertPauseAudit],
                     [`🕐 Atraso na entrada (> ${shiftLateToleranceMin}m)`, alertShiftLate, setAlertShiftLate],
                     [`📊 Relatório semanal toda sexta (${weeklyLateReportTime})`, alertWeeklyLateReport, setAlertWeeklyLateReport],
+                    [`📅 Escala do sábado → Control Desk (Qui e Sex ${saturdayScaleCdTime})`, alertSaturdayScaleCd, setAlertSaturdayScaleCd],
                   ].map(([lbl, checked, setter]) => (
                     <label
                       key={String(lbl)}
@@ -1367,7 +1405,7 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
                   />
                 </label>
 
-                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
                   <div>
                     <label className="block text-[10px] font-bold text-slate-600">
                       Tel. Verm. (m)
@@ -1424,6 +1462,19 @@ export function DiscordBotTab({ isAdmin, agents, onToast }: DiscordBotTabProps) 
                       disabled={!isAdmin}
                       placeholder="18:30"
                       onChange={(e) => setWeeklyLateReportTime(e.target.value)}
+                      className="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-600">
+                      Qui/Sex Sáb. (HH:MM)
+                    </label>
+                    <input
+                      type="text"
+                      value={saturdayScaleCdTime}
+                      disabled={!isAdmin}
+                      placeholder="09:00"
+                      onChange={(e) => setSaturdayScaleCdTime(e.target.value)}
                       className="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-xs"
                     />
                   </div>
