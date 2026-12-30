@@ -12,6 +12,9 @@ export const WORKDESK_TV_BASE = "https://signal-squad-ia-01.hostsoftcom.cloud";
 export const WORKDESK_TV_HASH =
   process.env.WORKDESK_TV_HASH ||
   "03bde305674add6b859e8056493a27faf85774103a659e42dde9073f596d2ce4";
+export const WORKDESK_CHAT_TV_HASH =
+  process.env.WORKDESK_CHAT_TV_HASH ||
+  "b3f62767b35befc252b57fe17637f48527cba7ea6924bad6ba356b494bdb6c24";
 export const WORKDESK_SYNC_SECRET =
   process.env.WORKDESK_SYNC_SECRET || "wd-sync-03bde305674add6b";
 
@@ -360,6 +363,48 @@ export async function fetchWorkdeskLiveSnapshot(): Promise<WorkdeskLiveSnapshot>
       };
     }),
   };
+}
+
+export async function fetchWorkdeskChatRequesters(): Promise<WorkdeskRequester[]> {
+  const url = `${WORKDESK_TV_BASE}/api/tv/public/${WORKDESK_CHAT_TV_HASH}/snapshot?view=0`;
+  const res = await fetch(url, {
+    headers: {
+      Accept: "application/json",
+      "User-Agent": "MapaDoMarotoOps/1.0",
+    },
+    cache: "no-store",
+    signal: AbortSignal.timeout(12000),
+  });
+
+  if (!res.ok) {
+    throw new Error(`TV Chat retornou HTTP ${res.status}.`);
+  }
+
+  const snap = (await res.json()) as Record<string, unknown>;
+  const reqRaw = Array.isArray(snap.requesters) ? snap.requesters : [];
+
+  return reqRaw.map((item): WorkdeskRequester => {
+    const r = (item || {}) as Record<string, unknown>;
+    const actRaw = Array.isArray(r.activeOperators) ? r.activeOperators : [];
+    const activeOperators: WorkdeskRequesterOperator[] = actRaw.map((ao) => {
+      const aObj = (ao || {}) as Record<string, unknown>;
+      const rawOpName = String(aObj.name || "Operador");
+      return {
+        name: cleanWorkdeskOperatorDisplayName(rawOpName),
+        normalizedKey: normalizeWorkdeskOperatorKey(rawOpName),
+        inCall: false,
+        inChat: true,
+        liveTalkSeconds: null,
+      };
+    });
+    return {
+      name: String(r.name || "Cliente").trim(),
+      count: Math.max(0, Math.round(num(r.count, 0))),
+      callsToday: 0,
+      activeTicketCount: Math.max(0, Math.round(num(r.activeTicketCount, 0))),
+      activeOperators,
+    };
+  });
 }
 
 export async function persistWorkdeskSnapshotIfAllowed(

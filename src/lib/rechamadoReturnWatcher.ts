@@ -1,7 +1,7 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { getBrtClockInfo } from "@/lib/workdeskTv";
 import { sendRechamadoReturnedToDiscord } from "@/lib/discordVoldemort";
-import type { WorkdeskLiveSnapshot } from "@/types/workdesk";
+import type { WorkdeskLiveSnapshot, WorkdeskRequester } from "@/types/workdesk";
 import type {
   RechamadoChannel,
   RechamadoTratativa,
@@ -149,7 +149,8 @@ function getLatestRowsByClient(rows: RawTratativaWatcherRow[]): RawTratativaWatc
 
 export async function checkSameDayReturnsFromTv(
   supabase: SupabaseClient,
-  live: WorkdeskLiveSnapshot
+  live: WorkdeskLiveSnapshot,
+  chatRequesters: WorkdeskRequester[] = []
 ): Promise<{ checked: number; returnedFound: number; alertsSent: number }> {
   try {
     const clock = getBrtClockInfo();
@@ -167,11 +168,77 @@ export async function checkSameDayReturnsFromTv(
       return { checked: 0, returnedFound: 0, alertsSent: 0 };
     }
 
-    const reqs = Array.isArray(live.requestersList) ? live.requestersList : [];
-    const reqByName = new Map<string, (typeof reqs)[number]>();
-    for (const r of reqs) {
-      const nk = normClientName(r.name);
-      if (nk && !reqByName.has(nk)) reqByName.set(nk, r);
+    interface MergedTvRequester {
+      callsToday: number;
+      ticketsToday: number;
+      totalCount: number;
+      activeOperators: WorkdeskRequester["activeOperators"];
+      fromVoice: boolean;
+      fromChat: boolean;
+    }
+
+    const reqByName = new Map<string, MergedTvRequester>();
+    const findOrCreate = (rawName: string): MergedTvRequester | null => {
+      const nk = normClientName(rawName);
+      if (!nk) return null;
+      let existing = reqByName.get(nk);
+      if (!existing && nk.length >= 6) {
+        for (const [rk, rv] of Array.from(reqByName.entries())) {
+          if (rk.length >= 6 && (rk.includes(nk) || nk.includes(rk))) {
+            existing = rv;
+            break;
+          }
+        }
+      }
+      if (!existing) {
+        existing = {
+          callsToday: 0,
+          ticketsToday: 0,
+          totalCount: 0,
+          activeOperators: [],
+          fromVoice: false,
+          fromChat: false,
+        };
+        reqByName.set(nk, existing);
+      }
+      return existing;
+    };
+
+    const voiceReqs = Array.isArray(live.requestersList) ? live.requestersList : [];
+    for (const r of voiceReqs) {
+      const entry = findOrCreate(r.name);
+      if (!entry) continue;
+      const tvCalls = Math.max(0, Number(r.callsToday ?? 0));
+      const tvTotal = Math.max(0, Number(r.count ?? 0));
+      const activeTickets = Math.max(0, Number(r.activeTicketCount ?? 0));
+      const tvTickets = tvTotal > tvCalls ? tvTotal - tvCalls : activeTickets;
+      entry.fromVoice = true;
+      entry.callsToday = Math.max(entry.callsToday, tvCalls);
+      entry.ticketsToday = Math.max(entry.ticketsToday, tvTickets);
+      entry.totalCount = Math.max(entry.totalCount, tvCalls + tvTickets, tvTotal, tvCalls);
+      if (Array.isArray(r.activeOperators)) {
+        entry.activeOperators.push(...r.activeOperators);
+      }
+    }
+
+    for (const r of chatRequesters) {
+      const entry = findOrCreate(r.name);
+      if (!entry) continue;
+      const chatCount = Math.max(
+        0,
+        Number(r.count ?? 0),
+        Number(r.activeTicketCount ?? 0)
+      );
+      entry.fromChat = true;
+      entry.ticketsToday = Math.max(entry.ticketsToday, chatCount);
+      entry.totalCount = Math.max(
+        entry.totalCount,
+        entry.callsToday + entry.ticketsToday,
+        chatCount
+      );
+      if (Array.isArray(r.activeOperators)) {
+        entry.activeOperators.push(...r.activeOperators);
+      }
     }
 
     const nowMs = Date.now();
@@ -198,11 +265,9 @@ export async function checkSameDayReturnsFromTv(
       }
       if (!match) continue;
 
-      const tvCalls = Math.max(0, Number(match.callsToday ?? 0));
-      const tvTotal = Math.max(0, Number(match.count ?? 0));
-      const activeTickets = Math.max(0, Number(match.activeTicketCount ?? 0));
-      const tvTickets = tvTotal > tvCalls ? tvTotal - tvCalls : activeTickets;
-      const newCount = Math.max(tvCalls + tvTickets, tvTotal, tvCalls);
+      const tvCalls = match.callsToday;
+      const tvTickets = match.ticketsToday;
+      const newCount = match.totalCount;
 
       const baseEntries = Math.max(
         Number(raw.baseline_entries_count ?? 0),
@@ -219,11 +284,19 @@ export async function checkSameDayReturnsFromTv(
 
       returnedFound += 1;
       const tratativa = mapWatcherRow(raw);
-      const isLiveNow =
-        Array.isArray(match.activeOperators) &&
-        match.activeOperators.some((o) => o.inCall || o.inChat);
+      const isLiveNow = match.activeOperators.some((o) => o.inCall || o.inChat);
       const currentHandler =
-        match.activeOperators?.[0]?.name || tratativa.currentHandler;
+        match.activeOperators[0]?.name || tratativa.currentHandler;
+      const channels: RechamadoChannel[] = [];
+      if (match.fromVoice) channels.push("TV_LIVE");
+      if (match.fromChat) channels.push("CHAT");
+      if (channels.length === 0) channels.push("TV_LIVE");
+      const sourceLabel =
+        match.fromVoice && match.fromChat
+          ? "TV Voz + TV Chat"
+          : match.fromChat
+            ? "TV Chat"
+            : "TV Workdesk";
 
       const dispatch = await sendRechamadoReturnedToDiscord(supabase, {
         tratativa,
@@ -233,9 +306,9 @@ export async function checkSameDayReturnsFromTv(
         currentHandler,
         isLiveNow,
         latestReason: isLiveNow
-          ? "Cliente voltou a entrar na TV Workdesk e está em atendimento agora."
-          : "Novo contato detectado na TV Workdesk após finalização.",
-        channels: ["TV_LIVE"],
+          ? `Cliente voltou a entrar na ${sourceLabel} e está em atendimento agora.`
+          : `Novo contato detectado na ${sourceLabel} após finalização.`,
+        channels,
       });
 
       const updPayload: Record<string, unknown> = {

@@ -1976,6 +1976,7 @@ export function RechamadosMonitorTab({
             <button
               type="button"
               onClick={() => setScope("pitstop_involved")}
+              title="Telefonia PITSTOP + Chat Suporte + cruzamentos"
               className={`rounded-lg px-3 py-1.5 text-xs font-bold transition ${
                 scope === "pitstop_involved"
                   ? "bg-white text-slate-900 shadow-sm"

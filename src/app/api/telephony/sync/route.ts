@@ -14,6 +14,7 @@ import {
 import {
   WORKDESK_CAPTURE_RULE_LABEL,
   WORKDESK_SYNC_SECRET,
+  fetchWorkdeskChatRequesters,
   fetchWorkdeskLiveSnapshot,
   getBrtClockInfo,
   persistWorkdeskSnapshotIfAllowed,
@@ -136,7 +137,12 @@ async function handleSync(request: NextRequest) {
 
     let rechamadoReturns = { checked: 0, returnedFound: 0, alertsSent: 0 };
     try {
-      rechamadoReturns = await checkSameDayReturnsFromTv(supabase, live);
+      const chatRequesters = await fetchWorkdeskChatRequesters().catch(() => []);
+      rechamadoReturns = await checkSameDayReturnsFromTv(
+        supabase,
+        live,
+        chatRequesters
+      );
     } catch {
       // detector de retorno nunca bloqueia sync da TV
     }

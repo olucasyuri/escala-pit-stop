@@ -1,7 +1,10 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { getSaoPauloTodayIso, shiftIsoDate } from "@/lib/rhidClient";
 import { loadSofthubsConfig, querySofthubs } from "@/lib/softhubsClient";
-import { fetchWorkdeskLiveSnapshot } from "@/lib/workdeskTv";
+import {
+  fetchWorkdeskChatRequesters,
+  fetchWorkdeskLiveSnapshot,
+} from "@/lib/workdeskTv";
 import { checkSameDayReturnsFromReport } from "@/lib/rechamadoReturnWatcher";
 import {
   EXCLUDED_SOFTHUBS_SECTORS_SQL,
@@ -257,7 +260,8 @@ export async function buildSameDayRechamadosReport(
   let warning: string | null = null;
   let useStaleFallback = false;
   let rawOcs: RawOcRow[] = [];
-  let liveRequesters: WorkdeskRequester[] = [];
+  let liveVoiceRequesters: WorkdeskRequester[] = [];
+  let liveChatRequesters: WorkdeskRequester[] = [];
   const enriched = !fastOnly;
 
   const softhubsPromise = (async () => {
@@ -266,27 +270,56 @@ export async function buildSameDayRechamadosReport(
     }
     const cfg = await loadSofthubsConfig(supabase);
     if (!cfg.enabled || !cfg.username || !cfg.password) {
-      warning = "Integração Softhubs desativada — exibindo apenas dados da TV ao vivo.";
+      warning = "Integração Softhubs desativada — exibindo apenas dados das TVs ao vivo.";
       return;
     }
     try {
       const dateRange = `abertura_data >= '${dateIso}T00:00:00' AND abertura_data < '${nextIso}T00:00:00'`;
       if (scope === "pitstop_involved") {
-        // Passo 1 rápido: busca somente PITSTOP do dia (TELEMARKETING na Agenda Softhubs é comercial/vendas)
-        const pitstopRows = await querySofthubs<RawOcRow>(cfg, {
-          entity: "vw_innovation_incidentes_2",
-          where: `${dateRange} AND fechou_setor = 'PITSTOP'`,
-          perPage: 500,
-          maxPages: 2,
-          timeoutMs: 22000,
-          maxRetries: 3,
-        });
-        rawOcs.push(...pitstopRows);
+        // Passo 1 rápido: busca PITSTOP (Telefone) E CHAT (Suporte) do dia em paralelo
+        const [pitstopRes, chatRes] = await Promise.allSettled([
+          querySofthubs<RawOcRow>(cfg, {
+            entity: "vw_innovation_incidentes_2",
+            where: `${dateRange} AND fechou_setor = 'PITSTOP'`,
+            perPage: 500,
+            maxPages: 2,
+            timeoutMs: 22000,
+            maxRetries: 3,
+          }),
+          querySofthubs<RawOcRow>(cfg, {
+            entity: "vw_innovation_incidentes_2",
+            where: `${dateRange} AND fechou_setor = 'CHAT'`,
+            perPage: 500,
+            maxPages: 2,
+            timeoutMs: 22000,
+            maxRetries: 3,
+          }),
+        ]);
+
+        if (pitstopRes.status === "rejected" && chatRes.status === "rejected") {
+          throw pitstopRes.reason;
+        }
+        const primaryRows: RawOcRow[] = [];
+        const failedPrimary: string[] = [];
+        if (pitstopRes.status === "fulfilled") {
+          primaryRows.push(...pitstopRes.value);
+        } else {
+          failedPrimary.push("PITSTOP");
+        }
+        if (chatRes.status === "fulfilled") {
+          primaryRows.push(...chatRes.value);
+        } else {
+          failedPrimary.push("CHAT");
+        }
+        rawOcs.push(...primaryRows);
+        if (failedPrimary.length > 0) {
+          warning = `Setor(es) lentos no Softhubs neste momento: ${failedPrimary.join(", ")}. Os demais setores foram carregados normalmente.`;
+        }
 
         // Passo 2 ultrarrápido (~0,7s): cruza setores técnicos (exclui Financeiro, Comercial, Cobrança, Upgrade, Desativado, etc.)
         const uniqueClientIds = Array.from(
           new Set(
-            pitstopRows
+            primaryRows
               .map((r) => String(r.id ?? "").trim())
               .filter((id) => /^\d+$/.test(id))
           )
@@ -407,13 +440,17 @@ export async function buildSameDayRechamadosReport(
 
   const tvPromise = (async () => {
     if (dateIso !== todayIso) return;
-    try {
-      const live = await fetchWorkdeskLiveSnapshot();
-      liveRequesters = Array.isArray(live.requestersList)
-        ? live.requestersList
+    const [voiceRes, chatRes] = await Promise.allSettled([
+      fetchWorkdeskLiveSnapshot(),
+      fetchWorkdeskChatRequesters(),
+    ]);
+    if (voiceRes.status === "fulfilled") {
+      liveVoiceRequesters = Array.isArray(voiceRes.value.requestersList)
+        ? voiceRes.value.requestersList
         : [];
-    } catch {
-      // TV ao vivo é complementar — falha silenciosa não derruba a tela
+    }
+    if (chatRes.status === "fulfilled") {
+      liveChatRequesters = Array.isArray(chatRes.value) ? chatRes.value : [];
     }
   })();
 
@@ -436,8 +473,28 @@ export async function buildSameDayRechamadosReport(
     entries: RechamadoEntryItem[];
     tvCallsToday: number;
     tvTicketsToday: number;
+    chatTvCount: number;
     liveOperators: RechamadoLiveOperator[];
   }
+
+  const mergeLiveOperator = (
+    bucket: ClientBucket,
+    op: RechamadoLiveOperator
+  ) => {
+    const opKey = normalizeClientNameKey(op.name);
+    const prev = bucket.liveOperators.find(
+      (x) => normalizeClientNameKey(x.name) === opKey
+    );
+    if (prev) {
+      prev.inCall = prev.inCall || op.inCall;
+      prev.inChat = prev.inChat || op.inChat;
+      if (op.liveTalkSeconds !== null && op.liveTalkSeconds !== undefined) {
+        prev.liveTalkSeconds = op.liveTalkSeconds;
+      }
+      return;
+    }
+    bucket.liveOperators.push({ ...op });
+  };
 
   const buckets = new Map<string, ClientBucket>();
   const keyByNameKey = new Map<string, string>();
@@ -494,6 +551,7 @@ export async function buildSameDayRechamadosReport(
         entries: [],
         tvCallsToday: 0,
         tvTicketsToday: 0,
+        chatTvCount: 0,
         liveOperators: [],
       };
       buckets.set(cKey, bucket);
@@ -527,8 +585,8 @@ export async function buildSameDayRechamadosReport(
     });
   }
 
-  // Cruza com solicitantes ao vivo / reincidentes da TV Workdesk
-  for (const req of liveRequesters) {
+  // Cruza com solicitantes ao vivo / reincidentes da TV Voz (Workdesk)
+  for (const req of liveVoiceRequesters) {
     const reqName = String(req.name || "").trim();
     if (isInternalSoftcomClient(reqName)) continue;
     const reqNorm = normalizeClientNameKey(reqName);
@@ -574,6 +632,7 @@ export async function buildSameDayRechamadosReport(
         entries: [],
         tvCallsToday: tvPhoneCalls,
         tvTicketsToday: tvTickets,
+        chatTvCount: 0,
         liveOperators: [],
       };
       buckets.set(ck, bucket);
@@ -585,7 +644,7 @@ export async function buildSameDayRechamadosReport(
       bucket.tvTicketsToday = Math.max(bucket.tvTicketsToday, tvTickets);
       if (hasLiveOps) {
         for (const op of req.activeOperators) {
-          bucket.liveOperators.push({
+          mergeLiveOperator(bucket, {
             name: op.name,
             inCall: Boolean(op.inCall),
             inChat: Boolean(op.inChat),
@@ -621,6 +680,88 @@ export async function buildSameDayRechamadosReport(
     }
   }
 
+  // Cruza com solicitantes ao vivo / reincidentes da TV Chat
+  for (const req of liveChatRequesters) {
+    const reqName = String(req.name || "").trim();
+    if (isInternalSoftcomClient(reqName)) continue;
+    const reqNorm = normalizeClientNameKey(reqName);
+    if (!reqNorm) continue;
+
+    let targetKey = keyByNameKey.get(reqNorm) || null;
+    if (!targetKey && reqNorm.length >= 6) {
+      for (const [nk, ck] of Array.from(keyByNameKey.entries())) {
+        if (nk.length >= 6 && (nk.includes(reqNorm) || reqNorm.includes(nk))) {
+          targetKey = ck;
+          break;
+        }
+      }
+    }
+
+    let bucket = targetKey ? buckets.get(targetKey) : undefined;
+    const chatCount = Math.max(
+      0,
+      Number(req.count ?? 0),
+      Number(req.activeTicketCount ?? 0)
+    );
+    const hasLiveOps = Array.isArray(req.activeOperators) && req.activeOperators.length > 0;
+    const adjustedChatCount = Math.max(
+      0,
+      chatCount - getExcludedFinComCount(reqNorm)
+    );
+
+    if (!bucket && adjustedChatCount >= 2) {
+      const ck = `tv:${reqNorm}`;
+      bucket = {
+        clientKey: ck,
+        clientId: null,
+        clientName: reqName,
+        nameKey: reqNorm,
+        cityUf: "",
+        entries: [],
+        tvCallsToday: 0,
+        tvTicketsToday: chatCount,
+        chatTvCount: chatCount,
+        liveOperators: [],
+      };
+      buckets.set(ck, bucket);
+      keyByNameKey.set(reqNorm, ck);
+    }
+
+    if (bucket) {
+      bucket.chatTvCount = Math.max(bucket.chatTvCount, chatCount);
+      bucket.tvTicketsToday = Math.max(bucket.tvTicketsToday, chatCount);
+      if (hasLiveOps) {
+        for (const op of req.activeOperators) {
+          mergeLiveOperator(bucket, {
+            name: op.name,
+            inCall: false,
+            inChat: true,
+            liveTalkSeconds: null,
+          });
+        }
+      }
+      if (bucket.entries.length === 0 && adjustedChatCount >= 2) {
+        const liveHandler = bucket.liveOperators[0]?.name || "Em fila / Chat";
+        bucket.entries.push({
+          ocId: null,
+          channel: "CHAT",
+          timeHHMM: "agora",
+          isOpen: true,
+          owner: liveHandler,
+          openedBy: "TV Chat",
+          reasonTitle: fastOnly
+            ? `${chatCount} chat(s) hoje (buscando OCs no Softhubs...)`
+            : "Cliente reincidente detectado na TV Chat (sem OC aberta ainda)",
+          reasonFull: `A TV Chat detectou ${chatCount} atendimento(s) deste cliente hoje.`,
+          solutionSummary: "",
+          solutionFull: "",
+          isUrgent: false,
+          signals: ["Reincidente na TV Chat"],
+        });
+      }
+    }
+  }
+
   const clients: SameDayRechamadoClient[] = [];
   for (const bucket of Array.from(buckets.values())) {
     const excludedCount = getExcludedFinComCount(bucket.nameKey);
@@ -634,15 +775,26 @@ export async function buildSameDayRechamadosReport(
     const channels = Array.from(
       new Set<RechamadoChannel>(bucket.entries.map((e) => e.channel))
     );
-    if (bucket.liveOperators.length > 0 && !channels.includes("TV_LIVE")) {
+    if (
+      (bucket.chatTvCount > 0 || bucket.liveOperators.some((o) => o.inChat)) &&
+      !channels.includes("CHAT")
+    ) {
+      channels.push("CHAT");
+    }
+    if (
+      (bucket.tvCallsToday > 0 || bucket.liveOperators.some((o) => o.inCall)) &&
+      !channels.includes("TV_LIVE") &&
+      !channels.includes("PITSTOP")
+    ) {
       channels.push("TV_LIVE");
     }
 
-    const involvesPitstop =
+    const involvesMinhaOperacao =
       channels.includes("PITSTOP") ||
+      channels.includes("CHAT") ||
       channels.includes("TV_LIVE") ||
       bucket.liveOperators.length > 0;
-    if (scope === "pitstop_involved" && !involvesPitstop) continue;
+    if (scope === "pitstop_involved" && !involvesMinhaOperacao) continue;
 
     // Ordena cronologicamente
     const sortedEntries = [...bucket.entries].sort((a, b) => {
@@ -672,8 +824,10 @@ export async function buildSameDayRechamadosReport(
     );
 
     const hasPhoneSide =
-      channels.includes("PITSTOP") || channels.includes("TV_LIVE");
-    const hasChatSide = channels.includes("CHAT");
+      channels.includes("PITSTOP") ||
+      channels.includes("TV_LIVE") ||
+      bucket.tvCallsToday > 0;
+    const hasChatSide = channels.includes("CHAT") || bucket.chatTvCount > 0;
     const crossedChatAndPhone = hasPhoneSide && hasChatSide;
     const hasUrgent = sortedEntries.some((e) => e.isUrgent);
 
@@ -682,10 +836,19 @@ export async function buildSameDayRechamadosReport(
         .reverse()
         .find(
           (e) =>
+            e.ocId !== null &&
+            e.reasonTitle &&
+            e.reasonTitle !== "Motivo não informado"
+        ) ||
+      [...sortedEntries]
+        .reverse()
+        .find(
+          (e) =>
             e.reasonTitle &&
             e.reasonTitle !== "Motivo não informado" &&
             e.channel !== "TV_LIVE"
-        ) || sortedEntries[sortedEntries.length - 1];
+        ) ||
+      sortedEntries[sortedEntries.length - 1];
     const primaryReason = primaryReasonEntry?.reasonTitle || "Motivo não informado";
 
     const latestSolutionEntry = [...sortedEntries]
