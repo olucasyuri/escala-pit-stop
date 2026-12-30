@@ -201,6 +201,19 @@ function fmtShortTimeBrt(iso: string | null): string {
   });
 }
 
+function fmtShortTimeSecBrt(iso: string | null | undefined): string {
+  if (!iso) return "";
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return "";
+  return dt.toLocaleTimeString("pt-BR", {
+    timeZone: "America/Sao_Paulo",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  });
+}
+
 function channelBadge(ch: RechamadoChannel): { label: string; cls: string } {
   if (ch === "CHAT") {
     return {
@@ -297,6 +310,9 @@ export function RechamadosMonitorTab({
   );
   const actionTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const reqSeqRef = useRef(0);
+  const silentRadarBusyRef = useRef(false);
+  const lastRadarSyncRef = useRef(0);
+  const lastTratSyncRef = useRef(0);
   const heldLockRef = useRef<{
     snapshotDate: string;
     clientKey: string;
@@ -512,6 +528,7 @@ export function RechamadosMonitorTab({
         }
         setTratativas(json.tratativas || []);
         setLocks(json.locks || []);
+        lastTratSyncRef.current = Date.now();
         if (!silent) {
           const rec =
             json.discordRecipients && json.discordRecipients.length > 0
@@ -703,7 +720,29 @@ export function RechamadosMonitorTab({
     void loadProgressive(selectedDate, scope, false);
   }, [selectedDate, scope, loadProgressive, loadTratativas]);
 
-  // Sincronização em tempo real entre as 3 Control Desk (tratativas + locks a cada 6s!)
+  const silentRefreshRadar = useCallback(
+    async (dateIso: string, targetScope: RechamadoScope) => {
+      if (silentRadarBusyRef.current) return;
+      const seq = reqSeqRef.current;
+      silentRadarBusyRef.current = true;
+      lastRadarSyncRef.current = Date.now();
+      try {
+        const full = await fetchReport(dateIso, targetScope);
+        if (seq === reqSeqRef.current && full) {
+          setData(full);
+          setEnriching(false);
+          setEnrichFailed(full.enriched === false);
+        }
+      } catch {
+        // atualização silenciosa — mantém dados atuais na tela e tenta no próximo ciclo
+      } finally {
+        silentRadarBusyRef.current = false;
+      }
+    },
+    [fetchReport]
+  );
+
+  // Sincronização em tempo real entre as 3 Control Desk (tratativas + locks a cada 4s!)
   useEffect(() => {
     const id = window.setInterval(() => {
       if (
@@ -712,23 +751,47 @@ export function RechamadosMonitorTab({
       ) {
         void loadTratativas(selectedDate, true);
       }
-    }, 6_000);
+    }, 4_000);
     return () => window.clearInterval(id);
   }, [selectedDate, loadTratativas]);
 
-  // Auto-atualização da TV/radar a cada 60s quando olhando hoje e sem drawer aberto
+  // Auto-atualização silenciosa do radar (TV Voz + TV Chat + Agenda) a cada 20s
+  // Continua rodando mesmo com o Drawer aberto, sem tocar no texto digitado.
   useEffect(() => {
-    if (selectedDate !== todayIso || isDrawerOpen) return;
+    if (selectedDate !== todayIso) return;
     const id = window.setInterval(() => {
       if (
         typeof document === "undefined" ||
         document.visibilityState === "visible"
       ) {
-        void loadProgressive(selectedDate, scope, false);
+        void silentRefreshRadar(selectedDate, scope);
       }
-    }, 60_000);
+    }, 20_000);
     return () => window.clearInterval(id);
-  }, [selectedDate, scope, todayIso, isDrawerOpen, loadProgressive]);
+  }, [selectedDate, scope, todayIso, silentRefreshRadar]);
+
+  // Sincronização imediata ao voltar para a aba / janela
+  useEffect(() => {
+    const syncNow = () => {
+      if (document.visibilityState !== "visible") return;
+      const now = Date.now();
+      if (now - lastTratSyncRef.current >= 3_000) {
+        void loadTratativas(selectedDate, true);
+      }
+      if (
+        selectedDate === todayIso &&
+        now - lastRadarSyncRef.current >= 10_000
+      ) {
+        void silentRefreshRadar(selectedDate, scope);
+      }
+    };
+    document.addEventListener("visibilitychange", syncNow);
+    window.addEventListener("focus", syncNow);
+    return () => {
+      document.removeEventListener("visibilitychange", syncNow);
+      window.removeEventListener("focus", syncNow);
+    };
+  }, [selectedDate, scope, todayIso, loadTratativas, silentRefreshRadar]);
 
   const { latestTratativaByKey, latestTratativaByName } = useMemo(() => {
     const byKey = new Map<string, RechamadoTratativa>();
@@ -1808,7 +1871,8 @@ export function RechamadosMonitorTab({
               ) : isToday ? (
                 <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/20 px-2.5 py-0.5 text-[10px] font-bold text-emerald-200 ring-1 ring-emerald-400/35">
                   <Radio className="h-2.5 w-2.5 animate-pulse" />
-                  Ao vivo · sync 6s
+                  Ao vivo · radar 20s · equipe 4s
+                  {data?.syncedAt ? ` · ${fmtShortTimeSecBrt(data.syncedAt)}` : ""}
                 </span>
               ) : null}
             </div>

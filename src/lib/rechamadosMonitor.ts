@@ -209,14 +209,16 @@ function buildProblemSummary(params: {
   return `${pieces.join(". ")}.`;
 }
 
-const REPORT_CACHE_TTL_MS = 90_000;
+const REPORT_CACHE_TTL_MS = 15_000;
 const REPORT_STALE_TTL_MS = 15 * 60_000;
-const CROSS_CACHE_TTL_MS = 5 * 60_000;
+const CROSS_CACHE_TTL_MS = 60_000;
 
 const reportCache = new Map<
   string,
   { fetchedAt: number; data: RechamadosMonitorResponse }
 >();
+
+const inFlightReports = new Map<string, Promise<RechamadosMonitorResponse>>();
 
 const crossCache = new Map<
   string,
@@ -237,11 +239,9 @@ export async function buildSameDayRechamadosReport(
     options.dateIso && /^\d{4}-\d{2}-\d{2}$/.test(options.dateIso)
       ? options.dateIso
       : todayIso;
-  const nextIso = shiftIsoDate(dateIso, 1);
   const scope: RechamadoScope =
     options.scope === "all" ? "all" : "pitstop_involved";
   const fastOnly = Boolean(options.fastOnly) && dateIso === todayIso;
-
   const cacheKey = `${dateIso}:${scope}`;
   const cached = reportCache.get(cacheKey);
   const nowMs = Date.now();
@@ -251,11 +251,64 @@ export async function buildSameDayRechamadosReport(
     if (age < REPORT_CACHE_TTL_MS) {
       return cached.data;
     }
-    // No modo rápido, se houver cache stale ainda útil (< 15 min), devolve já enriquecido instantaneamente!
+    // No modo rápido, devolve o cache para pintura imediata MAS marca enriched: false
+    // para que o front-end sempre busque os dados ao vivo em background logo em seguida.
     if (fastOnly && age < REPORT_STALE_TTL_MS && cached.data.enriched !== false) {
-      return cached.data;
+      return {
+        ...cached.data,
+        enriched: false,
+      };
     }
   }
+
+  if (fastOnly) {
+    return computeSameDayRechamadosReport(supabase, {
+      dateIso,
+      todayIso,
+      scope,
+      fastOnly: true,
+      cacheKey,
+      cached,
+    });
+  }
+
+  if (!options.forceRefresh) {
+    const existing = inFlightReports.get(cacheKey);
+    if (existing) {
+      return existing;
+    }
+  }
+
+  const promise = computeSameDayRechamadosReport(supabase, {
+    dateIso,
+    todayIso,
+    scope,
+    fastOnly: false,
+    cacheKey,
+    cached,
+  }).finally(() => {
+    if (inFlightReports.get(cacheKey) === promise) {
+      inFlightReports.delete(cacheKey);
+    }
+  });
+
+  inFlightReports.set(cacheKey, promise);
+  return promise;
+}
+
+async function computeSameDayRechamadosReport(
+  supabase: SupabaseClient,
+  params: {
+    dateIso: string;
+    todayIso: string;
+    scope: RechamadoScope;
+    fastOnly: boolean;
+    cacheKey: string;
+    cached: { fetchedAt: number; data: RechamadosMonitorResponse } | undefined;
+  }
+): Promise<RechamadosMonitorResponse> {
+  const { dateIso, todayIso, scope, fastOnly, cacheKey, cached } = params;
+  const nextIso = shiftIsoDate(dateIso, 1);
 
   let warning: string | null = null;
   let useStaleFallback = false;
