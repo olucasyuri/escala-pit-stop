@@ -8,6 +8,7 @@ import {
 import { checkSameDayReturnsFromReport } from "@/lib/rechamadoReturnWatcher";
 import {
   EXCLUDED_SOFTHUBS_SECTORS_SQL,
+  isAiAgentOwner,
   isExcludedTechnicalRechamadoOc,
   isFinancialOrCommercialOc,
   isInternalSoftcomClient,
@@ -534,6 +535,7 @@ async function computeSameDayRechamadosReport(
     bucket: ClientBucket,
     op: RechamadoLiveOperator
   ) => {
+    if (isAiAgentOwner(op.name)) return;
     const opKey = normalizeClientNameKey(op.name);
     const prev = bucket.liveOperators.find(
       (x) => normalizeClientNameKey(x.name) === opKey
@@ -664,7 +666,10 @@ async function computeSameDayRechamadosReport(
         ? tvTotalCount - tvPhoneCalls
         : activeTicketCount;
     const tvCalls = Math.max(tvPhoneCalls, tvTotalCount);
-    const hasLiveOps = Array.isArray(req.activeOperators) && req.activeOperators.length > 0;
+    const humanOps = Array.isArray(req.activeOperators)
+      ? req.activeOperators.filter((op) => !isAiAgentOwner(op.name))
+      : [];
+    const hasLiveOps = humanOps.length > 0;
     const excludedCount = getExcludedFinComCount(reqNorm);
     const adjustedTvTotal = Math.max(
       0,
@@ -696,7 +701,7 @@ async function computeSameDayRechamadosReport(
       bucket.tvCallsToday = Math.max(bucket.tvCallsToday, tvPhoneCalls);
       bucket.tvTicketsToday = Math.max(bucket.tvTicketsToday, tvTickets);
       if (hasLiveOps) {
-        for (const op of req.activeOperators) {
+        for (const op of humanOps) {
           mergeLiveOperator(bucket, {
             name: op.name,
             inCall: Boolean(op.inCall),
@@ -756,7 +761,10 @@ async function computeSameDayRechamadosReport(
       Number(req.count ?? 0),
       Number(req.activeTicketCount ?? 0)
     );
-    const hasLiveOps = Array.isArray(req.activeOperators) && req.activeOperators.length > 0;
+    const humanChatOps = Array.isArray(req.activeOperators)
+      ? req.activeOperators.filter((op) => !isAiAgentOwner(op.name))
+      : [];
+    const hasLiveOps = humanChatOps.length > 0;
     const adjustedChatCount = Math.max(
       0,
       chatCount - getExcludedFinComCount(reqNorm)
@@ -784,7 +792,7 @@ async function computeSameDayRechamadosReport(
       bucket.chatTvCount = Math.max(bucket.chatTvCount, chatCount);
       bucket.tvTicketsToday = Math.max(bucket.tvTicketsToday, chatCount);
       if (hasLiveOps) {
-        for (const op of req.activeOperators) {
+        for (const op of humanChatOps) {
           mergeLiveOperator(bucket, {
             name: op.name,
             inCall: false,

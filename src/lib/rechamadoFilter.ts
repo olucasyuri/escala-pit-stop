@@ -13,7 +13,7 @@ export interface FilterableOcFields {
 }
 
 export const EXCLUDED_SOFTHUBS_SECTORS_SQL =
-  "'PITSTOP','TELEMARKETING','DESATIVADO','ADMINISTRATIVO','COMERCIAL','FRANQUIA COMERCIAL','FINANCEIRO','UPGRADE','COBRANCA','COBRANÇA','VENDAS','FATURAMENTO','CONTRATOS','RENOVACAO','RENOVAÇÃO','GENTE CULTURA','PARAMETRIZACAO','PARAMETRIZAÇÃO'";
+  "'PITSTOP','TELEMARKETING','DESATIVADO','ADMINISTRATIVO','COMERCIAL','FRANQUIA COMERCIAL','FINANCEIRO','UPGRADE','COBRANCA','COBRANÇA','VENDAS','FATURAMENTO','CONTRATOS','RENOVACAO','RENOVAÇÃO','GENTE CULTURA','PARAMETRIZACAO','PARAMETRIZAÇÃO','Assistentes','ASSISTENTES'";
 
 const EXCLUDED_SECTORS_EXACT = new Set([
   "ADMINISTRATIVO",
@@ -130,6 +130,29 @@ const ONBOARDING_KEYWORDS = [
   "bonificad",
   "bonficad",
 ];
+
+const AI_AGENT_NAMES_EXACT = new Set([
+  "claudio",
+  "luisa",
+  "sheyla patricia",
+  "laura beatriz",
+  "manuela cristina",
+  "cesar augusto",
+  "alice vitoria",
+  "beto",
+  "renata",
+  "marcia brandao",
+  "heitor",
+]);
+
+export function isAiAgentOwner(rawName: string | null | undefined): boolean {
+  const cleaned = normText(rawName)
+    .replace(/\bsoftcom\b/g, " ")
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return Boolean(cleaned && AI_AGENT_NAMES_EXACT.has(cleaned));
+}
 
 export function isInternalSoftcomClient(rawName: string | null | undefined): boolean {
   const n = normText(rawName);
@@ -265,7 +288,9 @@ export function isExcludedTechnicalRechamadoOc(
   if (abriu === "pollyana") return true;
 
   const setor = normUpper(raw.fechou_setor);
-  if (setor === "DESATIVADO") return true;
+  if (setor === "DESATIVADO" || setor === "ASSISTENTES") return true;
+
+  if (isAiAgentOwner(raw.fechou)) return true;
 
   const motivoNorm = normText(raw.motivo);
   if (motivoNorm.includes("sucesso do cliente: realizar pos remota")) {
