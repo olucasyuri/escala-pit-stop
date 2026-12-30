@@ -260,6 +260,15 @@ export function EscalaApp({
   const [loading, setLoading] = useState(true);
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const initialAppVersionRef = useRef<string | null>(null);
+  const lastVersionCheckRef = useRef<number>(0);
+  const [appUpdate, setAppUpdate] = useState<{
+    version: string;
+    note: string | null;
+  } | null>(null);
+  const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<
+    string | null
+  >(null);
 
   const [activeTab, setActiveTab] = useState<AppSectionId>("overview");
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -643,6 +652,64 @@ export function EscalaApp({
     });
     return () => stopAnnPoller();
   }, [loading, workspace.announcements]);
+
+  // Monitoramento global de nova versão / hotfix publicado (avisa todos os usuários logados)
+  useEffect(() => {
+    let cancelled = false;
+
+    const checkAppVersion = async (force = false) => {
+      const now = Date.now();
+      if (!force && now - lastVersionCheckRef.current < 15_000) return;
+      lastVersionCheckRef.current = now;
+      try {
+        const res = await fetch(`/api/version?t=${now}`, { cache: "no-store" });
+        if (!res.ok) return;
+        const json = (await res.json()) as {
+          version?: string;
+          note?: string | null;
+        };
+        const ver = String(json.version || "").trim();
+        if (!ver || cancelled) return;
+        if (initialAppVersionRef.current === null) {
+          initialAppVersionRef.current = ver;
+        } else if (ver !== initialAppVersionRef.current) {
+          setAppUpdate({ version: ver, note: json.note || null });
+        }
+      } catch {
+        // silencioso — tenta novamente no próximo ciclo
+      }
+    };
+
+    void checkAppVersion(true);
+
+    const intervalId = window.setInterval(() => {
+      if (
+        typeof document === "undefined" ||
+        document.visibilityState === "visible"
+      ) {
+        void checkAppVersion(true);
+      }
+    }, 45_000);
+
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        void checkAppVersion(false);
+      }
+    };
+    const onFocus = () => {
+      void checkAppVersion(false);
+    };
+
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("focus", onFocus);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(intervalId);
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("focus", onFocus);
+    };
+  }, []);
 
   const persistLocalIfNeeded = useCallback(
     (next: WorkspaceState, currentMode: StorageMode) => {
@@ -2395,6 +2462,50 @@ export function EscalaApp({
               )}
             </div>
           </div>
+
+          {appUpdate && dismissedUpdateVersion !== appUpdate.version && (
+            <div className="flex flex-col items-start justify-between gap-2 border-t border-sky-300/80 bg-gradient-to-r from-sky-600 via-indigo-600 to-sky-700 px-4 py-2 text-xs text-white sm:flex-row sm:items-center sm:px-6">
+              <div className="flex min-w-0 items-center gap-2">
+                <Sparkles className="h-4 w-4 shrink-0 text-amber-200" />
+                <p className="min-w-0 leading-snug">
+                  <strong>Nova atualização disponível!</strong>{" "}
+                  <span className="text-sky-100">
+                    Salve o que estiver editando e recarregue para aplicar as melhorias.
+                  </span>{" "}
+                  <span className="ml-1 inline-block rounded bg-white/15 px-1.5 py-0.5 font-mono text-[10px] font-bold text-white">
+                    {appUpdate.version}
+                  </span>
+                  {appUpdate.note && (
+                    <span
+                      title={appUpdate.note}
+                      className="ml-1.5 hidden text-[11px] text-sky-100/90 xl:inline"
+                    >
+                      · {appUpdate.note}
+                    </span>
+                  )}
+                </p>
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => window.location.reload()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-white px-3 py-1.5 text-[11px] font-extrabold text-indigo-800 shadow-sm transition hover:bg-sky-50"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  Recarregar agora
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDismissedUpdateVersion(appUpdate.version)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-white/25 bg-white/10 px-2.5 py-1.5 text-[11px] font-bold text-white transition hover:bg-white/20"
+                  title="Ocultar aviso até a próxima atualização"
+                >
+                  <X className="h-3 w-3" />
+                  Depois
+                </button>
+              </div>
+            </div>
+          )}
         </header>
 
         {/* Page Body */}
